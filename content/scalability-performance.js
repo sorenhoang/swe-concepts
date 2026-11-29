@@ -1538,3 +1538,261 @@ open loop (truth)      n=6000  p50=2ms    p99=2.5231s  p99.9=2.9553s  max=3.0024
 
 <p><strong>Related:</strong> <a href="#tail-latency">Tail Latency</a> · <a href="#latency">Latency</a> · <a href="#metrics">Metrics</a> · <a href="#slis">SLIs</a> · <a href="#slos">SLOs</a> · <a href="#throughput">Throughput</a></p>
 `;
+CONTENT["tail-latency"] = `
+<p class="tldr"><strong>TL;DR</strong>: Tail latency is the slowest few percent of requests (p99 and beyond). It matters far more than its size suggests, because a page that waits for 100 backend calls is as slow as the slowest one: if 1 call in 100 is slow, 63% of pages are. You can't make every call fast, so you build systems that tolerate slow calls: hedge, balance by load, and budget your time.</p>
+
+<h2>The problem it solves</h2>
+<p><a href="#p99-latency">P99 Latency</a> covers measuring the slow 1%; this page covers why it hurts and what to do. Three effects make the tail the common case:</p>
+<ul>
+  <li><strong>Fan-out.</strong> A search query, a product page or a feed calls many services or shards in parallel and waits for all of them. Its latency is the maximum of theirs.</li>
+  <li><strong>Many requests per user.</strong> One page load is dozens of requests; one session is dozens of pages. A user who makes 100 requests has a 63% chance of meeting at least one p99 event.</li>
+  <li><strong>Depth.</strong> Each layer (gateway → service → cache → database) adds its own tail, and retries at each layer multiply.</li>
+</ul>
+<p>Jeffrey Dean and Luiz André Barroso described this in <strong>"The Tail at Scale"</strong> (Communications of the ACM, vol. 56 no. 2, February 2013). Their point: at Google's scale, removing every source of variability is impossible, so, as with fault tolerance, you build <em>tail-tolerant</em> systems out of less predictable parts.</p>
+
+<h2>How it works</h2>
+<p>Suppose a backend answers in ~10 ms, but 1% of calls take a second. One call: 1% slow. A parent that calls it N times in parallel is slow if <em>any</em> child is slow:</p>
+<p style="text-align:center"><strong>P(parent slow) = 1 − (1 − p)<sup>N</sup></strong></p>
+<p>With p = 1%: N = 10 gives 9.6%, N = 100 gives 63%. The paper adds that even if only 1 in 10,000 calls is slow, a service with 2,000 such servers sees almost 1 in 5 user requests over one second.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="A root server receives one user request and sends it to 100 leaf servers in parallel. Ninety-nine leaves answer in 6 to 14 ms; one leaf takes 900 ms. The root must wait for all of them, so the user request takes 900 ms.">
+  <defs><marker id="arr-tail-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="300" y="20" width="180" height="64" rx="8"/>
+  <text x="390" y="44" text-anchor="middle" class="title">root (page / query)</text>
+  <text x="390" y="62" text-anchor="middle" class="small">waits for all 100 answers</text>
+  <text x="390" y="76" text-anchor="middle" class="small">latency = max(leaves) = 900 ms</text>
+  <rect class="box ok" x="40" y="150" width="60" height="40" rx="6"/><text x="70" y="168" text-anchor="middle" class="small">leaf 1</text><text x="70" y="182" text-anchor="middle" class="small">6 ms</text><path class="line" d="M390 86 L70 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="112" y="150" width="60" height="40" rx="6"/><text x="142" y="168" text-anchor="middle" class="small">leaf 2</text><text x="142" y="182" text-anchor="middle" class="small">13 ms</text><path class="line" d="M390 86 L142 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="184" y="150" width="60" height="40" rx="6"/><text x="214" y="168" text-anchor="middle" class="small">leaf 3</text><text x="214" y="182" text-anchor="middle" class="small">11 ms</text><path class="line" d="M390 86 L214 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="256" y="150" width="60" height="40" rx="6"/><text x="286" y="168" text-anchor="middle" class="small">leaf 4</text><text x="286" y="182" text-anchor="middle" class="small">9 ms</text><path class="line" d="M390 86 L286 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="328" y="150" width="60" height="40" rx="6"/><text x="358" y="168" text-anchor="middle" class="small">leaf 5</text><text x="358" y="182" text-anchor="middle" class="small">7 ms</text><path class="line" d="M390 86 L358 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="400" y="150" width="60" height="40" rx="6"/><text x="430" y="168" text-anchor="middle" class="small">leaf 6</text><text x="430" y="182" text-anchor="middle" class="small">14 ms</text><path class="line" d="M390 86 L430 148" marker-end="url(#arr-tail-1)"/><rect class="box bad" x="472" y="150" width="60" height="40" rx="6"/><text x="502" y="168" text-anchor="middle" class="small">leaf 7</text><text x="502" y="182" text-anchor="middle" class="small">900 ms</text><path class="line bad" d="M390 86 L502 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="544" y="150" width="60" height="40" rx="6"/><text x="574" y="168" text-anchor="middle" class="small">leaf 8</text><text x="574" y="182" text-anchor="middle" class="small">10 ms</text><path class="line" d="M390 86 L574 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="616" y="150" width="60" height="40" rx="6"/><text x="646" y="168" text-anchor="middle" class="small">leaf 9</text><text x="646" y="182" text-anchor="middle" class="small">8 ms</text><path class="line" d="M390 86 L646 148" marker-end="url(#arr-tail-1)"/><rect class="box ok" x="688" y="150" width="60" height="40" rx="6"/><text x="718" y="168" text-anchor="middle" class="small">leaf 100</text><text x="718" y="182" text-anchor="middle" class="small">6 ms</text><path class="line" d="M390 86 L718 148" marker-end="url(#arr-tail-1)"/>
+  <text x="616" y="214" text-anchor="middle" class="small">… leaves 10 to 99 not drawn</text>
+  <text x="390" y="238" text-anchor="middle" class="small">99 fast answers don't help: one slow leaf sets the response time</text>
+</svg>
+<figcaption>Fan-out turns a backend's rare slow call into the parent's common case. The parent's latency is the <em>maximum</em> of its children's.</figcaption>
+</figure>
+<figure class="diagram">
+<svg viewBox="0 0 780 268" role="img" aria-label="Chart of the share of parent requests that hit at least one slow child, against fan-out from 1 to 200. With 1 in 100 child calls slow, the curve rises steeply: 9.6 percent at fan-out 10, 63 percent at 100 and 87 percent at 200. With 1 in 1,000 slow, it reaches about 10 percent at 100 and 18 percent at 200.">
+  <text x="62" y="224" text-anchor="end" class="small">0%</text>
+  <path class="line dashed" d="M70 172 H740" style="stroke: var(--line)"/><text x="62" y="176" text-anchor="end" class="small">25%</text><path class="line dashed" d="M70 125 H740" style="stroke: var(--line)"/><text x="62" y="129" text-anchor="end" class="small">50%</text><path class="line dashed" d="M70 78 H740" style="stroke: var(--line)"/><text x="62" y="82" text-anchor="end" class="small">75%</text><path class="line dashed" d="M70 30 H740" style="stroke: var(--line)"/><text x="62" y="34" text-anchor="end" class="small">100%</text>
+  <path class="line" d="M70 220 H740"/><path class="line" d="M70 220 V30"/>
+  <path class="line" d="M73 220 V225"/><text x="73" y="239" text-anchor="middle" class="small">1</text><path class="line" d="M238 220 V225"/><text x="238" y="239" text-anchor="middle" class="small">50</text><path class="line" d="M405 220 V225"/><text x="405" y="239" text-anchor="middle" class="small">100</text><path class="line" d="M572 220 V225"/><text x="572" y="239" text-anchor="middle" class="small">150</text><path class="line" d="M740 220 V225"/><text x="740" y="239" text-anchor="middle" class="small">200</text>
+  <path class="line bad" d="M73 218 L80 214 L87 211 L93 207 L100 204 L107 200 L114 197 L120 193 L127 190 L134 187 L137 185 L157 176 L177 168 L197 160 L217 152 L238 145 L258 138 L278 132 L298 126 L318 120 L338 115 L358 110 L378 105 L398 101 L418 97 L438 93 L459 89 L479 86 L499 82 L519 79 L539 77 L559 74 L579 71 L599 69 L619 67 L640 64 L660 62 L680 61 L700 59 L720 57 L740 55 L740 55"/>
+  <path class="line accent" d="M73 220 L80 219 L87 219 L93 219 L100 218 L107 218 L114 218 L120 217 L127 217 L134 216 L137 216 L157 215 L177 214 L197 213 L217 212 L238 211 L258 210 L278 209 L298 208 L318 206 L338 205 L358 204 L378 203 L398 202 L418 201 L438 200 L459 199 L479 198 L499 197 L519 196 L539 195 L559 194 L579 193 L599 192 L619 191 L640 190 L660 189 L680 188 L700 187 L720 186 L740 186 L740 186"/>
+  <circle class="box bad" cx="103.5" cy="201.8" r="4"/>
+  <path class="line" d="M103.5 195.8 V167.8" style="stroke: var(--line)"/><text x="98" y="162" class="small">N=10: 9.6%</text>
+  <circle class="box bad" cx="405.0" cy="99.5" r="4"/>
+  <text x="415" y="116" class="small">N=100: 63%</text>
+  <text x="666" y="38" text-anchor="middle" class="small">1 in 100 slow</text>
+  <text x="656" y="180" text-anchor="middle" class="small">1 in 1,000 slow</text>
+  <text x="740" y="262" text-anchor="end" class="small">fan-out N (parallel child calls per parent request)</text>
+  <text x="70" y="18" class="small">parent requests that hit ≥ 1 slow child: 1 − (1 − p)^N</text>
+</svg>
+<figcaption>The formula behind "The Tail at Scale" figure: if each child call is slow with probability p, a parent waiting for N of them is slow with probability 1 − (1 − p)<sup>N</sup>. At p = 1% and N = 100, that is 63%.</figcaption>
+</figure>
+<p>The paper also measured a real fan-out tree, from the root: a single random leaf finished in 10 ms at the 99th percentile, but waiting for <em>all</em> leaves took 140 ms at the 99th percentile. Waiting for 95% of them took 70 ms: the last 5% of leaves cost half the p99.</p>
+
+<h3>Where the slow calls come from</h3>
+<p>The paper lists shared resources (co-located jobs competing for CPU, caches, memory and network bandwidth), daemons, global resources (switches, shared file systems), maintenance (log compaction, GC), queueing, and hardware effects such as CPU power throttling. In a Go service the usual suspects are:</p>
+<ul>
+  <li><strong>GC</strong>: mark assists slow down goroutines that allocate during a cycle (see <a href="#garbage-collection">Garbage Collection</a>).</li>
+  <li><strong>Queueing</strong>: at high utilization a small burst makes requests wait behind each other; waits grow much faster than load (see <a href="#throughput">Throughput</a>).</li>
+  <li><strong>Lock contention</strong>: one hot mutex serializes the unlucky requests.</li>
+  <li><strong>Retries</strong>: a retried call costs at least timeout + second attempt, and retries add load exactly when the system is slow (see <a href="#retries">Retries</a>).</li>
+  <li><strong>Cold caches and connections</strong>: the first request after a deploy, a scale-up or an eviction pays for the miss and the TCP/TLS handshake.</li>
+</ul>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Mindmap of tail latency. Causes: shared resources and noisy neighbours, garbage collection and background jobs, queueing, retries and lock contention, cold caches. Fixes: reduce variability (priorities, throttle background work, smaller units), route around slowness (power of two choices, least outstanding, probation), tolerate it (hedged and tied requests, good-enough results, canary requests), and rebalance data (micro-partitions, selective replication).">
+  <path class="line" d="M390 150 L150 50 M390 150 L150 150 M390 150 L150 250 M390 150 L630 50 M390 150 L630 150 M390 150 L630 250"/>
+  <ellipse class="box accent" cx="390" cy="150" rx="80" ry="32"/><text x="390" y="155" text-anchor="middle" class="title">Tail latency</text>
+  <rect class="box bad" x="20" y="22" width="260" height="56" rx="10"/><text x="150" y="45" text-anchor="middle" class="title">Contention</text><text x="150" y="64" text-anchor="middle" class="small">noisy neighbours · locks · shared disks, NICs</text>
+  <rect class="box bad" x="20" y="122" width="260" height="56" rx="10"/><text x="150" y="145" text-anchor="middle" class="title">Periodic work</text><text x="150" y="164" text-anchor="middle" class="small">GC pauses · compaction · cron · daemons</text>
+  <rect class="box bad" x="20" y="222" width="260" height="56" rx="10"/><text x="150" y="245" text-anchor="middle" class="title">Queues &amp; retries</text><text x="150" y="264" text-anchor="middle" class="small">queueing · retry storms · cold caches</text>
+  <rect class="box ok" x="500" y="22" width="260" height="56" rx="10"/><text x="630" y="45" text-anchor="middle" class="title">Route around it</text><text x="630" y="64" text-anchor="middle" class="small">power of two choices · least outstanding</text>
+  <rect class="box ok" x="500" y="122" width="260" height="56" rx="10"/><text x="630" y="145" text-anchor="middle" class="title">Tolerate it</text><text x="630" y="164" text-anchor="middle" class="small">hedged · tied · good-enough · canary</text>
+  <rect class="box ok" x="500" y="222" width="260" height="56" rx="10"/><text x="630" y="245" text-anchor="middle" class="title">Rebalance &amp; tame</text><text x="630" y="264" text-anchor="middle" class="small">micro-partitions · replicas · throttle jobs</text>
+  <text x="150" y="296" text-anchor="middle" class="small">causes (left)</text>
+  <text x="630" y="296" text-anchor="middle" class="small">fixes (right)</text>
+</svg>
+<figcaption>Causes on the left, families of fixes on the right. You can't remove every source of variability, so the paper's main idea is to build systems that are fast <em>despite</em> it.</figcaption>
+</figure>
+
+<h3>Techniques from "The Tail at Scale"</h3>
+<ul>
+  <li><strong>Hedged requests.</strong> Send to the best replica; if it hasn't answered after a short delay, send a copy to another and use whichever answers first, cancelling the rest. The paper's benchmark read 1,000 keys from a BigTable spread over 100 servers: hedging after a 10 ms delay cut the 99.9th-percentile latency from 1,800 ms to 74 ms while sending just 2% more requests. Waiting for the 95th-percentile latency before hedging caps the extra load at about 5%.</li>
+  <li><strong>Tied requests.</strong> Enqueue the request on two servers at once, each tagged with the other. When one <em>starts</em> executing, it cancels its twin. Hedging only fixes slow execution; tying also cuts queueing delay, with almost no duplicate work (the paper measured under 1% extra disk use).</li>
+  <li><strong>Micro-partitions.</strong> Split data into many more partitions than machines (BigTable: 20 to 1,000 tablets per machine), so a hot or slow machine sheds load by moving a few small partitions, and recovery after a failure is spread over many machines. Related: <a href="#partitioning">Partitioning</a>, <a href="#sharding">Sharding</a>.</li>
+  <li><strong>Selective replication.</strong> Detect or predict hot items and give them extra replicas, so their load spreads further.</li>
+  <li><strong>Good-enough results.</strong> In search-like systems, answer once enough leaves have replied, and skip non-essential parts (ads, spelling suggestions) that miss their deadline.</li>
+  <li><strong>Canary requests.</strong> Send a new request first to one or two leaves; only fan out to thousands if they respond successfully. This protects against a request that crashes or hangs every server.</li>
+</ul>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Timeline of a hedged request. At 0 ms the client sends to replica A, which is stuck for 80 ms. No answer by 10 ms, so the client sends a copy to replica B. B answers at 12 ms. The client uses B's answer and cancels A's request, which stops early.">
+  <defs><marker id="arr-tail-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="64" class="title">client</text><path class="line" d="M150 60 H760" style="stroke: var(--line)"/>
+  <text x="20" y="144" class="title">replica A</text><path class="line" d="M150 140 H760" style="stroke: var(--line)"/>
+  <text x="20" y="224" class="title">replica B</text><path class="line" d="M150 220 H760" style="stroke: var(--line)"/>
+  <path class="line" d="M160 62 L177 128" marker-end="url(#arr-tail-2)"/>
+  <rect class="box bad" x="177" y="130" width="553" height="20" rx="4"/>
+  <text x="310" y="144" text-anchor="middle" class="small">stuck for 80 ms (GC, queue, neighbour)</text>
+  <path class="line accent dashed" d="M440 30 V238"/><text x="440" y="22" text-anchor="middle" class="small">10 ms: no answer → hedge</text>
+  <path class="line accent" d="M440 62 L457 208" marker-end="url(#arr-tail-2)"/>
+  <rect class="box ok" x="457" y="210" width="39" height="20" rx="4"/>
+  <path class="line ok" d="M496 210 L513 64" marker-end="url(#arr-tail-2)"/>
+  <text x="555" y="84" class="small">12 ms: B answers, client returns</text>
+  <path class="line bad dashed" d="M513 64 C541 80 541 100 530 126" marker-end="url(#arr-tail-2)"/>
+  <text x="555" y="112" class="small">cancel A via ctx: it stops early</text>
+  <path class="line" d="M150 256 H760"/>
+  <path class="line" d="M160 256 V262"/><text x="160" y="275" text-anchor="middle" class="small">0</text>
+  <path class="line" d="M440 256 V262"/><text x="440" y="275" text-anchor="middle" class="small">10</text>
+  <path class="line" d="M496 256 V262"/><text x="496" y="275" text-anchor="middle" class="small">12</text>
+  <text x="552" y="261" text-anchor="middle" class="small">//</text>
+  <path class="line" d="M730 256 V262"/><text x="730" y="275" text-anchor="middle" class="small">80</text>
+  <text x="760" y="294" text-anchor="end" class="small">time (ms), axis compressed after 14 ms</text>
+  <text x="160" y="294" class="small">user waits 12 ms instead of 80 ms; cost: one extra request</text>
+</svg>
+<figcaption>A hedged request. Send to one replica; if it hasn't answered by roughly the p95 of normal latency, send a copy to another; take the first answer and cancel the rest. Only the ~5% of calls that are already slow get hedged, so extra load stays small.</figcaption>
+</figure>
+<p><strong>Load balancing</strong> also shapes the tail (see <a href="#load-balancing">Load Balancing</a>). Round-robin ignores how busy a server is. <strong>Least outstanding requests</strong> sends to the server with the fewest requests in flight. <strong>Power of two choices</strong> (Mitzenmacher, cited by the paper) picks two servers at random and sends to the less loaded one: nearly as good as checking every server, at O(1) cost, and it avoids every client rushing to the same "least loaded" server. Envoy's least-request balancer does this, sampling 2 hosts by default.</p>
+<p>Finally, <strong>budgets</strong>: set a deadline at the edge and pass the remaining time down in the <code>context</code>, so work nobody waits for stops (see <a href="#timeouts">Timeouts</a>).</p>
+
+<table>
+  <tr><th>Technique</th><th>Cuts the tail from…</th><th>Extra load</th><th>Requires</th></tr>
+  <tr><td>Hedged requests</td><td>Any slow replica (GC, queue, neighbour)</td><td>Small if the delay ≈ p95 (≤ ~5%)</td><td>Replicas; idempotent or read-only calls; cancellation</td></tr>
+  <tr><td>Tied requests</td><td>Queueing delay before execution</td><td>Very small (cross-server cancel)</td><td>Server support for peer cancellation</td></tr>
+  <tr><td>Power of two choices / least outstanding</td><td>Busy or degraded servers</td><td>None</td><td>Load balancer that tracks in-flight requests</td></tr>
+  <tr><td>Micro-partitions + selective replication</td><td>Hot data, uneven load</td><td>Extra replicas (storage)</td><td>A partition-aware data layer</td></tr>
+  <tr><td>Latency-induced probation (stop routing to a slow machine, probe it with shadow requests)</td><td>One consistently slow machine</td><td>Shadow requests only</td><td>Per-host latency tracking</td></tr>
+  <tr><td>Good-enough results</td><td>The last few slow leaves</td><td>None (less, really)</td><td>A product that accepts partial answers</td></tr>
+  <tr><td>Deadlines / timeouts</td><td>Requests nobody is waiting for</td><td>None</td><td>Context propagation through every hop</td></tr>
+</table>
+
+<h2>Example</h2>
+<p><strong>1. Fan-out amplification (seeded simulation).</strong> Each backend call takes 5 ms plus an exponential tail, and 1% of calls take 200 ms–1 s. A page waits for all N calls:</p>
+<pre><code>// Backend is one leaf call: 99% take ~5-20 ms, 1% hit a 200 ms-1 s hiccup.
+func Backend(r *rand.Rand) time.Duration {
+	ms := 5 + r.ExpFloat64()*3
+	if r.Float64() &lt; 0.01 {
+		ms = 200 + r.Float64()*800
+	}
+	return time.Duration(ms * float64(time.Millisecond))
+}
+
+// Page waits for all n parallel leaf calls: its latency is the slowest one.
+func Page(r *rand.Rand, n int) time.Duration {
+	var slowest time.Duration
+	for range n {
+		slowest = max(slowest, Backend(r))
+	}
+	return slowest
+}</code></pre>
+<pre><code>fan-out 1   p50 7ms     p99 255ms   pages &gt;100ms   1.1%  (1-0.99^n =  1.0%)
+fan-out 10  p50 14ms    p99 920ms   pages &gt;100ms   9.7%  (1-0.99^n =  9.6%)
+fan-out 100 p50 444ms   p99 992ms   pages &gt;100ms  62.7%  (1-0.99^n = 63.4%)</code></pre>
+<p>The simulation matches the formula. At fan-out 100 the <em>median</em> page (444 ms) is already in the slow mode: the backend's p99 has become the page's p50.</p>
+
+<p><strong>2. A hedged client.</strong> Two replicas behind <code>httptest</code>. Each answers in 1–2 ms, but 5% of requests stall for 80 ms. The handler stops early if the client cancels. The client hedges after 10 ms, sends the copy to the other replica, and cancels the loser through the shared <code>context</code>. A budget caps hedges at 10% of calls so an overloaded backend isn't hit with double traffic:</p>
+<pre><code>// Hedger sends a request to one replica and, if no answer arrives within
+// Delay, sends a copy to the next replica. The first success wins; the loser
+// is cancelled through the shared context.
+type Hedger struct {
+	Client   *http.Client
+	Replicas []string
+	Delay    time.Duration // ~p95 of normal latency
+	MaxRatio float64       // hedge budget: at most this share of calls may hedge
+
+	calls, hedges atomic.Int64
+}
+
+type result struct {
+	body []byte
+	err  error
+}
+
+func (h *Hedger) Get(ctx context.Context, path string) ([]byte, error) {
+	n := h.calls.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // stops whichever request is still running
+
+	results := make(chan result, len(h.Replicas)) // buffered: losers never block
+	send := func(i int) {
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.Replicas[i]+path, nil)
+			if err != nil {
+				results &lt;- result{err: err}
+				return
+			}
+			resp, err := h.Client.Do(req)
+			if err != nil {
+				results &lt;- result{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err == nil &amp;&amp; resp.StatusCode != http.StatusOK {
+				err = errors.New(resp.Status)
+			}
+			results &lt;- result{body, err}
+		}()
+	}
+
+	first := int(n) % len(h.Replicas) // round-robin primary
+	send(first)
+	sent, failed := 1, 0
+	timer := time.NewTimer(h.Delay)
+	defer timer.Stop()
+	for {
+		select {
+		case r := &lt;-results:
+			if r.err == nil {
+				return r.body, nil
+			}
+			if failed++; failed == sent &amp;&amp; !h.tryHedge(n, first, &amp;sent, send) {
+				return nil, r.err
+			}
+		case &lt;-timer.C:
+			h.tryHedge(n, first, &amp;sent, send)
+		case &lt;-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// tryHedge sends one extra copy if a replica is left and the budget allows.
+// The budget check is approximate: concurrent calls may overshoot it slightly.
+func (h *Hedger) tryHedge(n int64, first int, sent *int, send func(int)) bool {
+	if *sent == len(h.Replicas) || float64(h.hedges.Load()+1) &gt; h.MaxRatio*float64(n) {
+		return false
+	}
+	h.hedges.Add(1)
+	send((first + *sent) % len(h.Replicas))
+	*sent++
+	return true
+}</code></pre>
+<p>The test sends 2,000 calls from 8 workers, without and with hedging (<code>go test -race</code> passes; timings from a laptop run, rounded to 0.1 ms):</p>
+<pre><code>$ go test -run TestHedging -v
+no hedging    p50 2.1ms  p95 3.1ms  p99 80.5ms p99.9 81.5ms hedges   0 (0.0%)  served 2000  cancelled 0
+hedge @10ms   p50 2.1ms  p95 3.2ms  p99 12.4ms p99.9 80.2ms hedges  84 (4.2%)  served 2084  cancelled 84</code></pre>
+<ul>
+  <li><strong>p99 from 80.5 ms to 12.4 ms</strong>: the hedge delay (10 ms) plus a normal answer. p50 doesn't change.</li>
+  <li><strong>4.2% extra requests</strong>: only calls already slower than 10 ms get hedged, roughly the 5% slow share. Every loser was cancelled, so the replica stopped its work early.</li>
+  <li><strong>p99.9 is still 80 ms</strong>: about 0.25% of the time both copies hit a stall (5% × 5%). Hedging shrinks the tail; it doesn't remove it.</li>
+</ul>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A product page calls 30 services in parallel; each has a p99 of 150 ms and a p50 of 20 ms. 1 − 0.99<sup>30</sup> ≈ 26% of page loads wait 150 ms or more, so the page's p75 is set by its backends' p99. The team (1) adds hedging after 40 ms (the backends' p95) on the 20 read-only calls, budgeted at 5%; (2) switches the load balancer from round-robin to least outstanding requests; (3) gives recommendations and reviews a 100 ms deadline and renders the page without them when they miss it. Page p99 drops from 900 ms to 220 ms; backend traffic rises about 4%.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Hedging without a budget.</strong> When a backend is slow because it's overloaded, every call passes the hedge delay, and naive hedging doubles its load right when it can least take it. Cap hedges (a share of calls, or a token bucket) and stop hedging when errors rise.</li>
+  <li><strong>Hedging non-idempotent calls.</strong> Two copies of "charge card" can both succeed. Hedge only reads, or calls made safe with an idempotency key (see <a href="#idempotency">Idempotency</a>).</li>
+  <li><strong>A hedge delay that is too short.</strong> Hedging at p50 doubles traffic for a small gain. Start near p95 of normal latency, measured continuously, not hard-coded once.</li>
+  <li><strong>Not cancelling the loser.</strong> Without cancellation, every hedge is full duplicate work on the server. Propagate <code>context</code> and stop work when it's done.</li>
+  <li><strong>Only looking at the backend's p99.</strong> Users experience the parent's latency. Measure at the top of the fan-out and set child targets at p99.9 when fan-out is wide.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Fan-out turns rare slow calls into common slow pages: 1 − (1 − p)<sup>N</sup>; at p = 1%, N = 100, that's 63%.</li>
+  <li>Variability comes from contention, GC and background work, queueing and retries; you can reduce it but never remove it.</li>
+  <li>Tolerate it: hedged or tied requests on idempotent reads, load-aware balancing (power of two choices), good-enough answers and deadlines.</li>
+  <li>Every technique costs some extra load: budget it, cancel losers, and watch the parent's p99, not just the children's.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#p99-latency">P99 Latency</a> · <a href="#load-balancing">Load Balancing</a> · <a href="#timeouts">Timeouts</a> · <a href="#retries">Retries</a> · <a href="#idempotency">Idempotency</a> · <a href="#garbage-collection">Garbage Collection</a></p>
+`;
