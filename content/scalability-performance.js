@@ -293,3 +293,190 @@ USL peak at N = sqrt((1-α)/β) = 30.8 nodes</code></pre>
 
 <p><strong>Related:</strong> <a href="#load-balancing">Load Balancing</a> · <a href="#vertical-scaling">Vertical Scaling</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#distributed-locks">Distributed Locks</a> · <a href="#read-replicas">Read Replicas</a> · <a href="#sharding">Sharding</a></p>
 `;
+CONTENT["vertical-scaling"] = `
+<p class="tldr"><strong>TL;DR</strong>: Vertical scaling ("scaling up") means giving one machine more resources: more cores, more RAM, faster disks, a fatter network link. It is swapping a small van for a lorry instead of buying a second van. No code changes, no distributed-systems problems, and often the right first move, especially for databases. But there is a biggest lorry, it is still one vehicle, and your software has to be able to use the extra cores.</p>
+
+<h2>The problem it solves</h2>
+<p>A service or a database is running out of something: CPU at 90%, memory full, disk queue long, network saturated. The quickest fix is often to move it to a bigger machine. On a cloud provider that is a change of instance type; in Kubernetes it is raising the pod's CPU and memory requests and limits.</p>
+<p>Vertical scaling shines where <a href="#horizontal-scaling">horizontal scaling</a> is hard:</p>
+<ul>
+  <li><strong>Databases and other stateful systems.</strong> Splitting a database across machines means <a href="#replication">replication</a>, <a href="#read-replicas">read replicas</a> or <a href="#sharding">sharding</a>, each with real costs. A bigger primary keeps one copy of the truth, transactions stay local, and the working set may suddenly fit in RAM.</li>
+  <li><strong>Simplicity.</strong> One box is easier to run, debug and reason about than ten. Early-stage products rarely need more than a well-sized machine and a standby.</li>
+  <li><strong>Software that cannot be split</strong>: a single-writer queue, a legacy monolith with in-memory state, an in-memory analytics job that needs all the data at once.</li>
+</ul>
+
+<h2>How it works</h2>
+<p>A machine has four main resources. Each one runs out with a different symptom, and making the machine bigger only helps if you grow the resource that is actually the bottleneck.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="A small machine with 4 cores, 16 gigabytes of RAM, modest disk IOPS and network is replaced by a bigger machine with 16 cores, 64 gigabytes, more IOPS and more network. An arrow labelled resize (often a restart or failover) connects them. A third, dashed box marks the largest machine the provider offers as the ceiling. Below, a note says the software must use the extra resources: more threads or GOMAXPROCS, larger buffers and caches, and no single lock.">
+  <defs><marker id="arr-vscale-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="30" y="90" width="150" height="120" rx="8"/>
+  <text x="105" y="114" text-anchor="middle" class="title">small</text>
+  <text x="105" y="138" text-anchor="middle">4 cores</text><text x="105" y="156" text-anchor="middle">16 GB RAM</text>
+  <text x="105" y="174" text-anchor="middle">3k IOPS</text><text x="105" y="192" text-anchor="middle">1× network</text>
+  <path class="line accent" d="M186 150 H272" marker-end="url(#arr-vscale-1)"/>
+  <text x="229" y="138" text-anchor="middle" class="small">resize</text>
+  <text x="229" y="172" text-anchor="middle" class="small">restart or</text><text x="229" y="186" text-anchor="middle" class="small">failover</text>
+  <rect class="box ok" x="280" y="50" width="200" height="200" rx="8"/>
+  <text x="380" y="80" text-anchor="middle" class="title">bigger</text>
+  <text x="380" y="114" text-anchor="middle">16 cores</text><text x="380" y="140" text-anchor="middle">64 GB RAM</text>
+  <text x="380" y="166" text-anchor="middle">16k IOPS</text><text x="380" y="192" text-anchor="middle">4× network</text>
+  <text x="380" y="226" text-anchor="middle" class="small">same code, same single copy</text>
+  <path class="line dashed" d="M486 150 H562" marker-end="url(#arr-vscale-1)"/>
+  <rect class="box muted" x="570" y="30" width="180" height="240" rx="8"/>
+  <text x="660" y="62" text-anchor="middle" class="title">largest offered</text>
+  <text x="660" y="130" text-anchor="middle" class="small">the hard ceiling:</text>
+  <text x="660" y="146" text-anchor="middle" class="small">no bigger box to buy</text>
+  <text x="660" y="178" text-anchor="middle" class="small">still one machine:</text>
+  <text x="660" y="194" text-anchor="middle" class="small">one failure takes it all</text>
+  <text x="390" y="290" text-anchor="middle" class="small">Hypothetical sizes. The bigger box only helps if the software uses it: more cores, more memory for caches, no single lock.</text>
+</svg>
+<figcaption>Scaling up changes the machine, not the architecture. That is its strength (no code changes) and its limit (one machine, one ceiling).</figcaption>
+</figure>
+<table>
+  <tr><th>Resource</th><th>Symptom when it runs out</th><th>What a bigger machine buys</th><th>When bigger won't help</th></tr>
+  <tr><td><strong>CPU</strong></td><td>High CPU, run queue longer than the core count, latency grows with load</td><td>More cores for parallel work; sometimes faster cores</td><td>Single-threaded code, one hot lock, a serial step (Amdahl)</td></tr>
+  <tr><td><strong>Memory</strong></td><td>OOM kills, swapping, GC running constantly, low database cache hit rate</td><td>Larger working set in RAM, fewer GCs, bigger DB buffer cache</td><td>A memory leak: it fills any size, only later (<a href="#memory-leaks">memory leaks</a>)</td></tr>
+  <tr><td><strong>Disk I/O</strong></td><td>High I/O wait, long disk queue, slow fsync and commits</td><td>More IOPS and throughput (bigger or faster volumes, local NVMe)</td><td>Random I/O from missing indexes (<a href="#database-indexing">database indexing</a>)</td></tr>
+  <tr><td><strong>Network</strong></td><td>Bandwidth at the instance cap, packet drops, retransmits</td><td>Higher bandwidth and packet-rate limits on larger instance sizes</td><td>Latency to a far-away dependency; chatty protocols</td></tr>
+</table>
+
+<h3>The limits</h3>
+<ul>
+  <li><strong>A hard ceiling.</strong> Providers publish their largest instance types, and they change every year. When you are on the biggest one, the next step is a redesign, and you will be doing it under pressure.</li>
+  <li><strong>Cost.</strong> You pay for the peak size 24 hours a day, even if the peak lasts one hour. The largest and memory-heavy types are specialised hardware. Compare against the price list, not intuition.</li>
+  <li><strong>Single point of failure.</strong> A bigger box fails just like a small one. Pair it with a standby and <a href="#failover">failover</a>.</li>
+  <li><strong>Resizing often means downtime.</strong> On AWS EC2, the docs say you must stop an instance before changing its type, and stopping moves it to new hardware (a non-Elastic public IPv4 address changes). Some resources do resize online: EBS Elastic Volumes can grow size, change type and adjust IOPS without detaching the volume or restarting the instance (with a limit on how often you can modify a volume). Kubernetes in-place pod resize (stable since v1.35) changes a running container's CPU and memory; a <code>resizePolicy</code> per resource says whether the container must restart. For databases, the usual trick is to resize a standby, fail over to it, then resize the old primary, so the outage is one failover.</li>
+</ul>
+
+<h3>Making Go use a bigger box</h3>
+<p><strong>Cores: <code>GOMAXPROCS</code>.</strong> It sets how many OS threads can run Go code at the same time. Before Go 1.25 it defaulted to the number of logical CPUs on the <em>machine</em>, so a pod with a 2-CPU limit on a 64-core node ran 64 threads and was throttled by the kernel's CFS quota (the classic fix was the <code>go.uber.org/automaxprocs</code> package). Since Go 1.25, on Linux, the default also respects the cgroup CPU bandwidth limit (in Kubernetes, the CPU <em>limit</em>; CPU <em>requests</em> are ignored), and the runtime updates it periodically if the limit changes. Setting <code>GOMAXPROCS</code> yourself turns both off; the GODEBUG settings <code>containermaxprocs=0</code> and <code>updatemaxprocs=0</code> disable them one by one. Practical upshot: after a vertical resize of a container's CPU limit, a Go 1.25+ binary picks up the new core count by itself.</p>
+<p><strong>Memory: <code>GOMEMLIMIT</code>.</strong> Go's GC does not know the container's memory limit. If you give a pod more memory, also raise the soft limit (or set it as a percentage of the container limit in your deploy config) so the GC can use the extra room and run less often. See <a href="#garbage-collection">garbage collection</a>.</p>
+<p><strong>Contention.</strong> More cores only help if goroutines can run in parallel. One <code>sync.Mutex</code> held across real work serializes every request, and with more cores it gets <em>worse</em>: more goroutines fight for the lock, and every hand-off moves the lock's cache line between cores. The benchmark below shows it.</p>
+
+<h2>Example</h2>
+<p>A CPU-bound unit of work (SHA-256 of a 4 KiB block) and a shared stats struct that every request updates. <code>RecordSlow</code> holds the lock while hashing; <code>RecordFast</code> hashes first and locks only for the two-field update.</p>
+<pre><code>// Work is one CPU-bound unit: hash a 4 KiB block.
+func Work(block []byte) [32]byte { return sha256.Sum256(block) }
+
+// Stats is shared state that every request updates.
+type Stats struct {
+	mu     sync.Mutex
+	count  int
+	lastID byte
+}
+
+// RecordSlow holds the lock while doing the work: every core queues on mu.
+func (s *Stats) RecordSlow(block []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sum := Work(block)
+	s.count++
+	s.lastID = sum[0]
+}
+
+// RecordFast does the work outside the lock and holds it only for the update.
+func (s *Stats) RecordFast(block []byte) {
+	sum := Work(block)
+	s.mu.Lock()
+	s.count++
+	s.lastID = sum[0]
+	s.mu.Unlock()
+}</code></pre>
+<pre><code>var block = make([]byte, 4096)
+
+// RunParallel starts GOMAXPROCS goroutines; &#96;go test -cpu 1,2,4,8&#96;
+// reruns each benchmark with GOMAXPROCS set to 1, 2, 4 and 8.
+func BenchmarkNoShared(b *testing.B) {
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			Work(block)
+		}
+	})
+}
+
+func BenchmarkLockAroundWork(b *testing.B) {
+	var s Stats
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			s.RecordSlow(block)
+		}
+	})
+}
+
+func BenchmarkLockAroundUpdate(b *testing.B) {
+	var s Stats
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			s.RecordFast(block)
+		}
+	})
+}</code></pre>
+<p>Laptop run (Apple M4 Pro, 12 cores). With <code>RunParallel</code>, ns/op is wall time divided by total operations across all goroutines, so lower means more throughput. The <code>-2</code>, <code>-4</code>, <code>-8</code> suffixes are the GOMAXPROCS value.</p>
+<pre><code>$ go test -run x -bench . -cpu 1,2,4,8 -benchmem
+cpu: Apple M4 Pro
+BenchmarkNoShared                852060       1278 ns/op        0 B/op        0 allocs/op
+BenchmarkNoShared-2             1881541        645.2 ns/op        0 B/op        0 allocs/op
+BenchmarkNoShared-4             3566624        339.5 ns/op        0 B/op        0 allocs/op
+BenchmarkNoShared-8             6671548        180.7 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundWork          899887       1295 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundWork-2        762636       1589 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundWork-4        682035       1676 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundWork-8        754519       1691 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundUpdate        931622       1297 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundUpdate-2     1852161        642.8 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundUpdate-4     3471271        344.2 ns/op        0 B/op        0 allocs/op
+BenchmarkLockAroundUpdate-8     6456864        186.7 ns/op        0 B/op        0 allocs/op</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Chart of throughput relative to one core for GOMAXPROCS 1, 2, 4 and 8, from the benchmark run. Work with no shared state and work with a lock only around the update both scale almost linearly to about 7 times at 8 cores. Work with the lock held around the hashing stays below 1 times and gets slightly slower as cores are added.">
+  <defs><marker id="arr-vscale-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M100 250 H710"/>
+  <path class="line" d="M100 250 V25"/>
+  <path class="line" d="M100.0 250 V255"/><text x="100.0" y="270" text-anchor="middle" class="small">1</text>
+  <path class="line" d="M185.7 250 V255"/><text x="185.7" y="270" text-anchor="middle" class="small">2</text>
+  <path class="line" d="M357.1 250 V255"/><text x="357.1" y="270" text-anchor="middle" class="small">4</text>
+  <path class="line" d="M700.0 250 V255"/><text x="700.0" y="270" text-anchor="middle" class="small">8</text>
+  <path class="line" d="M95 250.0 H100"/><text x="90" y="254.0" text-anchor="end" class="small">0×</text>
+  <path class="line" d="M95 195.0 H100"/><text x="90" y="199.0" text-anchor="end" class="small">2×</text>
+  <path class="line" d="M95 140.0 H100"/><text x="90" y="144.0" text-anchor="end" class="small">4×</text>
+  <path class="line" d="M95 85.0 H100"/><text x="90" y="89.0" text-anchor="end" class="small">6×</text>
+  <path class="line" d="M95 30.0 H100"/><text x="90" y="34.0" text-anchor="end" class="small">8×</text>
+  <path class="line dashed" d="M100.0 222.5 L700.0 30.0"/>
+  <path class="line ok" d="M100.0 222.5 L185.7 195.5 L357.1 146.5 L700.0 55.5"/><rect class="box ok" x="97.0" y="219.5" width="6" height="6"/><rect class="box ok" x="182.7" y="192.5" width="6" height="6"/><rect class="box ok" x="354.1" y="143.5" width="6" height="6"/><rect class="box ok" x="697.0" y="52.5" width="6" height="6"/>
+  <path class="line accent" d="M100.0 222.9 L185.7 195.3 L357.1 147.9 L700.0 61.8"/><rect class="box accent" x="97.0" y="219.9" width="6" height="6"/><rect class="box accent" x="182.7" y="192.3" width="6" height="6"/><rect class="box accent" x="354.1" y="144.9" width="6" height="6"/><rect class="box accent" x="697.0" y="58.8" width="6" height="6"/>
+  <path class="line bad" d="M100.0 222.9 L185.7 227.9 L357.1 229.0 L700.0 229.2"/><rect class="box bad" x="97.0" y="219.9" width="6" height="6"/><rect class="box bad" x="182.7" y="224.9" width="6" height="6"/><rect class="box bad" x="354.1" y="226.0" width="6" height="6"/><rect class="box bad" x="697.0" y="226.2" width="6" height="6"/>
+  <path class="line dashed" d="M130 40 H160"/><text x="168" y="44" class="small">ideal (linear)</text>
+  <path class="line ok" d="M130 58 H160"/><text x="168" y="62" class="small">no shared state: 7.1× at 8 cores</text>
+  <path class="line accent" d="M130 76 H160"/><text x="168" y="80" class="small">lock around the update only: 6.8×</text>
+  <path class="line bad" d="M130 94 H160"/><text x="168" y="98" class="small">lock around the work: 0.76×, slower than 1 core</text>
+  <text x="405" y="292" text-anchor="middle" class="small">GOMAXPROCS (cores the Go scheduler uses)</text>
+  <text x="40" y="20" class="small">throughput vs 1 core</text>
+</svg>
+<figcaption>The same numbers as a chart (throughput = 1 / ns per op, relative to <code>NoShared</code> on 1 core). Holding the lock across the work turns an 8-core machine into a slower 1-core machine.</figcaption>
+</figure>
+<ul>
+  <li><strong>No shared state</strong>: 1,278 ns/op on 1 core, 181 on 8. That is 7.1× on 8 cores. A bigger box pays off.</li>
+  <li><strong>Lock around the update only</strong>: practically the same. The critical section is a few nanoseconds against about 1.3 µs of hashing, so the lock is almost never contended.</li>
+  <li><strong>Lock around the work</strong>: flat at best: each operation takes about 30% longer at 8 cores than at 1. Buying a machine with 8× the cores would have made this service slower. Profiling it would show low CPU per core and goroutines waiting in <code>sync.(*Mutex).Lock</code> (use the mutex profile: <code>runtime.SetMutexProfileFraction</code>).</li>
+</ul>
+<p><strong>Real-world scenario (hypothetical).</strong> A PostgreSQL primary runs on 8 vCPUs and 32 GB of RAM. The hot data is 60 GB, so many reads go to disk: CPU sits at 50% but I/O wait is high, and p99 for the product query is 180 ms. Adding app instances does nothing. Moving to a 128 GB instance (via the standby: resize it, fail over, resize the old primary) lets the hot data fit in memory. Disk reads drop, p99 falls to around 20 ms, and CPU becomes the next limit, months away at current growth. That buys time to plan read replicas properly.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Scaling the wrong resource.</strong> Doubling CPU for a service that waits on disk or a lock changes nothing. Look at what is saturated (CPU, memory, I/O wait, network, lock wait) before choosing a size.</li>
+  <li><strong>The software can't use the cores.</strong> One global mutex, a single goroutine consuming a channel, or a single-threaded runtime makes extra cores idle. Benchmark with <code>-cpu 1,2,4,8</code> before buying them.</li>
+  <li><strong>Stale <code>GOMAXPROCS</code> or <code>GOMEMLIMIT</code>.</strong> A hard-coded <code>GOMAXPROCS=4</code> survives a resize to 16 cores. A <code>GOMEMLIMIT</code> set for the old memory size keeps the GC busy in the new one.</li>
+  <li><strong>Forgetting the failure domain.</strong> A huge single instance is a huge single point of failure. Always have a tested standby.</li>
+  <li><strong>Staying vertical too long.</strong> It is easy to keep resizing until there is no bigger box. Track headroom, and plan the horizontal step while one or two sizes are still left.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Scale up = a bigger machine. No code changes, and often the right first move for databases and stateful systems.</li>
+  <li>Grow the resource that is actually saturated: CPU, memory, disk I/O or network each fail differently.</li>
+  <li>Limits: a largest instance, paying for the peak all day, one failure domain, and resizes that usually need a restart or failover.</li>
+  <li>In Go, more cores help only without a hot lock. Go 1.25+ sets <code>GOMAXPROCS</code> from the container CPU limit; set <code>GOMEMLIMIT</code> to match the new memory.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#horizontal-scaling">Horizontal Scaling</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#garbage-collection">Garbage Collection</a> · <a href="#thread-safety">Thread Safety</a> · <a href="#read-replicas">Read Replicas</a> · <a href="#failover">Failover</a></p>
+`;
