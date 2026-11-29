@@ -740,3 +740,256 @@ pods per tick, t = 180 s .. 735 s:
 
 <p><strong>Related:</strong> <a href="#horizontal-scaling">Horizontal Scaling</a> · <a href="#cold-starts">Cold Starts</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#liveness-readiness-probes">Liveness &amp; Readiness Probes</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#cost-optimization">Cost Optimization</a></p>
 `;
+CONTENT["latency"] = `
+<p class="tldr"><strong>TL;DR</strong>: Latency is how long <em>one</em> operation takes, from the moment the caller asks to the moment it has the answer. Like a pizza delivery: the time on the clock is the phone call, plus the wait for a free oven, plus baking, plus the drive. Making the oven faster doesn't help if the shop is across the city, and most of the time in a web request is "the drive": round trips.</p>
+
+<h2>The problem it solves</h2>
+<p>Users feel latency directly. A page that needs 300 ms feels instant; the same page at 3 s feels broken. Inside a system, latency adds up: if a request calls four services one after another, their latencies <em>sum</em>, and any one of them can blow the whole budget. Throughput numbers ("we do 5,000 req/s") say nothing about how long each user waited (see <a href="#throughput">Throughput</a>).</p>
+<p>To make something faster you need to know <em>where</em> the time goes. "The API is slow" can mean a cold DNS lookup, a new TLS connection per call, a request stuck in a queue behind 200 others, a slow SQL query, or a server on another continent. Each has a different fix, and most of them have nothing to do with how fast your code runs.</p>
+
+<h2>How it works</h2>
+<p>Words first, because people use them loosely:</p>
+<ul>
+  <li><strong>Response time</strong>: what the client measures, end to end. Network both ways + waiting + work.</li>
+  <li><strong>Service time</strong>: time the server actually spends working on the request (your handler, the SQL query).</li>
+  <li><strong>Queueing time</strong>: time the request waits for a free worker, connection or CPU before work starts. It is zero when the system is idle and grows fast as it gets busy.</li>
+  <li><strong>Latency</strong>: in everyday use, a synonym for response time of one operation. Some authors (for example Kleppmann in <em>Designing Data-Intensive Applications</em>) reserve it for the time a request spends <em>waiting</em> to be handled. On this page, latency = how long one operation takes, as seen by its caller, and we say which part we mean.</li>
+</ul>
+<p>Here is one fresh HTTPS request to a server 20 ms away (round-trip time, RTT = 20 ms), broken into the phases you can actually measure:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 292" role="img" aria-label="Waterfall of one new HTTPS request with a 20 millisecond round trip. DNS lookup, often cached. TCP handshake, one round trip. TLS 1.3 handshake, one round trip. The request travels half a round trip, waits in a queue, the handler runs for 10 ms, the response travels back half a round trip, and the body downloads. About 92 ms total, of which only 10 ms is the handler.">
+  <defs><marker id="arr-lat-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="160" y="35" text-anchor="end">DNS lookup</text>
+  <rect class="box muted" x="170" y="20" width="55" height="20" rx="3"/>
+  <text x="233" y="34" class="small">to a resolver; often cached</text>
+  <text x="160" y="65" text-anchor="end">TCP handshake</text>
+  <rect class="box accent" x="225" y="50" width="110" height="20" rx="3"/>
+  <text x="343" y="64" class="small">1 RTT</text>
+  <text x="160" y="95" text-anchor="end">TLS 1.3 handshake</text>
+  <rect class="box accent" x="335" y="80" width="110" height="20" rx="3"/>
+  <text x="453" y="94" class="small">1 RTT (+ crypto)</text>
+  <text x="160" y="125" text-anchor="end">request on the wire</text>
+  <rect class="box accent" x="445" y="110" width="55" height="20" rx="3"/>
+  <text x="508" y="124" class="small">½ RTT</text>
+  <text x="160" y="155" text-anchor="end">waiting in queue</text>
+  <rect class="box bad" x="500" y="140" width="33" height="20" rx="3"/>
+  <text x="541" y="154" class="small">queueing time</text>
+  <text x="160" y="185" text-anchor="end">handler runs</text>
+  <rect class="box ok" x="533" y="170" width="55" height="20" rx="3"/>
+  <text x="596" y="184" class="small">service time</text>
+  <text x="160" y="215" text-anchor="end">response travels back</text>
+  <rect class="box accent" x="588" y="200" width="55" height="20" rx="3"/>
+  <text x="651" y="214" class="small">½ RTT</text>
+  <text x="160" y="245" text-anchor="end">body download</text>
+  <rect class="box accent" x="643" y="230" width="33" height="20" rx="3"/>
+  <text x="684" y="244" class="small">size/bandwidth</text>
+  <path class="line" d="M170 262 V268" style="stroke: var(--line)"/><text x="170" y="282" text-anchor="middle" class="small">0 ms</text>
+  <path class="line" d="M280 262 V268" style="stroke: var(--line)"/><text x="280" y="282" text-anchor="middle" class="small">20 ms</text>
+  <path class="line" d="M390 262 V268" style="stroke: var(--line)"/><text x="390" y="282" text-anchor="middle" class="small">40 ms</text>
+  <path class="line" d="M500 262 V268" style="stroke: var(--line)"/><text x="500" y="282" text-anchor="middle" class="small">60 ms</text>
+  <path class="line" d="M610 262 V268" style="stroke: var(--line)"/><text x="610" y="282" text-anchor="middle" class="small">80 ms</text>
+  <path class="line" d="M170 262 H700"/>
+</svg>
+<figcaption>Illustrative numbers. Of about 92 ms, the handler runs for 10. Three round trips (DNS aside) are pure distance, and two and a half of them pass before the server even sees the request. A new connection pays them all again.</figcaption>
+</figure>
+<ul>
+  <li><strong>DNS</strong> turns the hostname into an IP (<a href="#dns">DNS</a>). Usually cached by the OS or resolver; a cold lookup can cost one or more round trips to resolvers.</li>
+  <li><strong>TCP connect</strong>: SYN, SYN-ACK, then data. One RTT before the first byte can be sent (<a href="#tcp-vs-udp">TCP vs UDP</a>).</li>
+  <li><strong>TLS</strong>: TLS 1.3 needs one more RTT (TLS 1.2 needed two); resumed sessions can send early "0-RTT" data, at the cost of replay risk (<a href="#tls">TLS</a>). HTTP/3 over QUIC merges the transport and TLS handshakes into one RTT (<a href="#http-2-http-3">HTTP/2 &amp; HTTP/3</a>).</li>
+  <li><strong>Time to first byte (TTFB)</strong>: request out, queueing, service time, first response byte back. At least one RTT plus whatever the server does.</li>
+  <li><strong>Transfer</strong>: the rest of the body. Roughly size ÷ bandwidth, but TCP starts slow (congestion window), so a large response on a new connection takes extra round trips to ramp up.</li>
+</ul>
+
+<h3>The network floor: physics</h3>
+<p>Light in optical fibre travels at roughly 200,000 km/s, about two thirds of its speed in a vacuum. That gives a hard floor of about <strong>1 ms of RTT per 100 km</strong> of cable, before any router, queue or server adds anything. Real cable paths are longer than the straight line, so real RTTs are higher. No code change beats this; only moving the data closer (a <a href="#cdn">CDN</a>, a region near the user) or making fewer round trips does.</p>
+<pre><code>// Light in optical fibre covers roughly 200,000 km/s (about 2/3 of c),
+// so every 1,000 km of cable costs at least 5 ms each way.
+const fibreKmPerSec = 200_000
+
+func rttFloor(km float64) time.Duration {
+	return time.Duration(2 * km / fibreKmPerSec * float64(time.Second))
+}
+
+func Example_rttFloor() {
+	for _, km := range []float64{1, 100, 1_000, 6_000, 15_000} {
+		rtt := rttFloor(km)
+		// A fresh HTTPS request needs ~3 round trips before the first byte:
+		// TCP handshake, TLS 1.3 handshake, then request and response.
+		fmt.Printf("%-9s RTT &gt;= %-6v  new HTTPS request &gt;= %v&#92;n", fmt.Sprintf("%.0f km", km), rtt, 3*rtt)
+	}
+	// Output:
+	// 1 km      RTT &gt;= 10µs    new HTTPS request &gt;= 30µs
+	// 100 km    RTT &gt;= 1ms     new HTTPS request &gt;= 3ms
+	// 1000 km   RTT &gt;= 10ms    new HTTPS request &gt;= 30ms
+	// 6000 km   RTT &gt;= 60ms    new HTTPS request &gt;= 180ms
+	// 15000 km  RTT &gt;= 150ms   new HTTPS request &gt;= 450ms
+}</code></pre>
+<p>So a user 6,000 km from your only region waits at least 180 ms for the first byte of a brand-new HTTPS request, even if your handler takes 0 ms.</p>
+
+<h3>Latency budgets across a call chain</h3>
+<p>Behind the first hop, a request fans into other calls. Calls made one after another add up; independent calls made in parallel cost only the slowest one. Give the whole request a budget (a deadline) and pass what's left down the chain, so a deep call doesn't keep working after the user has given up (<a href="#timeouts">Timeouts</a>).</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Two timelines for the same API request with a 300 millisecond budget. Sequential: auth 20 ms, then database 60 ms, then recommendations 120 ms, then 30 ms of own work, finishing at 230 ms, near the budget. Parallel: auth 20 ms, then database and recommendations at the same time, then own work, finishing at 170 ms.">
+  <defs><marker id="arr-lat-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="30" class="title">Sequential</text>
+  <rect class="box accent" x="100" y="45" width="40" height="28" rx="3"/><text x="120" y="64" text-anchor="middle" class="small">auth</text>
+  <rect class="box accent" x="140" y="45" width="120" height="28" rx="3"/><text x="200" y="64" text-anchor="middle">DB 60 ms</text>
+  <rect class="box accent" x="260" y="45" width="240" height="28" rx="3"/><text x="380" y="64" text-anchor="middle">recommendations 120 ms</text>
+  <rect class="box ok" x="500" y="45" width="60" height="28" rx="3"/><text x="530" y="64" text-anchor="middle" class="small">own work</text>
+  <text x="568" y="64" class="small">done at 230 ms</text>
+
+  <text x="20" y="120" class="title">Parallel</text>
+  <rect class="box accent" x="100" y="135" width="40" height="28" rx="3"/><text x="120" y="154" text-anchor="middle" class="small">auth</text>
+  <rect class="box accent" x="140" y="135" width="120" height="28" rx="3"/><text x="200" y="154" text-anchor="middle">DB 60 ms</text>
+  <rect class="box accent" x="140" y="169" width="240" height="28" rx="3"/><text x="260" y="188" text-anchor="middle">recommendations 120 ms</text>
+  <rect class="box ok" x="380" y="150" width="60" height="28" rx="3"/><text x="410" y="169" text-anchor="middle" class="small">own work</text>
+  <text x="448" y="169" class="small">done at 170 ms</text>
+
+  <path class="line bad dashed" d="M700 20 V215"/>
+  <text x="700" y="232" text-anchor="middle" class="small">300 ms budget</text>
+  <path class="line" d="M100 215 H690" marker-end="url(#arr-lat-2)"/>
+  <text x="100" y="232" class="small">request arrives (0 ms)</text>
+</svg>
+<figcaption>Hypothetical service. The scale is 2 px per ms. Running independent calls concurrently (for example with <code>errgroup</code>) saves 60 ms; the slowest dependency still sets the floor.</figcaption>
+</figure>
+
+<h3>Measuring it honestly</h3>
+<ul>
+  <li><strong>Client side vs server side.</strong> A server-side timer starts when your handler runs, so it misses the network, TLS, and time spent waiting in the accept queue or load balancer. Only the client sees the full response time. Measure both: the gap between them is network plus queueing.</li>
+  <li><strong>Use a monotonic clock.</strong> In Go, <code>time.Now()</code> carries a monotonic reading, and <code>time.Since(start)</code> uses it, so an NTP step of the wall clock can't make a duration negative or huge. Don't subtract Unix timestamps from different machines to time a request: their clocks disagree (<a href="#clock-skew">Clock Skew</a>).</li>
+  <li><strong>Break it into phases.</strong> Go's <code>net/http/httptrace</code> fires hooks at DNS start/done, connect start/done, TLS handshake start/done, got connection (with a <code>Reused</code> flag), wrote request and first response byte. That tells you which phase grew. Distributed tracing does the same across services (<a href="#distributed-tracing">Distributed Tracing</a>).</li>
+  <li><strong>One number is never enough.</strong> Latency is a distribution. Report percentiles, not the average (<a href="#p99-latency">P99 Latency</a>).</li>
+  <li><strong>Coordinated omission.</strong> Gil Tene's name for when the measuring tool unknowingly coordinates with the system it measures and skips the worst samples. Typical case: a load generator that waits for each response before sending the next request. When the server stalls for 2 s, the tool simply stops sending, so it records one slow request instead of the hundreds that real users, arriving at their own pace, would have suffered. Fix: send at a fixed rate and measure from each request's <em>intended</em> send time (P99 Latency covers the correction).</li>
+</ul>
+
+<h3>Latency numbers to keep in your head</h3>
+<p>These come from the widely shared list "Latency Numbers Every Programmer Should Know", credited to Jeff Dean and originally compiled by Peter Norvig (numbers from about 2012). Hardware has moved since, so treat them as <strong>orders of magnitude</strong>, not specs. What still holds is the ratios.</p>
+<table>
+  <tr><th>Operation</th><th>Approx. time</th></tr>
+  <tr><td>L1 cache reference</td><td>0.5 ns</td></tr>
+  <tr><td>Mutex lock/unlock (uncontended)</td><td>25 ns</td></tr>
+  <tr><td>Main memory reference</td><td>100 ns</td></tr>
+  <tr><td>Compress 1 KB (Zippy/Snappy)</td><td>3 µs</td></tr>
+  <tr><td>Send 1 KB over a 1 Gbps network</td><td>10 µs</td></tr>
+  <tr><td>Random 4 KB read from SSD</td><td>150 µs</td></tr>
+  <tr><td>Read 1 MB sequentially from memory</td><td>250 µs</td></tr>
+  <tr><td>Round trip within a datacenter</td><td>500 µs</td></tr>
+  <tr><td>Read 1 MB sequentially from SSD</td><td>1 ms</td></tr>
+  <tr><td>Disk seek (spinning disk)</td><td>10 ms</td></tr>
+  <tr><td>Packet California → Netherlands → California</td><td>150 ms</td></tr>
+</table>
+<p>The lesson: one network round trip inside a datacenter costs as much as thousands of memory reads. Code that makes 50 sequential calls to Redis "because Redis is fast" spends 25 ms just on the wire.</p>
+
+<h3>How to reduce it</h3>
+<table>
+  <tr><th>Technique</th><th>What it removes</th><th>Watch out for</th></tr>
+  <tr><td>Connection reuse (keep-alive, pooling)</td><td>TCP + TLS handshakes: 2 RTTs per request</td><td>Idle pools too small; bodies not drained (<a href="#connection-pooling">Connection Pooling</a>)</td></tr>
+  <tr><td>HTTP/2 multiplexing, HTTP/3</td><td>Extra connections and their handshakes; QUIC saves a handshake RTT</td><td>Server and proxy support (<a href="#http-2-http-3">HTTP/2 &amp; HTTP/3</a>)</td></tr>
+  <tr><td>Fewer round trips: batch, pipeline, one query with a JOIN</td><td>N × RTT for N calls (<a href="#n-1-queries">N+1 Queries</a>)</td><td>Bigger single requests</td></tr>
+  <tr><td>Parallel calls</td><td>Sum → max of independent calls</td><td>More load downstream at once</td></tr>
+  <tr><td>Caching</td><td>The whole call on a hit (<a href="#caching">Caching</a>)</td><td>Staleness, cold cache after deploy</td></tr>
+  <tr><td>CDN / edge, regions near users</td><td>Distance: the speed-of-light floor (<a href="#cdn">CDN</a>)</td><td>Cost, data residency, consistency</td></tr>
+  <tr><td>Co-location (app and DB in the same zone)</td><td>Cross-zone or cross-region RTT per query</td><td>Less spread across failure domains</td></tr>
+  <tr><td>Async work (queue it, reply 202)</td><td>Slow side effects on the user's path (<a href="#message-queues">Message Queues</a>)</td><td>Eventual consistency, a status endpoint</td></tr>
+  <tr><td>Lower utilization (more capacity)</td><td>Queueing time</td><td>Cost (<a href="#throughput">Throughput</a>)</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>A Go client calls an <code>httptest</code> TLS server through a small local proxy that delays every byte by 10 ms in each direction, so the link behaves like a 20 ms RTT. The handler "works" for 5 ms. An <code>httptrace.ClientTrace</code> records when each phase starts and ends.</p>
+<pre><code>// phases records when each httptrace hook fired.
+type phases struct {
+	start, connStart, connDone, tlsStart, tlsDone, wrote, firstByte time.Time
+
+	reused bool
+}
+
+func trace(p *phases) *httptrace.ClientTrace {
+	return &amp;httptrace.ClientTrace{
+		ConnectStart:         func(_, _ string) { p.connStart = time.Now() },
+		ConnectDone:          func(_, _ string, _ error) { p.connDone = time.Now() },
+		TLSHandshakeStart:    func() { p.tlsStart = time.Now() },
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { p.tlsDone = time.Now() },
+		GotConn:              func(i httptrace.GotConnInfo) { p.reused = i.Reused },
+		WroteRequest:         func(httptrace.WroteRequestInfo) { p.wrote = time.Now() },
+		GotFirstResponseByte: func() { p.firstByte = time.Now() },
+	}
+}
+
+func ms(a, b time.Time) string {
+	if a.IsZero() || b.IsZero() {
+		return "    -  "
+	}
+	return fmt.Sprintf("%5.1fms", float64(b.Sub(a).Microseconds())/1000)
+}
+
+// (not shown: pipe and linkEmulator, a local TCP proxy that delivers
+// every byte 10 ms late in each direction, like a 20 ms RTT link)
+
+func main() {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * time.Millisecond) // service time: the work itself
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	far := linkEmulator(srv.Listener.Addr().String())
+
+	client := srv.Client()
+	tr := client.Transport.(*http.Transport)
+	d := net.Dialer{Control: func(_, _ string, _ syscall.RawConn) error {
+		time.Sleep(2 * oneWay) // TCP handshake: SYN out, SYN-ACK back = 1 RTT
+		return nil
+	}}
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return d.DialContext(ctx, network, far) // every byte crosses the "cable"
+	}
+
+	fmt.Println("req  reused  connect   tls       wait(TTFB)  total")
+	for i := 1; i &lt;= 3; i++ {
+		var p phases
+		req, _ := http.NewRequest("GET", srv.URL, nil)
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace(&amp;p)))
+		p.start = time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			panic(err)
+		}
+		io.Copy(io.Discard, resp.Body) // drain, or the connection can't be reused
+		resp.Body.Close()
+		fmt.Printf("%d    %-6v  %s  %s  %s    %s&#92;n", i, p.reused,
+			ms(p.connStart, p.connDone), ms(p.tlsStart, p.tlsDone),
+			ms(p.wrote, p.firstByte), ms(p.start, time.Now()))
+	}
+}</code></pre>
+<pre><code>$ go run .     (laptop run, Apple M4 Pro; simulated 20 ms RTT)
+req  reused  connect   tls       wait(TTFB)  total
+1    false    21.3ms   29.8ms   28.0ms     79.9ms
+2    true        -        -     28.1ms     28.3ms
+3    true        -        -     28.0ms     28.1ms</code></pre>
+<ul>
+  <li><strong>Request 1</strong> pays everything: about 20 ms to connect (1 RTT), about 25–30 ms for TLS (1 RTT plus the crypto work), then about 28 ms to the first byte (1 RTT + 5 ms service + scheduling overhead). About 75–80 ms in total for 5 ms of work.</li>
+  <li><strong>Requests 2 and 3</strong> report <code>reused=true</code>: no connect and no TLS phase, so they cost one round trip plus the work, about 28 ms. Connection reuse cut the response time by almost two thirds.</li>
+  <li>The connection was only reusable because the body was read to EOF and closed. Skip <code>io.Copy(io.Discard, …)</code> or <code>Close</code> and the <code>net/http</code> docs warn the transport may not be able to reuse it; every call then pays the handshakes again.</li>
+  <li>Go's default <code>http.Transport</code> keeps at most 2 idle connections per host (<code>DefaultMaxIdleConnsPerHost = 2</code>). A service making 50 concurrent calls to one backend will keep opening and closing connections; raise <code>MaxIdleConnsPerHost</code> to match your concurrency.</li>
+</ul>
+<p><strong>Real-world scenario (hypothetical).</strong> A checkout API runs in one region; users on another continent see 900 ms p50. Tracing shows the handler takes 60 ms. The rest: the mobile client opens a new connection per call (2 extra RTTs at 140 ms each), and the page makes three API calls in sequence. Reusing one HTTP/2 connection and merging the three calls into one endpoint drops it to about 350 ms. A CDN for static assets and a read-only edge cache for the product catalogue bring the common path to about 200 ms. The Go handler was never changed.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Optimizing code when the time is in the network.</strong> Measure phases first. Shaving 2 ms of CPU off a handler doesn't matter when each request pays 60 ms of handshakes.</li>
+  <li><strong>Creating an <code>http.Client</code> (or DB connection) per request.</strong> Each new client means a new connection pool and full handshakes every time. Create clients once and share them; they are safe for concurrent use.</li>
+  <li><strong>Timing only on the server.</strong> Handler metrics look great while users wait in a load balancer queue or on a slow TLS handshake. Add client-side or edge measurements.</li>
+  <li><strong>Averaging.</strong> A 50 ms mean can hide a 2 s p99. Always look at the distribution (<a href="#p99-latency">P99 Latency</a>, <a href="#tail-latency">Tail Latency</a>).</li>
+  <li><strong>Ignoring queueing.</strong> Service time stays flat while response time explodes as utilization nears 100%. Latency problems under load are usually capacity problems (<a href="#throughput">Throughput</a>).</li>
+  <li><strong>No deadline propagation.</strong> Without a budget passed down via <code>context</code>, deep calls keep working for a user who left, which adds load and makes the next requests slower too.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Response time = network round trips + queueing time + service time. Find out which one dominates before you change anything.</li>
+  <li>Distance sets a floor: about 1 ms of RTT per 100 km of fibre. A new HTTPS connection costs about 3 RTTs before the first byte.</li>
+  <li>The cheapest wins are fewer round trips: reuse connections, batch, parallelize independent calls, cache, move data closer.</li>
+  <li>Measure from the client with a monotonic clock, split it into phases with <code>httptrace</code> or tracing, and report percentiles.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#throughput">Throughput</a> · <a href="#p99-latency">P99 Latency</a> · <a href="#tail-latency">Tail Latency</a> · <a href="#timeouts">Timeouts</a> · <a href="#tls">TLS</a> · <a href="#cdn">CDN</a></p>
+`;
