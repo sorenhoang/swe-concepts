@@ -993,3 +993,248 @@ req  reused  connect   tls       wait(TTFB)  total
 
 <p><strong>Related:</strong> <a href="#throughput">Throughput</a> · <a href="#p99-latency">P99 Latency</a> · <a href="#tail-latency">Tail Latency</a> · <a href="#timeouts">Timeouts</a> · <a href="#tls">TLS</a> · <a href="#cdn">CDN</a></p>
 `;
+CONTENT["throughput"] = `
+<p class="tldr"><strong>TL;DR</strong>: Throughput is how much work a system finishes per unit of time: requests per second, rows per second, jobs per hour. Think of a motorway: throughput is cars per hour past a point, latency is how long one car's trip takes. Adding lanes raises cars per hour without making any car faster, and a jam at one exit sets the pace for everyone behind it.</p>
+
+<h2>The problem it solves</h2>
+<p>Capacity questions are throughput questions. "Can we handle the launch?" really means: at the traffic we expect, does every stage finish work at least as fast as it arrives, <em>while keeping latency acceptable</em>? If arrivals outpace completions even slightly, the queue grows without limit and latency grows with it.</p>
+<p>Throughput and <a href="#latency">latency</a> are linked but not the same thing. A batch job can have great throughput and terrible latency (a million rows an hour, each waiting 30 minutes). A single-threaded service can answer in 2 ms and still fall over at 600 req/s. You need both numbers, measured together.</p>
+
+<h2>How it works</h2>
+<h3>Units: say what you count</h3>
+<ul>
+  <li><strong>Requests (or operations) per second</strong>: API servers, databases (queries/s, transactions/s).</li>
+  <li><strong>Bytes per second</strong>: networks, disks, object storage. A 1 Gbps link is about 125 MB/s before protocol overhead.</li>
+  <li><strong>Jobs or messages per second</strong>: queues, batch pipelines. One job may be one row or one million.</li>
+</ul>
+<p>"Throughput" without the unit, the payload size and the latency it was measured at is not a useful number.</p>
+
+<h3>Little's Law</h3>
+<p>For any stable system (work arrives no faster, on average, than it can be finished), John Little proved in 1961 that, averaged over a long period:</p>
+<p style="text-align:center"><strong>L = λ × W</strong></p>
+<ul>
+  <li><strong>L</strong>: average number of items in the system (in flight: waiting plus being served).</li>
+  <li><strong>λ</strong> (lambda): average arrival rate, which in a stable system equals throughput.</li>
+  <li><strong>W</strong>: average time an item spends in the system (its response time).</li>
+</ul>
+<p>It holds whatever the arrival pattern or service time distribution. Rearranged, it is the most useful capacity formula you have: <strong>throughput = concurrency ÷ latency</strong>.</p>
+<p><strong>Worked example.</strong> A service gets 2,000 req/s and each request takes 50 ms on average. Then on average 2,000 × 0.05 = <strong>100 requests are in flight</strong>. If each in-flight request holds a database connection for the whole 50 ms, a pool of 20 connections caps you at 20 ÷ 0.05 = 400 req/s, and the other requests queue for a connection (<a href="#connection-pooling">Connection Pooling</a>). If you can only run 64 goroutines doing that work, the ceiling is 64 ÷ 0.05 = 1,280 req/s. If latency doubles to 100 ms because a dependency slowed down, the same 64 slots now give only 640 req/s: <strong>slower dependencies cut your throughput</strong>, even though your own code did not change.</p>
+
+<h3>The slowest stage sets the pace</h3>
+<p>A request crosses several stages, and each has a maximum rate. End-to-end throughput can't exceed the smallest one, the <strong>bottleneck</strong>. Making any other stage faster changes nothing.</p>
+<figure class="diagram">
+<svg viewBox="0 30 780 166" role="img" aria-label="A request pipeline with four stages and their maximum rates. Load balancer 20,000 requests per second. API pods 3,000 requests per second. Database pool, 20 connections at 5 ms per query is 4,000 queries per second, and each request makes 2 queries, so 2,000 requests per second: the bottleneck. Cache 50,000 per second. End-to-end throughput is at most 2,000 requests per second.">
+  <defs><marker id="arr-thru-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="50" width="140" height="56" rx="8"/><text x="90" y="74" text-anchor="middle">load balancer</text><text x="90" y="94" text-anchor="middle" class="small">20,000 req/s</text>
+  <rect class="box" x="210" y="50" width="140" height="56" rx="8"/><text x="280" y="74" text-anchor="middle">API pods</text><text x="280" y="94" text-anchor="middle" class="small">3,000 req/s</text>
+  <rect class="box bad" x="400" y="50" width="170" height="56" rx="8"/><text x="485" y="74" text-anchor="middle">DB pool (bottleneck)</text><text x="485" y="94" text-anchor="middle" class="small">2,000 req/s</text>
+  <rect class="box muted" x="620" y="50" width="140" height="56" rx="8"/><text x="690" y="74" text-anchor="middle">cache</text><text x="690" y="94" text-anchor="middle" class="small">50,000 req/s</text>
+  <path class="line" d="M160 78 H206" marker-end="url(#arr-thru-1)"/>
+  <path class="line" d="M350 78 H396" marker-end="url(#arr-thru-1)"/>
+  <path class="line dashed" d="M570 78 H616" marker-end="url(#arr-thru-1)"/>
+  <text x="485" y="132" text-anchor="middle" class="small">20 conns ÷ 5 ms per query = 4,000 queries/s</text>
+  <text x="485" y="148" text-anchor="middle" class="small">÷ 2 queries per request = 2,000 req/s</text>
+  <text x="390" y="184" text-anchor="middle" class="title">End-to-end throughput ≤ min(20,000, 3,000, 2,000) = 2,000 req/s</text>
+</svg>
+<figcaption>Hypothetical numbers. Adding API pods (<a href="#horizontal-scaling">horizontal scaling</a>) does nothing here: it only queues more requests in front of the database pool. Find the bottleneck first, then widen <em>that</em>.</figcaption>
+</figure>
+
+<h3>The throughput–latency curve</h3>
+<p>Push more load into a system and it goes through three regions. At low load, throughput rises one-for-one with offered load and latency is flat (just service time). Near capacity, throughput flattens and latency rises steeply, because requests now wait in queues. Past capacity, throughput can actually <em>fall</em>: requests time out after using resources, clients retry and add more load, and the system spends its time on work nobody will use.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 270" role="img" aria-label="Two charts. Left: throughput rises linearly with offered load up to 100 percent of capacity, then plateaus; past that, a dashed curve shows collapse from timeouts, retries and thrashing. Right: response time in multiples of service time against utilization, from the M/M/1 queue formula one over one minus rho. It is flat at first, 2 times at 50 percent, 5 times at 80 percent, and 20 times at 95 percent.">
+  <defs><marker id="arr-thru-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M60 230 V45" marker-end="url(#arr-thru-2)"/>
+  <path class="line" d="M60 230 H365" marker-end="url(#arr-thru-2)"/>
+  <text x="66" y="54" class="small">throughput</text>
+  <text x="360" y="262" text-anchor="end" class="small">offered load (% of capacity)</text>
+  <path class="line ok" d="M60 230 L253.333 88.3333 H350"/>
+  <path class="line bad dashed" d="M263 88.3333 C292 88.3333 311.333 130.833 346.133 180.417"/>
+  <path class="line dashed" d="M60 88.3333 H253.333" style="stroke: var(--line)"/>
+  <text x="54" y="92.3333" text-anchor="end" class="small">max</text>
+  <text x="114.133" y="142.167" text-anchor="middle" class="small">grows with load</text>
+  <text x="301.667" y="80.3333" text-anchor="middle" class="small">plateau</text>
+  <text x="268.8" y="179" text-anchor="middle" class="small">collapse: timeouts,</text>
+  <text x="268.8" y="193" text-anchor="middle" class="small">retries, thrashing</text>
+  <text x="60" y="246" text-anchor="middle" class="small">0</text>
+  <text x="156.667" y="246" text-anchor="middle" class="small">50</text>
+  <text x="253.333" y="246" text-anchor="middle" class="small">100</text>
+  <text x="350" y="246" text-anchor="middle" class="small">150</text>
+  <text x="205" y="24" text-anchor="middle" class="title">Throughput vs offered load</text>
+  <path class="line" d="M450 230 V45" marker-end="url(#arr-thru-2)"/>
+  <path class="line" d="M450 230 H755" marker-end="url(#arr-thru-2)"/>
+  <text x="456" y="54" class="small">response time (× service time)</text>
+  <text x="750" y="262" text-anchor="end" class="small">utilization ρ</text>
+  <path class="line accent" d="M450.0 221.5 L452.9 221.4 L455.8 221.3 L458.7 221.2 L461.6 221.1 L464.5 221.1 L467.4 221.0 L470.3 220.9 L473.2 220.8 L476.1 220.7 L479.0 220.6 L481.9 220.4 L484.8 220.3 L487.7 220.2 L490.6 220.1 L493.5 220.0 L496.4 219.9 L499.3 219.8 L502.2 219.6 L505.1 219.5 L508.0 219.4 L510.9 219.2 L513.8 219.1 L516.7 219.0 L519.6 218.8 L522.5 218.7 L525.4 218.5 L528.3 218.4 L531.2 218.2 L534.1 218.0 L537.0 217.9 L539.9 217.7 L542.8 217.5 L545.7 217.3 L548.6 217.1 L551.5 216.9 L554.4 216.7 L557.3 216.5 L560.2 216.3 L563.1 216.1 L566.0 215.8 L568.9 215.6 L571.8 215.3 L574.7 215.1 L577.6 214.8 L580.5 214.5 L583.4 214.3 L586.3 214.0 L589.2 213.7 L592.1 213.3 L595.0 213.0 L597.9 212.7 L600.8 212.3 L603.7 211.9 L606.6 211.5 L609.5 211.1 L612.4 210.7 L615.3 210.2 L618.2 209.8 L621.1 209.3 L624.0 208.8 L626.9 208.2 L629.8 207.6 L632.7 207.0 L635.6 206.4 L638.5 205.7 L641.4 205.0 L644.3 204.2 L647.2 203.4 L650.1 202.6 L653.0 201.7 L655.9 200.7 L658.8 199.6 L661.7 198.5 L664.6 197.3 L667.5 196.0 L670.4 194.6 L673.3 193.0 L676.2 191.4 L679.1 189.5 L682.0 187.5 L684.9 185.3 L687.8 182.8 L690.7 180.0 L693.6 176.9 L696.5 173.3 L699.4 169.3 L702.3 164.6 L705.2 159.2 L708.1 152.7 L711.0 145.0 L713.9 135.6 L716.8 123.7 L719.7 108.6 L722.6 88.3 L725.5 60.0"/>
+  <text x="444" y="225.5" text-anchor="end" class="small">1×</text>
+  <text x="444" y="191.5" text-anchor="end" class="small">5×</text>
+  <text x="444" y="149" text-anchor="end" class="small">10×</text>
+  <text x="444" y="64" text-anchor="end" class="small">20×</text>
+  <text x="450" y="246" text-anchor="middle" class="small">0</text>
+  <text x="595" y="246" text-anchor="middle" class="small">0.5</text>
+  <text x="682" y="246" text-anchor="middle" class="small">0.8</text>
+  <text x="740" y="246" text-anchor="middle" class="small">1</text>
+  <path class="line dashed" d="M682 230 V187.5" style="stroke: var(--line)"/>
+  <text x="674" y="183.5" text-anchor="end" class="small">knee: 80% busy = 5×</text>
+  <text x="717.5" y="70" text-anchor="end" class="small">95% = 20×</text>
+  <text x="595" y="24" text-anchor="middle" class="title">Response time vs utilization</text>
+</svg>
+<figcaption>Left: shape only (the collapse is illustrative). Right: computed from the M/M/1 formula W = S ÷ (1 − ρ). Real systems differ in detail, but the knee is always there.</figcaption>
+</figure>
+<p>The right-hand chart is the classic single-server queue (M/M/1: random arrivals, random service times, one server). With utilization ρ = arrival rate ÷ capacity and average service time S, queueing theory gives an average time waiting in queue of <strong>S × ρ / (1 − ρ)</strong>, so an average response time of <strong>S / (1 − ρ)</strong>:</p>
+<table>
+  <tr><th>Utilization ρ</th><th>50%</th><th>80%</th><th>90%</th><th>95%</th><th>99%</th></tr>
+  <tr><td>Response time (× service time)</td><td>2×</td><td>5×</td><td>10×</td><td>20×</td><td>100×</td></tr>
+</table>
+<p>This is why "the CPU is only at 85%" is not reassuring, and why capacity plans target 50–70% utilization at peak rather than 95%. Going from 90% to 95% busy doubles the wait. Servers with many workers (M/M/c) stay flat longer and then bend more sharply, but the shape is the same.</p>
+
+<h3>Levers</h3>
+<table>
+  <tr><th>Lever</th><th>How it helps throughput</th><th>Cost in latency (and other costs)</th></tr>
+  <tr><td><strong>More concurrency</strong> (workers, goroutines, pods)</td><td>More items served at once, up to the bottleneck (Little's Law)</td><td>None until contention; past the bottleneck it only grows queues</td></tr>
+  <tr><td><strong>Concurrency limit</strong> (semaphore, bounded pool)</td><td>Keeps the system at its best point instead of thrashing</td><td>Excess requests wait or get rejected fast (<a href="#backpressure">Backpressure</a>, <a href="#rate-limiting">Rate Limiting</a>)</td></tr>
+  <tr><td><strong>Batching</strong></td><td>Pays the fixed cost (round trip, commit, syscall) once per batch</td><td>Each item waits for the batch to fill or a timer; bigger calls take longer</td></tr>
+  <tr><td><strong>Pipelining</strong></td><td>Sends the next request before the previous reply arrives; hides round trips</td><td>Small; ordering and error handling get harder</td></tr>
+  <tr><td><strong>Connection pooling</strong></td><td>Removes handshakes from each request</td><td>A too-small pool becomes the bottleneck (<a href="#connection-pooling">Connection Pooling</a>)</td></tr>
+  <tr><td><strong>Async queue</strong></td><td>Accepts bursts at intake speed; workers drain at their own rate</td><td>Work completes later; queue can grow without bound (<a href="#message-queues">Message Queues</a>)</td></tr>
+  <tr><td><strong>Caching</strong></td><td>Hits skip the slow stage entirely, freeing the bottleneck</td><td>Usually lowers latency too; staleness (<a href="#caching">Caching</a>)</td></tr>
+  <tr><td><strong>Less work per item</strong> (better query, fewer allocations)</td><td>Lower service time raises capacity at the same concurrency</td><td>None; usually the best lever, if you can find it</td></tr>
+</table>
+
+<h3>Measuring throughput</h3>
+<ul>
+  <li><strong>Micro-benchmarks</strong> with <code>testing.B</code>. Since Go 1.24, write the loop as <code>for b.Loop() { … }</code>: it runs the body enough times and excludes setup before the loop from the timing. <code>-benchmem</code> adds bytes and allocations per operation, and <code>b.ReportMetric</code> lets you report a custom rate such as rows/s. A benchmark tells you the cost of one operation, not how the whole service behaves under load.</li>
+  <li><strong>Load tests</strong> drive the real service with tools such as hey, wrk, k6 or vegeta. Know which model your tool uses. In a <strong>closed model</strong> a fixed number of virtual users each send the next request only after the previous one finishes (k6: "the next iteration doesn't start until the previous one finishes"), so a slow server automatically receives less load. In an <strong>open model</strong> requests arrive at a set rate whatever the response times (k6's arrival-rate executors), like real users on the internet. Closed-model tests hide overload and suffer from coordinated omission (<a href="#p99-latency">P99 Latency</a>).</li>
+  <li><strong>Report throughput with latency.</strong> "4,000 req/s" means nothing alone. Report "4,000 req/s at p99 &lt; 150 ms, 0.1% errors", and the highest rate that still meets your <a href="#slos">SLO</a>. That is your usable capacity.</li>
+</ul>
+
+<h2>Example</h2>
+<p><strong>1. Find the plateau.</strong> A service with 8 workers, each request taking 10 ms of (simulated) work. Its theoretical capacity is 8 ÷ 10 ms = 800 req/s. A closed-loop load test runs 1, 2, 4 … 64 clients for one second each and checks Little's Law on the measured numbers.</p>
+<pre><code>const (
+	workers     = 8                     // concurrency limit of the service
+	serviceTime = 10 * time.Millisecond // work per request
+	runFor      = time.Second
+)
+
+// pool is the service: a fixed set of workers pulling from one queue.
+// Its capacity is workers / serviceTime = 8 / 10 ms = 800 req/s.
+func pool(jobs &lt;-chan chan struct{}) {
+	for range workers {
+		go func() {
+			for done := range jobs {
+				time.Sleep(serviceTime)
+				close(done)
+			}
+		}()
+	}
+}
+
+// load runs a closed-loop test: &#96;clients&#96; callers, each sends the next
+// request as soon as the previous one returns.
+func load(jobs chan&lt;- chan struct{}, clients int) (tput float64, avg, p99 time.Duration) {
+	var (
+		mu   sync.Mutex
+		lats []time.Duration
+		wg   sync.WaitGroup
+	)
+	deadline := time.Now().Add(runFor)
+	start := time.Now()
+	for range clients {
+		wg.Go(func() {
+			for time.Now().Before(deadline) {
+				t := time.Now()
+				done := make(chan struct{})
+				jobs &lt;- done
+				&lt;-done
+				d := time.Since(t) // monotonic clock: safe against wall-clock jumps
+				mu.Lock()
+				lats = append(lats, d)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	slices.Sort(lats)
+	var sum time.Duration
+	for _, l := range lats {
+		sum += l
+	}
+	return float64(len(lats)) / elapsed.Seconds(),
+		sum / time.Duration(len(lats)), lats[len(lats)*99/100]
+}</code></pre>
+<pre><code>func main() {
+	jobs := make(chan chan struct{}, 1024)
+	pool(jobs)
+	fmt.Println("clients  throughput  avg latency  p99 latency  Little: λ×W")
+	for _, c := range []int{1, 2, 4, 8, 16, 32, 64} {
+		tput, avg, p99 := load(jobs, c)
+		fmt.Printf("%7d  %6.0f/s   %8.1fms   %8.1fms   %6.1f&#92;n", c, tput,
+			ms(avg), ms(p99), tput*avg.Seconds())
+	}
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }</code></pre>
+<pre><code>$ go run .     (laptop run, Apple M4 Pro; 1 s per row)
+clients  throughput  avg latency  p99 latency  Little: λ×W
+      1      92/s       10.9ms       11.6ms      1.0
+      2     183/s       10.9ms       13.4ms      2.0
+      4     362/s       11.0ms       17.6ms      4.0
+      8     733/s       10.9ms       11.3ms      8.0
+     16     738/s       21.6ms       22.7ms     15.9
+     32     736/s       42.8ms       44.6ms     31.5
+     64     734/s       84.1ms       88.7ms     61.7</code></pre>
+<ul>
+  <li><strong>1 to 8 clients</strong>: throughput doubles with clients and latency stays at the service time. Every client finds a free worker.</li>
+  <li><strong>8 clients onward</strong>: throughput is stuck at about 735 req/s. Extra clients just wait in the queue: latency doubles each time clients double (22, 43, 84 ms). That is the knee. (The plateau is below 800 because <code>time.Sleep(10ms)</code> really takes about 10.9 ms on this laptop: 8 ÷ 10.9 ms ≈ 734.)</li>
+  <li><strong>Little's Law checks out</strong>: throughput × average latency comes back as roughly the number of clients, which in a closed loop is the number of requests in flight (L). The small gap at high concurrency is the time each client spends between requests and the drain at the end of each run.</li>
+  <li>The p99 column climbs with the average because the queue grows with clients. In an open-model test, arriving above 735 req/s would make it grow without limit.</li>
+</ul>
+
+<p><strong>2. Batching.</strong> A simulated database insert costs a fixed 2 ms per call (round trip and commit) plus 20 µs per row. The benchmark reports rows per second for batch sizes 1, 10 and 100.</p>
+<pre><code>// insert simulates one database round trip: a fixed 2 ms per call
+// (network + commit) plus 20 µs per row written.
+func insert(rows []int) {
+	time.Sleep(2*time.Millisecond + time.Duration(len(rows))*20*time.Microsecond)
+}
+
+func BenchmarkInsert(b *testing.B) {
+	for _, size := range []int{1, 10, 100} {
+		b.Run(fmt.Sprintf("batch=%d", size), func(b *testing.B) {
+			rows := make([]int, size)
+			for b.Loop() {
+				insert(rows)
+			}
+			b.ReportMetric(float64(b.N*size)/b.Elapsed().Seconds(), "rows/s")
+		})
+	}
+}</code></pre>
+<pre><code>$ go test -run '^$' -bench Insert -benchmem
+cpu: Apple M4 Pro
+BenchmarkInsert/batch=1-12               531    2287655 ns/op        437.1 rows/s        0 B/op        0 allocs/op
+BenchmarkInsert/batch=10-12              450    2544850 ns/op       3930 rows/s        0 B/op        0 allocs/op
+BenchmarkInsert/batch=100-12             264    4487277 ns/op      22285 rows/s        0 B/op        0 allocs/op</code></pre>
+<p>Laptop numbers. Batches of 100 move about 50× more rows per second than single inserts (22,285 vs 437 rows/s), because the 2 ms fixed cost is paid once per 100 rows. The price is in the ns/op column: each call takes 4.5 ms instead of 2.3 ms, and in a real system a row may also wait for its batch to fill. So batchers flush on <em>size or time</em>, whichever comes first (for example 100 rows or 10 ms).</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> At 09:00 an order API's traffic jumps from 400 to 2,400 req/s. Each request holds a database connection for about 8 ms, and the pool has 20 connections per pod across 6 pods: 120 ÷ 0.008 = 15,000 req/s of pool capacity, so that's fine. But each request also makes a 40 ms call to a pricing service through an <code>http.Client</code> left at the default 2 idle connections per host. New connections pile up, pricing latency climbs to 200 ms, and by Little's Law in-flight requests jump from 2,400 × 0.05 = 120 to 2,400 × 0.21 ≈ 500. The pods hit their worker limits and the API plateaus at about 1,700 req/s while p99 heads past 2 s. Raising <code>MaxIdleConnsPerHost</code> and caching prices for 30 s brings pricing back to 40 ms and the plateau above 4,000 req/s without adding a pod.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Scaling the wrong stage.</strong> More API pods in front of a saturated database just add queueing and connection pressure. Find the stage with the highest utilization first.</li>
+  <li><strong>Running at 90%+ utilization.</strong> It looks efficient on a dashboard, but queueing makes latency several times the service time and leaves no room for spikes. Plan for headroom.</li>
+  <li><strong>Unbounded queues and goroutines.</strong> Accepting everything doesn't raise throughput past the bottleneck; it only turns overload into memory growth and timeouts. Bound the work in flight and push back (<a href="#backpressure">Backpressure</a>).</li>
+  <li><strong>Quoting throughput without latency.</strong> Any system can post a big req/s number if nobody checks how long requests took or how many failed. Always report the pair, plus errors.</li>
+  <li><strong>Closed-loop load tests.</strong> They slow down when the server slows down, so they never show overload. Use an open, fixed-rate model to find the real breaking point.</li>
+  <li><strong>Batching on the latency-critical path without a timer.</strong> A batch that waits to fill at low traffic adds unbounded delay. Flush on size or time.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Throughput is completed work per unit time; always state the unit and the latency it was measured at.</li>
+  <li>Little's Law, L = λW: throughput = concurrency ÷ latency. Slower dependencies cut throughput, and in-flight work tells you pool and worker sizes.</li>
+  <li>The slowest stage sets the pace, and latency explodes as utilization nears 100% (S ÷ (1 − ρ)). Keep headroom.</li>
+  <li>Levers: bounded concurrency, batching, pipelining, pooling, async queues, caching, less work per item. Each trades a little latency or complexity for capacity.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#latency">Latency</a> · <a href="#p99-latency">P99 Latency</a> · <a href="#backpressure">Backpressure</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#message-queues">Message Queues</a> · <a href="#horizontal-scaling">Horizontal Scaling</a></p>
+`;
