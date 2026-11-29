@@ -1796,3 +1796,234 @@ hedge @10ms   p50 2.1ms  p95 3.2ms  p99 12.4ms p99.9 80.2ms hedges  84 (4.2%)  s
 
 <p><strong>Related:</strong> <a href="#p99-latency">P99 Latency</a> · <a href="#load-balancing">Load Balancing</a> · <a href="#timeouts">Timeouts</a> · <a href="#retries">Retries</a> · <a href="#idempotency">Idempotency</a> · <a href="#garbage-collection">Garbage Collection</a></p>
 `;
+CONTENT["cold-starts"] = `
+<p class="tldr"><strong>TL;DR</strong>: A cold start is the extra time the <em>first</em> request to a brand-new instance pays while the platform fetches your code, boots the runtime and runs your setup. Think of a restaurant that opens a new kitchen at the dinner rush: the first customer waits while the ovens heat up. You fix it by keeping a few kitchens hot, by heating them faster, or by making sure no customer is sent to a cold one.</p>
+
+<h2>The problem it solves</h2>
+<p>Every platform that adds instances on demand has a gap between "we need another instance" and "that instance can answer quickly". Serverless functions scale to zero and back, autoscalers add pods during a spike, and every deploy replaces warm instances with fresh ones. The request that lands on a fresh instance pays for everything that has not happened yet:</p>
+<ul>
+  <li><strong>Getting the code</strong>: downloading a zip, or pulling a container image layer by layer.</li>
+  <li><strong>Booting the runtime</strong>: starting a microVM or container, loading the language runtime (a JVM, Node.js, Python) or just exec-ing a Go binary.</li>
+  <li><strong>Your initialization</strong>: package-level variables and <code>init()</code> in Go, reading config and secrets, creating SDK clients, opening database connections.</li>
+  <li><strong>Warming up</strong>: empty in-process caches, a JIT that has not compiled hot paths yet, no TLS sessions or pooled connections.</li>
+</ul>
+<p>On a steady service this is a rare event. It becomes visible exactly when it hurts: during a traffic spike (many new instances at once), right after a deploy, and on low-traffic functions where most requests find no warm instance. AWS's Lambda guide says cold starts typically occur in under 1% of invocations and range from under 100 ms to over 1 second. That 1% sits squarely in your <a href="#p99-latency">p99</a>.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 280" role="img" aria-label="Timeline comparing a cold and a warm request. Cold: fetch code or image, start runtime, run your init, then the handler; the request waits through all four. Lambda reports runtime start plus init as Init Duration. Warm: only the handler runs, because the environment is reused with its globals, open connections and /tmp.">
+  <defs><marker id="arr-cold-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="85" class="title">Cold</text>
+  <rect class="box muted" x="110" y="60" width="140" height="40" rx="4"/><text x="180" y="85" text-anchor="middle">fetch code/image</text>
+  <rect class="box accent" x="250" y="60" width="130" height="40" rx="4"/><text x="315" y="85" text-anchor="middle">start runtime</text>
+  <rect class="box accent" x="380" y="60" width="140" height="40" rx="4"/><text x="450" y="85" text-anchor="middle">run your init</text>
+  <rect class="box ok" x="520" y="60" width="100" height="40" rx="4"/><text x="570" y="85" text-anchor="middle">handler</text>
+  <path class="line accent" d="M250 52 V42 H520 V52"/>
+  <text x="385" y="34" text-anchor="middle" class="small">Lambda reports this part as Init Duration</text>
+  <path class="line bad" d="M110 108 V118 H520 V108"/>
+  <text x="315" y="136" text-anchor="middle" class="small">cold start: the first request waits through all of this</text>
+
+  <text x="20" y="195" class="title">Warm</text>
+  <rect class="box ok" x="110" y="170" width="100" height="40" rx="4"/><text x="160" y="195" text-anchor="middle">handler</text>
+  <text x="225" y="187" class="small">environment reused: globals, open connections,</text>
+  <text x="225" y="202" class="small">cached data and /tmp are still there</text>
+
+  <path class="line dashed" d="M110 50 V222" style="stroke: var(--line)"/>
+  <path class="line" d="M110 238 H740" marker-end="url(#arr-cold-1)"/>
+  <text x="110" y="258" class="small">request arrives</text>
+  <text x="740" y="258" text-anchor="end" class="small">time</text>
+</svg>
+<figcaption>A warm request skips straight to the handler. Everything to the left of "handler" on the cold row is the cold start.</figcaption>
+</figure>
+
+<h3>What it looks like on each platform</h3>
+<ul>
+  <li><strong>AWS Lambda.</strong> The execution environment lifecycle has an <code>Init</code> phase (start extensions, bootstrap the runtime, run your static code), then <code>Invoke</code>. On demand, Init is limited to 10 seconds; if it doesn't finish, Lambda retries it during the first invocation under the function timeout. The <code>REPORT</code> log line of a cold invocation carries an <code>Init Duration</code> field; the Lambda docs show this documented example: <code>REPORT RequestId: … Duration: 3016.78 ms Billed Duration: 3101 ms Memory Size: 128 MB Max Memory Used: 31 MB Init Duration: 84.00 ms Status: timeout</code>. After a response, the environment is frozen and may be thawed for the next request, but Lambda still recycles environments every few hours. You are billed for Init time.</li>
+  <li><strong>Containers (Cloud Run, Kubernetes, ECS).</strong> The scheduler places the instance (on Kubernetes, possibly after the Cluster Autoscaler or Karpenter adds a node, which is far slower than the pod itself), the image is pulled unless the node has it cached, the process starts, and traffic is routed only once the readiness check passes. Big images and slow startup make <a href="#autoscaling">autoscaling</a> late: the spike is already hitting the old instances while new ones boot.</li>
+  <li><strong>Runtimes with a JIT</strong> (JVM, .NET). They pay class loading and framework start-up, then run slower until hot code is compiled. A Go binary is compiled ahead of time, so the runtime part is small; what remains is your own init and the network warm-up.</li>
+  <li><strong>After every deploy.</strong> Even with no scale-out, a <a href="#rolling-deployments">rolling deployment</a> swaps warm instances for cold ones: empty caches, no pooled connections.</li>
+</ul>
+
+<h3>An instance's life</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 260" role="img" aria-label="State machine of an instance. No instance goes to starting on a request or scale-out. Starting goes to ready when init is done and the probe passes. Ready goes to idle when there is no traffic, and idle goes back to ready on the next request, which is a warm start. Idle goes to reclaimed after an idle timeout, a recycle or a deploy. From reclaimed, the next request pays a cold start again.">
+  <defs><marker id="arr-cold-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box muted" x="20" y="60" width="130" height="44" rx="8"/><text x="85" y="87" text-anchor="middle">no instance</text>
+  <rect class="box accent" x="230" y="60" width="130" height="44" rx="8"/><text x="295" y="79" text-anchor="middle">starting</text><text x="295" y="95" text-anchor="middle" class="small">fetch · boot · init</text>
+  <rect class="box ok" x="440" y="60" width="130" height="44" rx="8"/><text x="505" y="79" text-anchor="middle">ready (warm)</text><text x="505" y="95" text-anchor="middle" class="small">serves requests</text>
+  <rect class="box" x="650" y="60" width="110" height="44" rx="8"/><text x="705" y="79" text-anchor="middle">idle</text><text x="705" y="95" text-anchor="middle" class="small">frozen / waiting</text>
+  <rect class="box bad" x="650" y="180" width="110" height="40" rx="8"/><text x="705" y="205" text-anchor="middle">reclaimed</text>
+
+  <path class="line" d="M150 82 H228" marker-end="url(#arr-cold-2)"/>
+  <text x="190" y="40" text-anchor="middle" class="small">request or</text><text x="190" y="53" text-anchor="middle" class="small">scale-out</text>
+  <path class="line" d="M360 82 H438" marker-end="url(#arr-cold-2)"/>
+  <text x="400" y="40" text-anchor="middle" class="small">init done,</text><text x="400" y="53" text-anchor="middle" class="small">probe passes</text>
+  <path class="line" d="M570 72 H648" marker-end="url(#arr-cold-2)"/>
+  <text x="610" y="53" text-anchor="middle" class="small">no traffic</text>
+  <path class="line ok" d="M648 94 H572" marker-end="url(#arr-cold-2)"/>
+  <text x="610" y="118" text-anchor="middle" class="small">warm start</text>
+  <path class="line" d="M705 104 V178" marker-end="url(#arr-cold-2)"/>
+  <text x="695" y="148" text-anchor="end" class="small">idle timeout,</text><text x="695" y="162" text-anchor="end" class="small">recycle, deploy</text>
+  <path class="line bad dashed" d="M650 200 H85 V106" marker-end="url(#arr-cold-2)"/>
+  <text x="370" y="222" text-anchor="middle" class="small">the next request finds nothing warm and pays a cold start again</text>
+</svg>
+<figcaption>Only the green "warm start" edge is cheap. Every mitigation below either keeps instances in "ready", makes "starting" shorter, or stops traffic from reaching an instance before it is ready.</figcaption>
+</figure>
+
+<h3>Mitigations</h3>
+<table>
+  <tr><th>Technique</th><th>What it removes</th><th>Catch</th></tr>
+  <tr><td><strong>Provisioned concurrency</strong> (Lambda)</td><td>Pre-initialized environments; AWS describes them as designed for double-digit millisecond responses</td><td>Charged while allocated, even idle; traffic above it falls back to on-demand environments (and their cold starts). Can be scheduled or target-tracked with Application Auto Scaling</td></tr>
+  <tr><td><strong>SnapStart</strong> (Lambda)</td><td>Runs Init once at publish time, snapshots the microVM, and resumes new environments from it</td><td>Supported on Java 11+, Python 3.12+ and .NET 8+ managed runtimes, not on OS-only runtimes such as <code>provided.al2023</code> (where Go runs). Not combinable with provisioned concurrency. Anything unique made during init (IDs, random seeds, connections) is shared by every restored copy</td></tr>
+  <tr><td><strong>Min instances</strong> (Cloud Run, or HPA <code>minReplicas</code>)</td><td>Never scales to zero, so a burst finds some warm instances</td><td>Idle instances cost money (on Cloud Run with request-based billing, at a lower idle rate). Only helps up to that count</td></tr>
+  <tr><td><strong>Startup CPU boost</strong> (Cloud Run)</td><td>Extra CPU during startup and for 10 s after, so init runs faster</td><td>You pay for the boosted CPU during that window</td></tr>
+  <tr><td><strong>Smaller artifact</strong></td><td>Less to download and unpack: small static Go binary, distroless or scratch image, fewer layers, fewer dependencies</td><td>Little; the main cost is build discipline</td></tr>
+  <tr><td><strong>Lazy init</strong> (<code>sync.Once</code>, <code>sync.OnceValue</code>)</td><td>Work that only some requests need moves off the start-up path</td><td>The first request that needs it pays instead; on platforms where Init is pre-run (provisioned concurrency, SnapStart) eager init is better</td></tr>
+  <tr><td><strong>Reuse globals across invocations</strong></td><td>Clients, pools and TLS sessions survive between requests on a warm instance</td><td>Don't keep request data in globals; check that a reused connection still works</td></tr>
+  <tr><td><strong>Readiness gating</strong></td><td>No user request reaches an instance before it is warm (see <a href="#liveness-readiness-probes">probes</a>)</td><td>Doesn't shorten start-up; it hides it. Scale-up still arrives late</td></tr>
+  <tr><td><strong>Keep-warm pings</strong></td><td>A scheduled request keeps one environment from being reclaimed</td><td>Weak: one ping keeps roughly one instance warm, a burst still cold-starts the rest, and platforms recycle environments anyway</td></tr>
+</table>
+
+<h2>Example</h2>
+<p><strong>1. Eager vs lazy init.</strong> A service compiles 10,000 validation rules at start-up. Only <code>/validate</code> needs them; the health check does not. The same binary runs in both modes:</p>
+<pre><code>// imports: fmt, net, net/http, os, regexp, sync
+const numRules = 10000
+
+func compileRules() []*regexp.Regexp {
+	rules := make([]*regexp.Regexp, numRules)
+	for i := range rules {
+		rules[i] = regexp.MustCompile(fmt.Sprintf(&#96;^(sku|SKU)-%04d-[A-Z]{2,4}-v[0-9]+(&#92;.[0-9]+)*$&#96;, i))
+	}
+	return rules
+}
+
+var (
+	eagerRules []*regexp.Regexp               // filled before main listens
+	lazyRules  = sync.OnceValue(compileRules) // filled on first call
+)
+
+func rules() []*regexp.Regexp {
+	if eagerRules != nil {
+		return eagerRules
+	}
+	return lazyRules()
+}
+
+func main() {
+	if os.Getenv("INIT") == "eager" {
+		eagerRules = compileRules()
+	}
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok") // needs no rules
+	})
+	http.HandleFunc("/validate", func(w http.ResponseWriter, r *http.Request) {
+		sku := r.URL.Query().Get("sku")
+		for _, re := range rules() {
+			if re.MatchString(sku) {
+				fmt.Fprintln(w, "valid")
+				return
+			}
+		}
+		fmt.Fprintln(w, "invalid")
+	})
+	// ... listen on a free port, print it, http.Serve
+}</code></pre>
+<p>A test builds the binary once, then execs it 7 times per case and measures from process start to the first full response:</p>
+<pre><code>$ go test -run TestColdStart -v   (median of 7 process starts, laptop run)
+eager /healthz         start-&gt;first response   53.2 ms   second request   0.1 ms
+lazy  /healthz         start-&gt;first response    6.7 ms   second request   0.1 ms
+eager /validate?sku=x  start-&gt;first response   53.6 ms   second request   0.1 ms
+lazy  /validate?sku=x  start-&gt;first response   53.6 ms   second request   0.2 ms</code></pre>
+<ul>
+  <li>The Go runtime and HTTP server start in about 5 ms. The other ~45 ms is <strong>our</strong> init, not Go.</li>
+  <li>Lazy init gets the instance answering health checks (and joining the load balancer) in a tenth of the time. But the first <code>/validate</code> on a lazy instance still pays the full 50 ms: laziness moves the cost to a user request, it doesn't delete it.</li>
+  <li>Pick by who pays. If the platform pre-runs init (provisioned concurrency, SnapStart, a readiness probe that waits for it), do expensive work eagerly. If the work is only needed on rare paths, do it lazily.</li>
+</ul>
+<p>To see what your own package-level variables and <code>init()</code> functions cost, Go has a built-in trace. Here the rules are compiled in a package-level <code>var</code> instead:</p>
+<pre><code>$ GODEBUG=inittrace=1 ./inittrace     (last lines, laptop run)
+init regexp @3.0 ms, 0 ms clock, 0 bytes, 0 allocs
+init main @3.2 ms, 78 ms clock, 112187632 bytes, 1399853 allocs
+10000 rules ready</code></pre>
+<p>Each line is one package: when its init started, how long it took, and what it allocated. 78 ms and 1.4 million allocations in <code>main</code> stand out at once.</p>
+
+<p><strong>2. Reuse what you built.</strong> The other half of a cold start is network warm-up. A handler that calls a downstream HTTPS service can build its client once per process, or once per invocation:</p>
+<pre><code>// imports: crypto/tls, crypto/x509, io, net/http, sync, time
+// Downstream is the URL and CA of the service our handler calls.
+type Downstream struct {
+	URL  string
+	Pool *x509.CertPool
+}
+
+func newClient(d Downstream) *http.Client {
+	return &amp;http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &amp;http.Transport{TLSClientConfig: &amp;tls.Config{RootCAs: d.Pool}},
+	}
+}
+
+// Good: one client per process, built on first use, reused by every
+// later invocation in the same (warm) instance. Its Transport keeps the
+// TLS connection alive between calls.
+var (
+	clientOnce sync.Once
+	client     *http.Client
+)
+
+func HandleShared(d Downstream) error {
+	clientOnce.Do(func() { client = newClient(d) })
+	return call(client, d.URL)
+}
+
+// Bad: a new client (and a new connection pool) per invocation, so every
+// call pays TCP + TLS setup again, even on a warm instance.
+func HandlePerCall(d Downstream) error {
+	c := newClient(d)
+	defer c.CloseIdleConnections()
+	return call(c, d.URL)
+}</code></pre>
+<pre><code>$ go test -run TestFirstVsLater -v   (laptop run, localhost TLS server)
+shared client, 1st call    8089 µs
+shared client, call 2       301 µs
+shared client, call 3       180 µs
+shared client, call 4        95 µs
+per-call client, call 1    3393 µs
+per-call client, call 2    3896 µs
+per-call client, call 3    4021 µs</code></pre>
+<p>The first call on the shared client pays client creation, a TCP connect and a TLS handshake. Later calls reuse the kept-alive connection and drop to 0.1–0.3 ms. The per-call client never gets warm: every invocation is a "network cold start", even on a warm instance. Against a real service across a network, each handshake adds round trips on top of this (see <a href="#latency">Latency</a>). The connection counts are deterministic, so they are pinned in an <code>Example</code> test:</p>
+<pre><code>func ExampleHandleShared() {
+	// ... httptest TLS server that counts new TCP connections in conns ...
+	for range 5 {
+		HandleShared(d)
+	}
+	fmt.Println("5 invocations, shared client:   connections =", conns.Swap(0))
+	for range 5 {
+		HandlePerCall(d)
+	}
+	fmt.Println("5 invocations, per-call client: connections =", conns.Load())
+	// Output:
+	// 5 invocations, shared client:   connections = 1
+	// 5 invocations, per-call client: connections = 5
+}</code></pre>
+
+<p><strong>Real-world scenario (hypothetical numbers).</strong> A product API runs 4 pods. At 09:00 a campaign email lifts traffic from 300 to 1,500 req/s within a minute. The HPA asks for 16 pods, but each new pod takes 40 s: 10 s to pull a 900 MB image, 20 s for the framework to start, 10 s to warm its caches. For those 40 s the 4 old pods run at about 4× their target load and p99 climbs from 150 ms to 3 s. The team cuts the image to 60 MB, moves a catalogue preload behind <code>sync.OnceValue</code>, raises <code>minReplicas</code> to 6 for business hours and adds a readiness probe that passes only after the first cache fill. New pods are ready in 8 s, and the next campaign's p99 peaks at 400 ms.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Measuring only warm latency.</strong> A benchmark against a running instance never sees cold starts. Look at Lambda's <code>Init Duration</code>, pod start-to-ready time and latency right after a deploy or scale-out.</li>
+  <li><strong>Creating clients inside the handler.</strong> A new <code>http.Client</code>, SDK client or <code>sql.DB</code> per invocation throws away the connection pool and pays a handshake every time. Create them once, at package level or behind <code>sync.Once</code>.</li>
+  <li><strong>Unbounded work in <code>init()</code>.</strong> Network calls, large downloads or "warm the whole cache" at start-up make every scale-out slow, and on Lambda can hit the 10 s Init limit. Fetch what you need, lazily if possible, with a timeout.</li>
+  <li><strong>Readiness that lies.</strong> A probe that returns 200 before the instance can serve sends users to a cold instance. One that waits for a remote dependency can take every pod out at once. Check local readiness (see <a href="#liveness-readiness-probes">probes</a>).</li>
+  <li><strong>Paying for warmth you don't need.</strong> Provisioned concurrency and min instances bill while idle. Size them from measured concurrency (AWS suggests about 10% above typical peak), schedule them for business hours, and leave asynchronous, latency-tolerant work cold.</li>
+  <li><strong>State captured in a snapshot.</strong> With SnapStart, a random seed, unique ID or open socket created during Init is copied into every restored environment. Generate unique values and connections after restore.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>A cold start is fetch + boot + your init + warm-up, paid by the first request on a new instance. It shows up on spikes, deploys and low-traffic functions, right in your p99.</li>
+  <li>Go starts in milliseconds; what's slow is usually your own init and the first connection. Measure it with <code>GODEBUG=inittrace=1</code> and start-to-first-response timing.</li>
+  <li>Keep instances warm (provisioned concurrency, min instances), make starting cheaper (small images, lazy init), and keep users off cold instances (readiness gating).</li>
+  <li>Build clients and pools once per process and reuse them across invocations.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#autoscaling">Autoscaling</a> · <a href="#serverless-limits">Serverless Limits</a> · <a href="#liveness-readiness-probes">Liveness &amp; Readiness Probes</a> · <a href="#latency">Latency</a> · <a href="#tail-latency">Tail Latency</a> · <a href="#docker">Docker</a></p>
+`;
