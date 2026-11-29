@@ -1238,3 +1238,303 @@ BenchmarkInsert/batch=100-12             264    4487277 ns/op      22285 rows/s 
 
 <p><strong>Related:</strong> <a href="#latency">Latency</a> · <a href="#p99-latency">P99 Latency</a> · <a href="#backpressure">Backpressure</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#message-queues">Message Queues</a> · <a href="#horizontal-scaling">Horizontal Scaling</a></p>
 `;
+CONTENT["p99-latency"] = `
+<p class="tldr"><strong>TL;DR</strong>: A percentile says "this fraction of requests were at least this fast". p99 = 120 ms means 99 out of 100 requests finished within 120 ms and 1 in 100 took longer. The mean hides that slow 1%; the p99 is where it shows. Like judging a commute: "usually 20 minutes" is the p50, "I must leave 45 minutes early to never be late" is the p99.</p>
+
+<h2>The problem it solves</h2>
+<p>Latency is not one number. In any real service most requests are fast and a few are very slow: a garbage-collection pause, a cache miss, a lock wait, a retry. The distribution has a long right tail. If you summarize it with the <strong>mean</strong>, two things go wrong:</p>
+<ul>
+  <li>The mean <strong>describes nobody</strong>. In the example below the mean is 26 ms, but 90% of requests took under 23 ms and the slowest 1% took over 600 ms. No real user had a 26 ms experience.</li>
+  <li>The mean <strong>moves too little</strong>. If 1% of requests go from 600 ms to 3 s, the mean rises by about 24 ms. That looks like noise on a dashboard; for those users the page is broken.</li>
+</ul>
+<p>And one page load makes many requests, so most users meet the p99 often (<a href="#tail-latency">Tail Latency</a> does the maths). Percentiles let you see, alert on and set targets for that tail.</p>
+
+<h2>How it works</h2>
+<p>Sort all latencies from fastest to slowest. The <strong>p-th percentile</strong> is the value p% of the way along. With 10,000 samples, p50 (the median) is the 5,000th, p99 the 9,900th, p99.9 the 9,990th, and max the last one: noisy, but the only number that shows the worst.</p>
+<ul>
+  <li><strong>p50</strong>: the typical request.</li>
+  <li><strong>p90 / p95</strong>: the "slow but normal" requests.</li>
+  <li><strong>p99</strong>: 1 in 100. Usually where the second mode (GC, cache misses, queueing) appears.</li>
+  <li><strong>p99.9 and max</strong>: the outliers. With only 1,000 requests in a window, p99.9 <em>is</em> the max.</li>
+</ul>
+<figure class="diagram">
+<svg viewBox="0 0 780 260" role="img" aria-label="Histogram of 10,000 request latencies on a log time axis. Almost all requests fall between 7.5 and 50 ms, with the peak at 10 to 15 ms. A separate cluster of about 140 slow requests sits between 300 ms and 1.5 s. The median is 12 ms and the mean is 26 ms, both in the fast hump. The p99 is 625 ms and the p99.9 is 1.4 s, both in the slow cluster.">
+  <defs><marker id="arr-p99-0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box ok" x="107" y="89" width="31" height="131"/><text x="122" y="83" text-anchor="middle" class="small">2,749</text><rect class="box ok" x="140" y="83" width="44" height="137"/><text x="162" y="77" text-anchor="middle" class="small">4,078</text><rect class="box ok" x="186" y="97" width="31" height="123"/><text x="201" y="91" text-anchor="middle" class="small">1,705</text><rect class="box ok" x="218" y="105" width="44" height="115"/><text x="240" y="99" text-anchor="middle" class="small">1,082</text><rect class="box ok" x="264" y="130" width="56" height="90"/><text x="292" y="124" text-anchor="middle" class="small">232</text><rect class="box ok" x="322" y="180" width="44" height="40"/><text x="344" y="174" text-anchor="middle" class="small">11</text><rect class="box bad" x="526" y="167" width="56" height="53"/><text x="554" y="161" text-anchor="middle" class="small">25</text><rect class="box bad" x="584" y="161" width="44" height="59"/><text x="606" y="155" text-anchor="middle" class="small">36</text><rect class="box bad" x="630" y="161" width="31" height="59"/><text x="645" y="155" text-anchor="middle" class="small">36</text><rect class="box bad" x="662" y="157" width="44" height="63"/><text x="684" y="151" text-anchor="middle" class="small">46</text>
+  <path class="line" d="M60 220 H740"/>
+  <path class="line" d="M60 220 V225"/><text x="60" y="239" text-anchor="middle" class="small">5</text><path class="line" d="M139 220 V225"/><text x="139" y="239" text-anchor="middle" class="small">10</text><path class="line" d="M217 220 V225"/><text x="217" y="239" text-anchor="middle" class="small">20</text><path class="line" d="M321 220 V225"/><text x="321" y="239" text-anchor="middle" class="small">50</text><path class="line" d="M400 220 V225"/><text x="400" y="239" text-anchor="middle" class="small">100</text><path class="line" d="M479 220 V225"/><text x="479" y="239" text-anchor="middle" class="small">200</text><path class="line" d="M583 220 V225"/><text x="583" y="239" text-anchor="middle" class="small">500</text><path class="line" d="M661 220 V225"/><text x="661" y="239" text-anchor="middle" class="small">1 s</text><path class="line" d="M740 220 V225"/><text x="740" y="239" text-anchor="middle" class="small">2 s</text>
+  <path class="line ok" d="M161 34 V63" marker-end="url(#arr-p99-0)"/><text x="161" y="28" text-anchor="middle" class="small">p50 12 ms</text><path class="line accent" d="M247 52 V85" marker-end="url(#arr-p99-0)"/><text x="247" y="46" text-anchor="middle" class="small">mean 26 ms</text><path class="line bad" d="M608 34 V141" marker-end="url(#arr-p99-0)"/><text x="608" y="28" text-anchor="middle" class="small">p99 625 ms</text><path class="line bad" d="M700 52 V137" marker-end="url(#arr-p99-0)"/><text x="700" y="46" text-anchor="middle" class="small">p99.9 1.4 s</text>
+  <text x="740" y="254" text-anchor="end" class="small">latency (ms, log scale)</text>
+  <text x="60" y="254" class="small">bar height: request count, log scale</text>
+</svg>
+<figcaption>The 10,000 samples from the Go example below. The fast hump holds 98.6% of requests; the slow cluster (red) is only 143 requests, but it owns the p99 and everything above it. The mean (26 ms) sits in a gap where almost nobody is: it is slower than 90% of requests and 24× faster than the p99.</figcaption>
+</figure>
+
+<h3>Computing percentiles in practice</h3>
+<p>Sorting every sample is exact but stores everything. Production systems summarize instead:</p>
+<ul>
+  <li><strong>Histograms with fixed buckets</strong> (Prometheus "classic" histograms). Each bucket counts observations at or under a bound (<code>le</code>, "less than or equal"). Recording is just incrementing a counter. A percentile is estimated later: <code>histogram_quantile</code> finds the bucket that holds the target rank and <strong>interpolates linearly</strong> inside it. The error is bounded by the width of that bucket.</li>
+  <li><strong>Native histograms</strong> (Prometheus). Exponential buckets from a resolution setting, stored as one series. Per the Prometheus docs they became a stable (but opt-in) feature in v3.8, enabled with the <code>scrape_native_histograms</code> setting, and the docs recommend them over classic histograms and summaries where your client library supports them (Go and Java do, via the protobuf format).</li>
+  <li><strong>HDR Histogram</strong> (Gil Tene). Bucket width grows with the value, so the <em>relative</em> error is fixed (e.g. 3 significant digits from 1 µs to an hour). HDR histograms merge exactly. Common in load testers.</li>
+  <li><strong>Summaries</strong> (Prometheus) compute quantiles inside each process over a sliding window. They are accurate for that one process, but cannot be aggregated across processes.</li>
+</ul>
+<p>For a dashboard across many pods, the query is always "add up the buckets first, then compute the quantile":</p>
+<pre><code># p99 across every pod, per route, over the last 5 minutes (classic histogram)
+histogram_quantile(0.99,
+  sum by (le, route) (rate(http_request_duration_seconds_bucket[5m])))
+
+# WRONG: averaging precomputed quantiles from summaries
+avg(http_request_duration_seconds{quantile="0.99"})</code></pre>
+
+<h3>You can't average percentiles</h3>
+<p>A percentile is a position in a sorted list. Two lists' 99th positions don't combine into the 99th position of the merged list. The Prometheus docs say averaging quantiles "yields statistically nonsensical values". What <em>does</em> combine is counts: bucket counts add up across hosts, across time windows and across routes. So ship histograms, merge them, and compute the percentile once, at the end.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Four hosts in the middle. Host A has 2,000 requests and a p99 of 1.29 s; hosts B, C and D have 20,000 requests each and a p99 of about 36 to 37 ms. To the left, averaging the four p99 values gives 350 ms, which is wrong. To the right, merging the four histograms bucket by bucket and computing the p99 once gives 37.8 ms, which matches the p99 of all raw samples.">
+  <defs><marker id="arr-p99-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box bad" x="315" y="34" width="150" height="48" rx="8"/><text x="390" y="54" text-anchor="middle">host A · 2,000 req</text><text x="390" y="72" text-anchor="middle" class="small">p99 1.29 s</text>
+  <path class="line bad" d="M315 58 L274 129" marker-end="url(#arr-p99-1)"/>
+  <path class="line ok" d="M465 58 L506 129" marker-end="url(#arr-p99-1)"/>
+  <rect class="box" x="315" y="96" width="150" height="48" rx="8"/><text x="390" y="116" text-anchor="middle">host B · 20,000 req</text><text x="390" y="134" text-anchor="middle" class="small">p99 35.8 ms</text>
+  <path class="line bad" d="M315 120 L274 143" marker-end="url(#arr-p99-1)"/>
+  <path class="line ok" d="M465 120 L506 143" marker-end="url(#arr-p99-1)"/>
+  <rect class="box" x="315" y="158" width="150" height="48" rx="8"/><text x="390" y="178" text-anchor="middle">host C · 20,000 req</text><text x="390" y="196" text-anchor="middle" class="small">p99 37.0 ms</text>
+  <path class="line bad" d="M315 182 L274 157" marker-end="url(#arr-p99-1)"/>
+  <path class="line ok" d="M465 182 L506 157" marker-end="url(#arr-p99-1)"/>
+  <rect class="box" x="315" y="220" width="150" height="48" rx="8"/><text x="390" y="240" text-anchor="middle">host D · 20,000 req</text><text x="390" y="258" text-anchor="middle" class="small">p99 37.0 ms</text>
+  <path class="line bad" d="M315 244 L274 171" marker-end="url(#arr-p99-1)"/>
+  <path class="line ok" d="M465 244 L506 171" marker-end="url(#arr-p99-1)"/>
+  <text x="390" y="22" text-anchor="middle" class="title">per-host data</text>
+  <text x="145" y="72" text-anchor="middle" class="small">ship p99s, then average</text>
+  <rect class="box bad" x="16" y="100" width="256" height="100" rx="8"/>
+  <text x="144" y="128" text-anchor="middle" class="title">avg(p99) = 350 ms</text>
+  <text x="144" y="152" text-anchor="middle" class="small">wrong: a 2,000-request host</text>
+  <text x="144" y="168" text-anchor="middle" class="small">counts as much as a 20,000 one</text>
+  <text x="635" y="72" text-anchor="middle" class="small">ship histograms, sum buckets</text>
+  <rect class="box ok" x="508" y="100" width="256" height="100" rx="8"/>
+  <text x="636" y="128" text-anchor="middle" class="title">merged p99 = 37.8 ms</text>
+  <text x="636" y="152" text-anchor="middle" class="small">right: equals the p99 of all</text>
+  <text x="636" y="168" text-anchor="middle" class="small">62,000 raw samples</text>
+  <text x="636" y="184" text-anchor="middle" class="small">(HDR Merge, or sum by (le) in PromQL)</text>
+</svg>
+<figcaption>Real numbers from the second Go example. A percentile is not additive: you can merge the <em>counts</em> behind it, never the percentile itself. Here averaging overstates the tail by 9×; with other traffic mixes it understates it just as easily.</figcaption>
+</figure>
+
+<h3>Coordinated omission</h3>
+<p>A classic load tester sends a request, waits for the response, then sends the next one. If the server freezes for 3 s, the tester freezes with it: it records one 3 s sample and then carries on, as if no one else had wanted the server during those 3 s. Gil Tene named this <strong>coordinated omission</strong>: the load generator coordinates with the server and skips measuring the slow periods. His wrk2 README shows a run with a single 1.4 s stall where the naive p99 is about 6 ms and the corrected p99 is about 1.27 s.</p>
+<p>Two fixes: generate load at a <strong>constant rate</strong> (an open model) and measure each request from when it <em>should</em> have been sent; or, if you only have closed-loop data at a known interval, let HDR Histogram <strong>back-fill</strong> the missing samples (<code>RecordCorrectedValue</code>). The library's docs warn that the correction only works for values recorded at an expected interval, not for ad-hoc request latencies.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 270" role="img" aria-label="Timeline from 27 to 36 seconds. The server stalls from 30 to 33 seconds. Top lane, closed-loop tester: it sends steadily, then one request waits the whole 3 seconds, and no other requests are sent during the stall, so only one slow sample is recorded. Bottom lane, open-loop tester: requests keep arriving every 10 ms during the stall, all of them wait, so about 300 slow samples are recorded.">
+  <defs><marker id="arr-p99-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box bad" x="348" y="40" width="198" height="186" rx="4"/>
+  <text x="447" y="32" text-anchor="middle" class="title">server stalled 30 s → 33 s</text>
+  <text x="20" y="82" class="small">closed loop</text><path class="line" d="M150 78 H760" style="stroke: var(--line)"/>
+  <path class="line ok" d="M150 70 V86"/><path class="line ok" d="M183 70 V86"/><path class="line ok" d="M216 70 V86"/><path class="line ok" d="M249 70 V86"/><path class="line ok" d="M282 70 V86"/><path class="line ok" d="M315 70 V86"/><path class="line ok" d="M546 70 V86"/><path class="line ok" d="M579 70 V86"/><path class="line ok" d="M612 70 V86"/><path class="line ok" d="M645 70 V86"/><path class="line ok" d="M678 70 V86"/><path class="line ok" d="M711 70 V86"/><path class="line ok" d="M744 70 V86"/>
+  <path class="line bad" d="M348 104 H542" marker-end="url(#arr-p99-2)"/>
+  <text x="447" y="120" text-anchor="middle" class="small">one request waits 3 s</text>
+  <text x="447" y="134" text-anchor="middle" class="small">nothing else is sent</text>
+  <text x="447" y="148" text-anchor="middle" class="small">→ 1 slow sample of 5,701</text>
+  <text x="20" y="182" class="small">open loop</text><path class="line" d="M150 178 H760" style="stroke: var(--line)"/>
+  <path class="line ok" d="M150 170 V186"/><path class="line ok" d="M183 170 V186"/><path class="line ok" d="M216 170 V186"/><path class="line ok" d="M249 170 V186"/><path class="line ok" d="M282 170 V186"/><path class="line ok" d="M315 170 V186"/><path class="line bad" d="M348 170 V186"/><path class="line bad" d="M381 170 V186"/><path class="line bad" d="M414 170 V186"/><path class="line bad" d="M447 170 V186"/><path class="line bad" d="M480 170 V186"/><path class="line bad" d="M513 170 V186"/><path class="line ok" d="M546 170 V186"/><path class="line ok" d="M579 170 V186"/><path class="line ok" d="M612 170 V186"/><path class="line ok" d="M645 170 V186"/><path class="line ok" d="M678 170 V186"/><path class="line ok" d="M711 170 V186"/><path class="line ok" d="M744 170 V186"/>
+  <text x="447" y="202" text-anchor="middle" class="small">300 requests arrive, all wait</text>
+  <text x="447" y="216" text-anchor="middle" class="small">→ 300 slow samples of 6,000</text>
+  <text x="249" y="252" text-anchor="middle" class="small">(ticks thinned: 1 drawn per 50 requests)</text>
+  <text x="678" y="252" text-anchor="middle" class="small">time →</text>
+</svg>
+<figcaption>Coordinated omission. A tester that waits for each response before sending the next one politely stops measuring exactly when the system is bad. Real users don't wait for each other; they keep arriving.</figcaption>
+</figure>
+
+<h3>Histogram types compared</h3>
+<table>
+  <tr><th></th><th>Classic histogram</th><th>Native histogram</th><th>Summary</th><th>HDR Histogram</th></tr>
+  <tr><td>Configure up front</td><td>Bucket bounds</td><td>Resolution (and a bucket limit)</td><td>Which quantiles and the time window</td><td>Range and significant digits</td></tr>
+  <tr><td>Cost to record</td><td>Counter increment</td><td>Counter increment</td><td>Higher: streaming quantile maths</td><td>Counter increment</td></tr>
+  <tr><td>Quantile error</td><td>Up to the width of the bucket it falls in</td><td>Limited by the resolution</td><td>Configurable, generally very low</td><td>Fixed relative error (e.g. 0.1%)</td></tr>
+  <tr><td>Aggregate across instances</td><td>Yes, if bucket bounds match</td><td>Yes, always compatible</td><td><strong>No</strong></td><td>Yes (<code>Merge</code>)</td></tr>
+  <tr><td>Pick a new quantile later</td><td>Yes, in PromQL</td><td>Yes, in PromQL</td><td>No</td><td>Yes</td></tr>
+</table>
+<p>The first three columns follow the Prometheus "Histograms and summaries" guide.</p>
+
+<h3>Which percentile for what</h3>
+<table>
+  <tr><th>Use</th><th>Percentile</th><th>Why</th></tr>
+  <tr><td>"Is it fast for most people?"</td><td>p50</td><td>The typical experience; catches broad regressions</td></tr>
+  <tr><td>User-facing latency <a href="#slos">SLO</a></td><td>p95 or p99 over a window</td><td>Stable enough to alert on, sensitive to the slow mode; or count "requests under 300 ms" as the <a href="#slis">SLI</a></td></tr>
+  <tr><td>Backends behind a fan-out</td><td>p99.9</td><td>A page that calls 100 of them sees the backend's p99 on most loads</td></tr>
+  <tr><td>Capacity and timeout setting</td><td>p99.9 and max</td><td>A <a href="#timeouts">timeout</a> below the real p99.9 turns slow requests into errors and retries</td></tr>
+</table>
+<p>SLO trick: instead of "p99 &lt; 300 ms", track "fraction of requests under 300 ms" with a bucket bound at exactly 300 ms. It is exact even with classic buckets and adds up across hosts.</p>
+
+<h2>Example</h2>
+<p><strong>1. Mean vs percentiles.</strong> A seeded sample of 10,000 latencies: an 8 ms floor plus an exponential tail, and 1.5% of requests hitting a slow path of 300 ms to 1.5 s. Nearest-rank percentiles on a sorted copy:</p>
+<pre><code>// Percentile uses the nearest-rank method on a sorted copy: the smallest
+// sample that is &gt;= p% of all samples.
+func Percentile(samples []time.Duration, p float64) time.Duration {
+	s := slices.Clone(samples)
+	slices.Sort(s)
+	rank := int(math.Ceil(p / 100 * float64(len(s))))
+	return s[max(rank, 1)-1]
+}</code></pre>
+<pre><code>$ go test -run Example_meanLies -v
+mean  25.9ms
+p50   12.2ms
+p90   22.5ms
+p99   625.3ms
+p99.9 1.4098s
+max   1.4756s</code></pre>
+<p>The mean is slower than the p90 and 24× faster than the p99. Alert on the mean and you'll never see the slow path.</p>
+
+<p><strong>2. Averaging p99s vs merging.</strong> Four hosts; host A gets 2,000 requests and has a noisy neighbour (5% slow), B–D get 20,000 each (0.1% slow). Each host builds an HDR histogram; the "collector" merges them:</p>
+<pre><code>func Example_averagingPercentiles() {
+	r := rand.New(rand.NewPCG(7, 7))
+	hosts := [][]time.Duration{
+		Sample(r, 2_000, 0.05), // host A: small share of traffic, noisy neighbour
+		Sample(r, 20_000, 0.001),
+		Sample(r, 20_000, 0.001),
+		Sample(r, 20_000, 0.001),
+	}
+	var all []time.Duration
+	var sumP99 time.Duration
+	merged := hdrhistogram.New(1, 60_000_000, 3) // µs, 1 µs .. 60 s, 3 significant digits
+	for i, h := range hosts {
+		p := Percentile(h, 99)
+		fmt.Printf("host %c  %5d req  p99 %s&#92;n", 'A'+i, len(h), ms(p))
+		sumP99 += p
+		all = append(all, h...)
+		hh := hdrhistogram.New(1, 60_000_000, 3)
+		for _, d := range h {
+			hh.RecordValue(d.Microseconds())
+		}
+		merged.Merge(hh) // what you do with per-host histograms
+	}
+	fmt.Println("average of p99s     ", ms(sumP99/4))
+	fmt.Println("true p99 (all raw)  ", ms(Percentile(all, 99)))
+	fmt.Println("merged HDR p99      ", ms(time.Duration(merged.ValueAtQuantile(99))*time.Microsecond))
+}</code></pre>
+<pre><code>host A   2000 req  p99 1.2904s
+host B  20000 req  p99 35.8ms
+host C  20000 req  p99 37ms
+host D  20000 req  p99 37ms
+average of p99s      350ms
+true p99 (all raw)   37.8ms
+merged HDR p99       37.8ms</code></pre>
+<p>Averaging says 350 ms. The true p99 over all 62,000 requests is 37.8 ms, and the merged histogram matches it. (Per-host p99 is still a good way to <em>find</em> host A.)</p>
+
+<p><strong>3. Bucket error.</strong> The same 10,000 samples, estimated with a re-implementation of <code>histogram_quantile</code>'s linear interpolation, using Go client's <code>prometheus.DefBuckets</code> (5 ms … 10 s) and a set tuned to this service:</p>
+<pre><code>// BucketQuantile mimics PromQL histogram_quantile on classic buckets:
+// find the bucket holding the q-th rank, then interpolate linearly inside it.
+func BucketQuantile(q float64, bounds []float64, samples []time.Duration) float64 {
+	counts := make([]int, len(bounds)+1) // last one is +Inf
+	for _, d := range samples {
+		i, _ := slices.BinarySearch(bounds, d.Seconds())
+		counts[i]++
+	}
+	rank := q * float64(len(samples))
+	cum := 0.0
+	for i, c := range counts {
+		if cum+float64(c) &gt;= rank {
+			if i == len(bounds) {
+				return bounds[i-1] // in +Inf: return the highest finite bound
+			}
+			lower := 0.0
+			if i &gt; 0 {
+				lower = bounds[i-1]
+			}
+			return lower + (bounds[i]-lower)*(rank-cum)/float64(c)
+		}
+		cum += float64(c)
+	}
+	return math.NaN()
+}</code></pre>
+<pre><code>p50  exact 12.2ms  DefBuckets 15.2ms  tuned 12.8ms
+p95  exact 27.8ms  DefBuckets 34.5ms  tuned 28.2ms
+p99  exact 625.3ms DefBuckets 625ms   tuned 625ms</code></pre>
+<p>The p95 (27.8 ms) falls in the 25–50 ms default bucket, where almost all samples sit near the bottom. Interpolation assumes they are spread evenly and reports 34.5 ms, a 24% error. The p99 is accurate by luck: the slow path is uniform, which is exactly what interpolation assumes. Put bucket bounds where your SLO thresholds and typical values are.</p>
+
+<p><strong>4. Coordinated omission.</strong> A deterministic model: the tester wants one request every 10 ms for 60 s, the server answers in 2 ms but stalls completely from 30 s to 33 s.</p>
+<pre><code>const (
+	interval   = 10 * time.Millisecond // the tester wants one request every 10 ms
+	runFor     = 60 * time.Second
+	stallStart = 30 * time.Second // the server freezes for 3 s (a long GC, a failover…)
+	stallEnd   = 33 * time.Second
+)
+
+// serve returns when a request that reaches the server at t finishes.
+func serve(t time.Duration) time.Duration {
+	if t &gt;= stallStart &amp;&amp; t &lt; stallEnd {
+		t = stallEnd // nothing is processed during the stall
+	}
+	return t + 2*time.Millisecond
+}
+
+// ClosedLoop waits for each response before sending the next request, and
+// times each request from when it was actually sent.
+func ClosedLoop() []time.Duration {
+	var out []time.Duration
+	for t := time.Duration(0); t &lt; runFor; {
+		done := serve(t)
+		out = append(out, done-t)
+		t = max(t+interval, done) // a late response pushes the next send back
+	}
+	return out
+}
+
+// OpenLoop sends on schedule no matter what, and times each request from its
+// intended send time: what a user arriving at that moment would wait.
+func OpenLoop() []time.Duration {
+	var out []time.Duration
+	free := time.Duration(0) // when the single server is next free
+	for t := time.Duration(0); t &lt; runFor; t += interval {
+		done := serve(max(t, free))
+		free = done
+		out = append(out, done-t)
+	}
+	return out
+}</code></pre>
+<pre><code>func Example_coordinatedOmission() {
+	report := func(name string, h *hdrhistogram.Histogram) {
+		q := func(p float64) string { return ms(time.Duration(h.ValueAtQuantile(p)) * time.Microsecond) }
+		fmt.Printf("%-22s n=%-5d p50=%-6s p99=%-8s p99.9=%-8s max=%s&#92;n",
+			name, h.TotalCount(), q(50), q(99), q(99.9), q(100))
+	}
+	naive := hdrhistogram.New(1, 60_000_000, 3)
+	fixed := hdrhistogram.New(1, 60_000_000, 3)
+	for _, d := range ClosedLoop() {
+		naive.RecordValue(d.Microseconds())
+		fixed.RecordCorrectedValue(d.Microseconds(), interval.Microseconds())
+	}
+	truth := hdrhistogram.New(1, 60_000_000, 3)
+	for _, d := range OpenLoop() {
+		truth.RecordValue(d.Microseconds())
+	}
+	report("closed loop (naive)", naive)
+	report("closed loop corrected", fixed)
+	report("open loop (truth)", truth)
+}</code></pre>
+<pre><code>closed loop (naive)    n=5701  p50=2ms    p99=2ms      p99.9=2ms      max=3.0024s
+closed loop corrected  n=6000  p50=2ms    p99=2.4023s  p99.9=2.943s   max=3.0024s
+open loop (truth)      n=6000  p50=2ms    p99=2.5231s  p99.9=2.9553s  max=3.0024s</code></pre>
+<p>The closed-loop tester reports p99 = p99.9 = 2 ms: a perfect service, except for one odd max. It simply never sent the 299 requests that would have waited. Open-loop timing (the truth for users arriving at a steady rate) says p99 is 2.5 s. HDR's correction recovers almost all of it from the closed-loop data: 2.4 s.</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A checkout API runs on 12 pods. Its dashboard averages per-pod summary p99s and reads a calm 180 ms, yet users report timeouts. Switching to a histogram and <code>histogram_quantile</code> over summed buckets shows the real p99 is 1.4 s. The load test that "proved" a 200 ms p99 used 50 closed-loop connections; rerun at a fixed 800 req/s, p99 under load is 900 ms. Fixing it is <a href="#tail-latency">Tail Latency</a>'s job; finding it took correct percentiles.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Averaging percentiles.</strong> Across hosts, across routes, or across time ("average p99 over the day"). Always merge the underlying counts. For time, compute the percentile over the longer window from the summed histogram.</li>
+  <li><strong>Summaries in a multi-instance service.</strong> Each pod's p99 is exact for that pod and useless for the service. Use histograms.</li>
+  <li><strong>Default buckets.</strong> Bounds far from your real values give errors of tens of percent, and a quantile in the <code>+Inf</code> bucket is reported as the highest finite bound. Add bounds around your SLO threshold, or use native histograms.</li>
+  <li><strong>Too few samples.</strong> p99 of 50 requests is the max. On quiet endpoints, count requests over a threshold instead.</li>
+  <li><strong>Closed-loop load tests.</strong> A fixed number of connections that wait for each response hides stalls (coordinated omission). Use a constant-rate tool and time from the intended start.</li>
+  <li><strong>Measuring only at the server.</strong> Queueing before the handler and the network are invisible there; measure at the client or edge too (see <a href="#latency">Latency</a>).</li>
+  <li><strong>Mixing success and failure.</strong> Fast 500s pull the percentiles down and make an outage look like a speed-up. Label by status, or track errors separately.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Report latency as p50 / p95 / p99 / p99.9 (and max), never just the mean: the mean can sit where no request is.</li>
+  <li>Percentiles can't be averaged. Ship histograms, sum the buckets, compute the quantile once.</li>
+  <li>Histogram quantiles are estimates; their error is the bucket width around the answer. Tune the bounds or use native/HDR histograms.</li>
+  <li>Measure load at a constant rate from the intended send time, or coordinated omission will hide the tail.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#tail-latency">Tail Latency</a> · <a href="#latency">Latency</a> · <a href="#metrics">Metrics</a> · <a href="#slis">SLIs</a> · <a href="#slos">SLOs</a> · <a href="#throughput">Throughput</a></p>
+`;
