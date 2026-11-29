@@ -480,3 +480,263 @@ BenchmarkLockAroundUpdate-8     6456864        186.7 ns/op        0 B/op        
 
 <p><strong>Related:</strong> <a href="#horizontal-scaling">Horizontal Scaling</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#garbage-collection">Garbage Collection</a> · <a href="#thread-safety">Thread Safety</a> · <a href="#read-replicas">Read Replicas</a> · <a href="#failover">Failover</a></p>
 `;
+CONTENT["autoscaling"] = `
+<p class="tldr"><strong>TL;DR</strong>: Autoscaling adds and removes capacity automatically, based on a metric. It is a thermostat: measure, compare with the target, act, wait, repeat. In Kubernetes the Horizontal Pod Autoscaler (HPA) runs this loop every 15 seconds with <code>desiredReplicas = ceil(currentReplicas × currentMetric / targetMetric)</code>. The hard parts are not the formula: they are picking a signal that reflects demand, and the delay between deciding to add a pod and that pod serving traffic.</p>
+
+<h2>The problem it solves</h2>
+<p>Traffic is not flat: daily curves, weekly curves, spikes from a campaign. Without autoscaling you choose between two bad options: size for the peak and pay for idle machines most of the day, or size for the average and fall over at the peak.</p>
+<p>Autoscaling ties capacity to load. It needs a service that can be scaled out safely (stateless, see <a href="#horizontal-scaling">horizontal scaling</a>), and it works on several levels at once: pods, the pods' sizes, and the nodes they run on.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="The autoscaling control loop. Pods report metrics to a metrics API. Every 15 seconds the HPA reads the metric, computes desired replicas with the formula, applies tolerance, stabilization window and rate policies, and updates the Deployment's replica count. New pods are scheduled; if no node has room they stay Pending and the Cluster Autoscaler or Karpenter adds a node. Pods then pull the image, start and pass readiness before they receive traffic and lower the metric. The wait between decision and effect is highlighted as the dangerous part.">
+  <defs><marker id="arr-ascale-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="30" y="40" width="170" height="60" rx="8"/><text x="115" y="66" text-anchor="middle" class="title">1. measure</text><text x="115" y="84" text-anchor="middle" class="small">metrics API (CPU, RPS, lag)</text>
+  <rect class="box accent" x="300" y="30" width="200" height="80" rx="8"/><text x="400" y="54" text-anchor="middle" class="title">2. decide (HPA)</text><text x="400" y="72" text-anchor="middle" class="small">ceil(current × metric / target)</text><text x="400" y="88" text-anchor="middle" class="small">tolerance · window · policies</text>
+  <rect class="box" x="590" y="40" width="160" height="60" rx="8"/><text x="670" y="66" text-anchor="middle" class="title">3. act</text><text x="670" y="84" text-anchor="middle" class="small">set Deployment replicas</text>
+  <path class="line" d="M200 70 H298" marker-end="url(#arr-ascale-1)"/>
+  <text x="249" y="62" text-anchor="middle" class="small">every 15 s</text>
+  <path class="line" d="M500 70 H588" marker-end="url(#arr-ascale-1)"/>
+  <rect class="box bad" x="300" y="180" width="450" height="70" rx="8"/>
+  <text x="525" y="202" text-anchor="middle" class="title">4. wait: the lag that hurts</text>
+  <text x="525" y="222" text-anchor="middle" class="small">schedule → (no room? node autoscaler adds a node) → pull image</text>
+  <text x="525" y="238" text-anchor="middle" class="small">→ start process → warm up → pass readiness → get traffic</text>
+  <path class="line" d="M670 100 V178" marker-end="url(#arr-ascale-1)"/>
+  <path class="line" d="M298 215 H115 V102" marker-end="url(#arr-ascale-1)"/>
+  <text x="200" y="208" text-anchor="middle" class="small">new pods lower the metric</text>
+  <rect class="box muted" x="30" y="236" width="200" height="34" rx="8"/><text x="130" y="257" text-anchor="middle" class="small">Cluster Autoscaler / Karpenter</text><path class="line dashed" d="M230 253 H298" marker-end="url(#arr-ascale-1)"/>
+  <text x="390" y="290" text-anchor="middle" class="small">The loop only sees the effect of a decision after step 4. If step 4 takes minutes, the loop decides</text>
+  <text x="390" y="306" text-anchor="middle" class="small">on stale data: too little during a spike, and it keeps scaling down too soon after it.</text>
+</svg>
+<figcaption>Every autoscaler is this loop with different metrics and step-4 delays.</figcaption>
+</figure>
+
+<h3>The HPA algorithm in detail</h3>
+<p>The Kubernetes docs give the core formula: <code>desiredReplicas = ceil(currentReplicas × currentMetricValue / desiredMetricValue)</code>. With 6 pods at 90% CPU and a 70% target: ceil(6 × 90 / 70) = ceil(7.7) = 8 pods. Around it sit these rules (defaults from the docs):</p>
+<ul>
+  <li><strong>Sync period: 15 s</strong> (<code>--horizontal-pod-autoscaler-sync-period</code> on the controller manager).</li>
+  <li><strong>Tolerance: 10%.</strong> If the ratio metric/target is within 0.1 of 1.0, nothing happens. The cluster default is set with <code>--horizontal-pod-autoscaler-tolerance</code>; newer versions also accept a per-direction <code>tolerance</code> in <code>behavior</code>.</li>
+  <li><strong>Resource requests are required.</strong> CPU utilization is a percentage of the pod's CPU <em>request</em>. Without a request it is undefined and the HPA does nothing for that metric.</li>
+  <li><strong>Not-ready pods dampen scale-up.</strong> For CPU, pods that are not Ready yet (or whose last sample predates readiness) are set aside; when scaling up they are assumed to use 0%. It stops booting pods from triggering another burst, but slow starters also hold back further scale-up. The windows for this are controller flags: <code>cpu-initialization-period</code> (5 min) and <code>initial-readiness-delay</code> (30 s).</li>
+  <li><strong>Several metrics: the largest wins.</strong> The HPA computes desired replicas per metric and takes the maximum. If some metrics are unavailable it can still scale up, but it will not scale down.</li>
+  <li><strong>Scale-down stabilization: 300 s.</strong> The HPA remembers its recommendations and, when scaling down, uses the <em>highest</em> one in the window. Scale-up has a window of 0: it acts immediately.</li>
+  <li><strong>Rate policies.</strong> By default, scale-up may add 100% of current pods or 4 pods per 15 s, whichever is more (<code>selectPolicy: Max</code>); scale-down may remove 100% per 15 s. <code>selectPolicy: Min</code> picks the most cautious policy; <code>Disabled</code> turns a direction off.</li>
+</ul>
+
+<h3>Choosing the signal</h3>
+<table>
+  <tr><th>Signal</th><th>Good for</th><th>Watch out</th></tr>
+  <tr><td><strong>CPU utilization</strong></td><td>CPU-bound services; built in via Metrics Server</td><td>Caps at 100%, so it under-reports a big spike; misleading for I/O-bound services that wait on a DB</td></tr>
+  <tr><td><strong>Memory</strong></td><td>Rarely a good scaling signal</td><td>Tracks heap size and GC settings more than load, and freed memory goes back to the OS slowly: easy to scale up, slow to scale down</td></tr>
+  <tr><td><strong>Requests per second per pod</strong></td><td>HTTP APIs with fairly uniform requests; tracks demand directly</td><td>Needs a custom metrics adapter (e.g. from Prometheus); mixed cheap and expensive endpoints skew it</td></tr>
+  <tr><td><strong>Queue depth / consumer lag</strong></td><td>Workers reading from a <a href="#message-queues">queue</a> or Kafka</td><td>Use backlog <em>per replica</em>; partitions cap useful consumer count</td></tr>
+  <tr><td><strong>External metric</strong></td><td>Anything outside the cluster: a cloud queue, a SaaS API</td><td>Metric delay adds to the loop's delay</td></tr>
+  <tr><td><strong>Schedule</strong></td><td>Known peaks (09:00 opening, a planned launch)</td><td>Doesn't help with surprises; combine with a reactive signal</td></tr>
+</table>
+
+<h3>The other autoscalers</h3>
+<ul>
+  <li><strong>VPA (Vertical Pod Autoscaler)</strong> changes pods' CPU and memory requests instead of their count (<a href="#vertical-scaling">vertical scaling</a>). It is installed separately. Its <code>Off</code> mode only writes recommendations: a cheap right-sizing tool. Don't let VPA and HPA both act on the same CPU or memory metric: they fight.</li>
+  <li><strong>Node autoscaling.</strong> HPA creates pods; if no node has room, they stay <code>Pending</code>. The Cluster Autoscaler grows a node group when pods can't be scheduled and removes underused nodes. Karpenter provisions nodes directly from the pending pods' requirements. A new node adds a lot to step 4.</li>
+  <li><strong>KEDA</strong> scales on event sources (queues, streams, cron, many others). It handles 0 ↔ 1 replicas itself and creates an HPA for 1 ↔ N, which is how queue workers <strong>scale to zero</strong>. Kubernetes 1.37 also enables HPA scale-to-zero by default (beta), for object and external metrics only.</li>
+  <li><strong>Cloud autoscalers.</strong> AWS EC2 Auto Scaling <em>target tracking</em> keeps a metric (average CPU, ALB requests per target) near a target, like a thermostat; it scales out quickly and in gradually, and ignores new instances in their <em>warm-up</em> time. <em>Step scaling</em> adds fixed amounts at alarm thresholds; <em>predictive scaling</em> forecasts recurring peaks from history.</li>
+</ul>
+
+<h2>Example</h2>
+<p>A seeded simulation of the HPA loop above (the Kubernetes rules, simplified to one metric). Each pod serves 100 req/s at 100% CPU, the target is 70%, and clients give up after waiting 10 s. Traffic jumps from 400 to 2,400 req/s for 5 minutes. A tick is one 15 s sync period.</p>
+<pre><code>// Desired is the HPA formula: ceil(current × currentMetric / desiredMetric),
+// skipped when the ratio is within the tolerance.
+func Desired(current int, metric, target, tolerance float64) int {
+	ratio := metric / target
+	if math.Abs(ratio-1) &lt;= tolerance {
+		return current
+	}
+	return int(math.Ceil(float64(current) * ratio))
+}
+
+// scaleUpLimit is the default scaleUp policy: per 15 s, add 100% or 4 pods,
+// whichever is more (selectPolicy: Max).
+func scaleUpLimit(current int) int { return current + max(current, 4) }
+
+// Run simulates &#96;ticks&#96; HPA sync periods. load(t) is the arrival rate in req/s.
+func Run(c Config, ticks int, load func(tick int) float64) Result {
+	var r Result
+	ready, starting := c.Min, []int{} // starting holds the tick each new pod becomes Ready
+	queue := 0.0
+	var history []int // recent recommendations, for the stabilization window
+	for i := range ticks {
+		for len(starting) &gt; 0 &amp;&amp; starting[0] &lt;= i {
+			ready, starting = ready+1, starting[1:]
+		}
+		total := ready + len(starting)
+
+		// Serve this tick's arrivals plus the backlog with the Ready pods only.
+		arrived := load(i) * c.TickSeconds
+		capacity := float64(ready) * c.PodCapacity * c.TickSeconds
+		util := math.Min(1, (arrived+queue)/capacity)
+		queue = math.Max(0, queue+arrived-capacity)
+		if maxQueue := float64(ready) * c.PodCapacity * c.Timeout; queue &gt; maxQueue {
+			r.TimedOut += queue - maxQueue // waited too long: the client sees an error
+			queue = maxQueue
+		}
+
+		// CPU: not-ready pods count as 0% when scaling up, which dampens it,
+		// and a saturated pod reports 100% however much work is waiting.
+		metric := util * float64(ready) / float64(total)
+		if c.OnRPS { // RPS per pod keeps growing with demand, it never saturates
+			metric = load(i) / (float64(total) * c.PodCapacity)
+		}
+		want := min(max(Desired(total, metric, c.Target, c.Tolerance), c.Min), c.Max)
+		history = append(history, want)
+		if len(history) &gt; c.DownWindow+1 {
+			history = history[1:]
+		}
+		next := want
+		if want &lt; total {
+			next = max(slices.Max(history), want) // highest recommendation in the window
+			next = min(next, total)
+		}
+		next = min(next, scaleUpLimit(total))
+
+		switch {
+		case next &gt; total:
+			for range next - total {
+				starting = append(starting, i+1+c.StartupTicks)
+			}
+			r.ScaleEvents++
+		case next &lt; total:
+			drop := total - next
+			cut := min(drop, len(starting)) // cancel pods still starting first
+			starting = starting[:len(starting)-cut]
+			ready -= drop - cut
+			r.ScaleEvents++
+		}
+		// … record the tick, peak queue and pod-hours (not shown)
+	}
+	return r
+}</code></pre>
+<pre><code>func base() Config {
+	return Config{Min: 6, Max: 60, Target: 0.70, Tolerance: 0.1, DownWindow: 20,
+		StartupTicks: 0, PodCapacity: 100, TickSeconds: 15, Timeout: 10}
+}
+
+// Spike(42): 400 req/s, 2,400 req/s from 120 s to 420 s, ±15% noise from a seeded PCG.</code></pre>
+<p><strong>1. One run, tick by tick</strong>, with pods that take 60 s to become Ready. Output is deterministic (seeded noise):</p>
+<pre><code>$ go test -run ExampleRun_trace -v   (StartupTicks = 4: pods need 60 s)
+  t(s)  load  ready/total  cpu   queued
+    90   352      6/6       59%        0
+   105   436      6/6       73%        0
+   120  2069      6/6      100%     6000
+   135  2279      6/9      100%     6000
+   150  2662      6/9      100%     6000
+   165  2354      6/9      100%     6000
+   180  2479      6/9      100%     6000
+   195  2119      9/9      100%     9000
+   210  2673      9/13     100%     9000
+   225  2693      9/13     100%     9000
+   240  2324      9/13     100%     9000
+   255  2205      9/13     100%     9000
+   270  2719     13/13     100%    13000
+   285  2675     13/19     100%    13000
+   300  2327     13/19     100%    13000
+   315  2081     13/19     100%    13000
+   330  2124     13/19     100%    13000
+   345  2622     19/19     100%    19000
+   360  2437     19/28     100%    19000
+   375  2423     19/28     100%    19000
+   390  2694     19/28     100%    19000
+   405  2252     19/28     100%    19000
+   420   358     28/28      58%        0
+   435   459     28/28      16%        0</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Chart of the trace above. Arriving load jumps from about 400 to about 2,400 requests per second at 120 seconds. Capacity of ready pods climbs in steps: 600, then 900 at 195 seconds, 1,300 at 270, 1,900 at 345 and 2,800 at 420, just as the spike ends. The requested capacity line is always one step ahead.">
+  <defs><marker id="arr-ascale-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M80 250 H730"/>
+  <path class="line" d="M80 250 V25"/>
+  <path class="line" d="M80 250 V255"/><text x="80" y="270" text-anchor="middle" class="small">90</text>
+  <path class="line" d="M187 250 V255"/><text x="187" y="270" text-anchor="middle" class="small">150</text>
+  <path class="line" d="M293 250 V255"/><text x="293" y="270" text-anchor="middle" class="small">210</text>
+  <path class="line" d="M400 250 V255"/><text x="400" y="270" text-anchor="middle" class="small">270</text>
+  <path class="line" d="M507 250 V255"/><text x="507" y="270" text-anchor="middle" class="small">330</text>
+  <path class="line" d="M613 250 V255"/><text x="613" y="270" text-anchor="middle" class="small">390</text>
+  <path class="line" d="M720 250 V255"/><text x="720" y="270" text-anchor="middle" class="small">450</text>
+  <path class="line" d="M75 250 H80"/><text x="70" y="254" text-anchor="end" class="small">0</text>
+  <path class="line" d="M75 177 H80"/><text x="70" y="181" text-anchor="end" class="small">1000</text>
+  <path class="line" d="M75 103 H80"/><text x="70" y="107" text-anchor="end" class="small">2000</text>
+  <path class="line" d="M75 30 H80"/><text x="70" y="34" text-anchor="end" class="small">3000</text>
+  <path class="line accent" d="M80 224 L107 218 L133 98 L160 83 L187 55 L213 77 L240 68 L267 95 L293 54 L320 53 L347 80 L373 88 L400 51 L427 54 L453 79 L480 97 L507 94 L533 58 L560 71 L587 72 L613 52 L640 85 L667 224 L693 216"/>
+  <path class="line ok" d="M80 206 H107 V206 H133 V206 H160 V206 H187 V206 H213 V206 H240 V206 H267 V184 H293 V184 H320 V184 H347 V184 H373 V184 H400 V155 H427 V155 H453 V155 H480 V155 H507 V155 H533 V111 H560 V111 H587 V111 H613 V111 H640 V111 H667 V45 H693 V45 H720"/>
+  <path class="line dashed" d="M80 206 H107 V206 H133 V206 H160 V184 H187 V184 H213 V184 H240 V184 H267 V184 H293 V155 H320 V155 H347 V155 H373 V155 H400 V155 H427 V111 H453 V111 H480 V111 H507 V111 H533 V111 H560 V45 H587 V45 H613 V45 H640 V45 H667 V45 H693 V45 H720"/>
+  <path class="line accent" d="M100 36 H130"/><text x="138" y="40" class="small">arriving load (req/s)</text>
+  <path class="line ok" d="M300 36 H330"/><text x="338" y="40" class="small">capacity of Ready pods</text>
+  <path class="line dashed" d="M500 36 H530"/><text x="538" y="40" class="small">capacity once all pods are Ready</text>
+  <text x="405" y="292" text-anchor="middle" class="small">time (s) · spike starts at 120 s, ends at 420 s</text>
+</svg>
+<figcaption>The gap between the orange line and the green steps is requests that queue and time out. Capacity catches up at 420 s, exactly when the spike ends.</figcaption>
+</figure>
+<p>At 120 s CPU hits 100% and the HPA asks for ceil(6 × 1.0 / 0.7) = 9 pods. For the next 60 s those 3 pods are booting. CPU is still 100% on the 6 Ready pods, but the not-ready pods count as 0%, so the average is 67%, within tolerance: <strong>no further scale-up</strong>. Only when the pods are Ready does the next step (13) happen. Each step is capped at ×1.43, because CPU can't report more than 100%, and each step waits for startup.</p>
+<p><strong>2. Five variants of the same spike:</strong></p>
+<pre><code>$ go test -run ExampleRun_compare -v   (long lines wrapped here)
+scenario                          events  max pods  peak queue  timed out  pod-hours
+CPU, no down window, instant pods     12        40       19000      50955       3.72
+CPU, 300 s window, instant pods        7        40       19000      50955       6.80
+CPU, 300 s window, 60 s startup        6        28       19000     351629       4.39
+CPU, 300 s window, 120 s startup       4        19       13000     468629       3.16
+RPS, 300 s window, 60 s startup        5        39       16096     134416       6.85
+pods per tick, t = 180 s .. 735 s:
+  no window:    28 40 40 40 40 34 34 39 39 34 30 30 38 38 38 38 33
+                6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6 6
+  300 s window: 28 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40
+                40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 33 7</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Pods requested per tick from 180 to 735 seconds. Without a scale-down window the count flaps between 30 and 40 during the spike and drops to 6 as soon as it ends. With the default 300 second window it holds 40 for five minutes after the spike, then drops to 33 and 7.">
+  <defs><marker id="arr-ascale-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M80 250 H730"/>
+  <path class="line" d="M80 250 V25"/>
+  <path class="line" d="M80 250 V255"/><text x="80" y="270" text-anchor="middle" class="small">180</text>
+  <path class="line" d="M215 250 V255"/><text x="215" y="270" text-anchor="middle" class="small">300</text>
+  <path class="line" d="M349 250 V255"/><text x="349" y="270" text-anchor="middle" class="small">420</text>
+  <path class="line" d="M484 250 V255"/><text x="484" y="270" text-anchor="middle" class="small">540</text>
+  <path class="line" d="M619 250 V255"/><text x="619" y="270" text-anchor="middle" class="small">660</text>
+  <path class="line" d="M75 250 H80"/><text x="70" y="254" text-anchor="end" class="small">0</text>
+  <path class="line" d="M75 201 H80"/><text x="70" y="205" text-anchor="end" class="small">10</text>
+  <path class="line" d="M75 152 H80"/><text x="70" y="156" text-anchor="end" class="small">20</text>
+  <path class="line" d="M75 103 H80"/><text x="70" y="107" text-anchor="end" class="small">30</text>
+  <path class="line" d="M75 54 H80"/><text x="70" y="58" text-anchor="end" class="small">40</text>
+  <path class="line dashed" d="M349 25 V250" style="stroke: var(--line)"/>
+  <text x="355" y="70" class="small">spike ends (420 s)</text>
+  <path class="line bad" d="M80 113 H97 V54 H114 V54 H131 V54 H147 V54 H164 V84 H181 V84 H198 V59 H215 V59 H232 V84 H248 V103 H265 V103 H282 V64 H299 V64 H316 V64 H333 V64 H349 V89 H366 V221 H383 V221 H400 V221 H417 V221 H434 V221 H451 V221 H467 V221 H484 V221 H501 V221 H518 V221 H535 V221 H552 V221 H568 V221 H585 V221 H602 V221 H619 V221 H636 V221 H653 V221 H669 V221 H686 V221 H703 V221 H720"/>
+  <path class="line ok" d="M80 113 H97 V54 H114 V54 H131 V54 H147 V54 H164 V54 H181 V54 H198 V54 H215 V54 H232 V54 H248 V54 H265 V54 H282 V54 H299 V54 H316 V54 H333 V54 H349 V54 H366 V54 H383 V54 H400 V54 H417 V54 H434 V54 H451 V54 H467 V54 H484 V54 H501 V54 H518 V54 H535 V54 H552 V54 H568 V54 H585 V54 H602 V54 H619 V54 H636 V54 H653 V54 H669 V54 H686 V89 H703 V216 H720"/>
+  <path class="line bad" d="M440 120 H470"/><text x="478" y="124" class="small">no window: 40→34→39→34→30→38…</text>
+  <path class="line ok" d="M440 140 H470"/><text x="478" y="144" class="small">300 s window: holds 40, then drops</text>
+  <text x="405" y="292" text-anchor="middle" class="small">time (s) · pods requested per 15 s tick</text>
+</svg>
+<figcaption>Without stabilization, ±15% noise makes the HPA flap: each scale-down during the spike removes capacity that is needed 15 s later. The window costs pod-hours after the spike (6.80 vs 3.72) to buy stability during it.</figcaption>
+</figure>
+<ul>
+  <li><strong>No window vs 300 s window</strong>: same timeouts here (pods are instant), but 12 scale events instead of 7. The window's price: pod-hours nearly double, as 40 pods idle for 5 minutes after the spike.</li>
+  <li><strong>Startup time is the big one</strong>: 0 → 60 → 120 s of startup takes timeouts from about 51,000 to 352,000 to 469,000 requests. Faster startup (<a href="#cold-starts">cold starts</a>) beats any HPA tuning.</li>
+  <li><strong>The signal matters</strong>: with the same 60 s startup, scaling on requests per pod sees the full demand (ceil(2,400 / 70) = 35 pods) instead of a saturated 100% CPU, and cuts timeouts from 352,000 to 134,000.</li>
+</ul>
+<p><strong>Real-world scenario (hypothetical).</strong> At 09:00 traffic jumps from 400 to 2,400 req/s. Six pods at 70% CPU go to 100%, and p99 goes from 120 ms to 1.8 s. The HPA reacts within 15 s, but new pods need 40 s to pull a 900 MB image and 30 s to warm caches, and three of them stay Pending for 90 s until a new node joins. Fixes, by impact: a scheduled scale-up to 20 pods at 08:50, a smaller image, scaling on RPS per pod, and spare node capacity (low-priority placeholder pods that real pods evict).</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Flapping.</strong> Scaling down as soon as load dips, then back up. Keep the scale-down stabilization window, and scale down slowly (a <code>Percent</code> policy of 10–20% per minute).</li>
+  <li><strong>Scaling on memory for Go or JVM services.</strong> Memory follows the heap and GC settings more than load, and drops slowly after a peak. Use CPU, RPS or queue lag, and set <code>GOMEMLIMIT</code> (<a href="#garbage-collection">garbage collection</a>).</li>
+  <li><strong>Slow startup makes scale-up late.</strong> The loop is only as fast as step 4. Measure "decision to Ready" and shorten it, or keep headroom (a lower target such as 50–60%, a higher <code>minReplicas</code>).</li>
+  <li><strong><code>maxReplicas</code> or quotas too low.</strong> The HPA happily stops at max while users time out. Alert when the HPA sits at max (<a href="#alerts">alerts</a>); check quotas and node limits.</li>
+  <li><strong>Scaling into the database.</strong> Twice the pods means twice the DB connections and queries. If the database is the bottleneck, autoscaling the app makes it worse. Cap pods or use a pooler (<a href="#connection-pooling">connection pooling</a>).</li>
+  <li><strong>Missing or lying readiness.</strong> Without a real probe a pod is Ready before it can serve. Use real <a href="#liveness-readiness-probes">readiness probes</a>, and drain gracefully on scale-down.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Autoscaling is a control loop: measure, decide, act, wait. HPA: <code>ceil(current × metric / target)</code> every 15 s, 10% tolerance, 300 s scale-down window, scale-up capped at max(100%, 4 pods) per 15 s.</li>
+  <li>Pick a signal that tracks demand: RPS per pod or queue lag for spiky or I/O-bound services, CPU for CPU-bound ones, almost never memory.</li>
+  <li>The delay from decision to Ready decides how much a spike hurts. Shorten it, or pre-scale for known peaks.</li>
+  <li>Autoscaling the app tier pushes load downstream; check the database and node capacity before raising <code>maxReplicas</code>.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#horizontal-scaling">Horizontal Scaling</a> · <a href="#cold-starts">Cold Starts</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#liveness-readiness-probes">Liveness &amp; Readiness Probes</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#cost-optimization">Cost Optimization</a></p>
+`;
