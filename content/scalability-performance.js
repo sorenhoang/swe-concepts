@@ -2292,3 +2292,221 @@ invocation 2: shards 416..799 in 2.47s, peak workers 8, done=true -&gt; s3://rep
 
 <p><strong>Related:</strong> <a href="#cold-starts">Cold Starts</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#timeouts">Timeouts</a> · <a href="#cost-optimization">Cost Optimization</a> · <a href="#message-queues">Message Queues</a> · <a href="#api-gateways">API Gateways</a></p>
 `;
+CONTENT["cost-optimization"] = `
+<p class="tldr"><strong>TL;DR</strong>: Cost is a design property, like latency or availability. The cloud bills you for what you <em>provision and move</em>, not for what you use well. Measure the bill per unit of business (per request, per user, per tenant), find the few line items that dominate, and pull the levers that fit your traffic shape: right-size, scale with demand, buy commitments for the steady base, use spot for interruptible work, and stop paying for bytes and logs nobody needs.</p>
+
+<h2>The problem it solves</h2>
+<p>A service can be fast, reliable and scalable and still be a failure if it costs more to run than it earns. Cloud costs drift up quietly: an instance size picked for a launch and never revisited, a dev cluster running all weekend, a debug log level left on, a cross-zone chatty service, an S3 bucket of five-year-old exports. Nobody decided to spend the money; nobody was watching it either.</p>
+<p>Two habits fix most of this. First, <strong>unit economics</strong>: divide cost by a business unit. "We spend 40,000 a month" says nothing; "we spend 0.43 per million requests, up from 0.31 last quarter" is a number an engineer can act on, and it separates healthy growth (more users, same unit cost) from waste (same users, higher unit cost). Second, <strong>ownership</strong>: every resource is tagged with a team and service, so each team sees its own bill (showback) and can be asked about it.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Where cloud money goes and how to turn it into a unit cost. Five buckets: compute (instances, containers, functions), storage (disks, object storage, snapshots), data transfer (egress to the internet, cross-zone and cross-region, NAT processing), managed services (databases, queues, caches), and observability (log ingestion and retention, metric series, traces). They add up to the monthly bill, split by tags per team and service, then divided by a business unit such as requests, active users or tenants to get cost per unit.">
+  <defs><marker id="arr-cost-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="20" width="230" height="44" rx="6"/><text x="135" y="39" text-anchor="middle">compute</text><text x="135" y="55" text-anchor="middle" class="small">instances · containers · functions</text>
+  <rect class="box" x="20" y="74" width="230" height="44" rx="6"/><text x="135" y="93" text-anchor="middle">storage</text><text x="135" y="109" text-anchor="middle" class="small">disks · object storage · snapshots</text>
+  <rect class="box bad" x="20" y="128" width="230" height="44" rx="6"/><text x="135" y="147" text-anchor="middle">data transfer</text><text x="135" y="163" text-anchor="middle" class="small">egress · cross-zone · NAT processing</text>
+  <rect class="box" x="20" y="182" width="230" height="44" rx="6"/><text x="135" y="201" text-anchor="middle">managed services</text><text x="135" y="217" text-anchor="middle" class="small">databases · queues · caches</text>
+  <rect class="box bad" x="20" y="236" width="230" height="44" rx="6"/><text x="135" y="255" text-anchor="middle">observability</text><text x="135" y="271" text-anchor="middle" class="small">log volume · metric series · traces</text>
+  <path class="line" d="M250 42 L318 140" marker-end="url(#arr-cost-1)"/>
+  <path class="line" d="M250 96 L318 144" marker-end="url(#arr-cost-1)"/>
+  <path class="line" d="M250 150 H318" marker-end="url(#arr-cost-1)"/>
+  <path class="line" d="M250 204 L318 156" marker-end="url(#arr-cost-1)"/>
+  <path class="line" d="M250 258 L318 160" marker-end="url(#arr-cost-1)"/>
+  <rect class="box accent" x="320" y="122" width="120" height="56" rx="8"/><text x="380" y="146" text-anchor="middle">monthly bill</text><text x="380" y="164" text-anchor="middle" class="small">split by tags</text>
+  <path class="line" d="M440 150 H488" marker-end="url(#arr-cost-1)"/>
+  <rect class="box" x="490" y="122" width="110" height="56" rx="8"/><text x="545" y="146" text-anchor="middle">÷ units</text><text x="545" y="164" text-anchor="middle" class="small">requests · users</text>
+  <path class="line" d="M600 150 H648" marker-end="url(#arr-cost-1)"/>
+  <rect class="box ok" x="650" y="122" width="110" height="56" rx="8"/><text x="705" y="146" text-anchor="middle">unit cost</text><text x="705" y="164" text-anchor="middle" class="small">per 1M requests</text>
+  <text x="560" y="214" text-anchor="middle" class="small">Track unit cost per service over time.</text>
+  <text x="560" y="230" text-anchor="middle" class="small">Rising unit cost = waste; rising total with flat</text>
+  <text x="560" y="246" text-anchor="middle" class="small">unit cost = growth.</text>
+</svg>
+<figcaption>The red buckets are the ones teams most often forget: they don't show up in a capacity plan, and they grow with traffic and with debugging habits.</figcaption>
+</figure>
+
+<h3>The levers</h3>
+<table>
+  <tr><th>Lever</th><th>What it saves</th><th>Catch</th></tr>
+  <tr><td><strong>Right-size</strong></td><td>Instances, pods and databases sized from measured CPU/memory (p95 over weeks), not launch-day guesses. Includes Kubernetes requests: unused requests are paid-for empty space</td><td>Too tight and you lose headroom for spikes and GC; resize in steps and watch p99</td></tr>
+  <tr><td><strong>Autoscale, scale to zero</strong></td><td>Pay for the daily curve instead of the peak (<a href="#autoscaling">Autoscaling</a>); dev/test environments off at night; serverless or KEDA for idle workloads</td><td>Cold starts and minimum replicas for availability put a floor under it (<a href="#cold-starts">Cold Starts</a>)</td></tr>
+  <tr><td><strong>Spot / preemptible</strong></td><td>AWS quotes spot capacity at up to 90% off on-demand prices</td><td>Can be reclaimed: on AWS with a two-minute notice. Use for stateless, retryable work (batch, CI, stateless web tiers across many instance types), never for the only copy of state</td></tr>
+  <tr><td><strong>Commitments</strong></td><td>Savings Plans, Reserved Instances (AWS) or committed-use discounts (GCP) for the always-on base. AWS quotes up to 66% (Compute Savings Plans) and up to 72% (EC2 Instance Savings Plans), for a 1- or 3-year term</td><td>You pay for the commitment whether you use it or not; commit to the floor of your usage, not the average</td></tr>
+  <tr><td><strong>ARM instances</strong></td><td>AWS says Graviton instances cost up to 20% less than comparable x86 instances. Go cross-compiles with <code>GOARCH=arm64</code></td><td>Benchmark your workload; check native dependencies and container images are multi-arch</td></tr>
+  <tr><td><strong>Storage tiers + lifecycle</strong></td><td>Move old objects to colder tiers, expire temp data, delete orphaned disks and old snapshots</td><td>Cold tiers charge for retrieval and minimum storage time; don't tier data you read daily</td></tr>
+  <tr><td><strong>Cache and CDN offload</strong></td><td>Each hit is a request your origin, database and egress don't pay for (<a href="#caching">Caching</a>, <a href="#cdn">CDN</a>)</td><td>Invalidation complexity; the cache itself costs memory</td></tr>
+  <tr><td><strong>Cut data transfer</strong></td><td>Keep chatty services in the same zone, compress, use private endpoints instead of NAT for cloud APIs</td><td>Single-zone placement trades away some availability</td></tr>
+  <tr><td><strong>Observability budget</strong></td><td>Lower log levels and sample in production, shorter retention, bounded metric labels (<a href="#logging">Logging</a>, <a href="#metrics">Metrics</a>)</td><td>Cut too much and incidents get harder to debug; keep errors and traces of slow requests</td></tr>
+  <tr><td><strong>Delete idle resources</strong></td><td>Unattached volumes, idle load balancers, forgotten test clusters, unused IPs</td><td>Needs tags to know who owns what before deleting</td></tr>
+</table>
+<p>Vendor figures are AWS's own "up to" claims from its Spot, Savings Plans and Graviton pages as of November 2026; your real saving depends on the instance family, region and workload.</p>
+
+<div class="callout warn"><strong>The hidden meter: NAT and egress.</strong> On AWS a NAT gateway is charged for every hour it exists <em>and</em> for every gigabyte it processes, and standard data transfer charges apply on top. A fleet of private pods pulling container images, calling S3 or shipping logs through a NAT gateway pays for every byte twice. VPC endpoints for S3 and other AWS APIs, image caches and same-zone placement often cut a line item nobody budgeted for.</div>
+
+<h3>Cardinality is a cost</h3>
+<p>A metric with labels creates one time series per combination of label values. <code>http_requests_total{route, status, customer_id}</code> with 50 routes, 10 status codes and 20,000 customers is up to 10 million series, and metric backends charge (in money or memory) per series. Logs are priced per byte ingested and per day retained. Rules of thumb: no unbounded values (user IDs, request IDs, full URLs) as metric labels; put them in logs or traces instead; log at <code>INFO</code> in production and sample noisy success logs.</p>
+
+<h3>The FinOps loop</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="The FinOps Framework's three phases as a loop. Inform: tag resources, allocate costs to teams, show unit cost and forecasts. Optimize: find savings such as right-sizing, commitments, spot and deleting waste. Operate: put changes into action, add policies, budgets and alerts, and review regularly. Operate feeds back into Inform.">
+  <defs><marker id="arr-cost-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="30" y="40" width="200" height="110" rx="10"/>
+  <text x="130" y="66" text-anchor="middle" class="title">Inform</text>
+  <text x="130" y="88" text-anchor="middle" class="small">tag every resource</text>
+  <text x="130" y="104" text-anchor="middle" class="small">allocate cost to teams</text>
+  <text x="130" y="120" text-anchor="middle" class="small">unit cost, forecasts</text>
+  <rect class="box ok" x="290" y="40" width="200" height="110" rx="10"/>
+  <text x="390" y="66" text-anchor="middle" class="title">Optimize</text>
+  <text x="390" y="88" text-anchor="middle" class="small">right-size, autoscale</text>
+  <text x="390" y="104" text-anchor="middle" class="small">commitments, spot</text>
+  <text x="390" y="120" text-anchor="middle" class="small">delete waste</text>
+  <rect class="box" x="550" y="40" width="200" height="110" rx="10"/>
+  <text x="650" y="66" text-anchor="middle" class="title">Operate</text>
+  <text x="650" y="88" text-anchor="middle" class="small">ship the changes</text>
+  <text x="650" y="104" text-anchor="middle" class="small">budgets, alerts, policies</text>
+  <text x="650" y="120" text-anchor="middle" class="small">review every month</text>
+  <path class="line" d="M230 95 H288" marker-end="url(#arr-cost-2)"/>
+  <path class="line" d="M490 95 H548" marker-end="url(#arr-cost-2)"/>
+  <path class="line dashed" d="M650 150 V200 H130 V152" marker-end="url(#arr-cost-2)"/>
+  <text x="390" y="222" text-anchor="middle" class="small">repeat: each pass starts from fresher data and a smaller list of waste</text>
+</svg>
+<figcaption>The three phases of the FinOps Framework, maintained by the FinOps Foundation (a Linux Foundation project). FinOps is a practice shared by engineering, finance and product, not a tool.</figcaption>
+</figure>
+
+<h2>Example</h2>
+<p>Which hosting model is cheapest depends on the traffic shape, so model it before you migrate anything. This small Go model compares three ways to run the same service over one day of a shop's traffic (quiet at night, peak at lunch):</p>
+<ul>
+  <li><strong>Always-on</strong>: a fixed fleet sized for the daily peak plus 20% headroom.</li>
+  <li><strong>Autoscaled</strong>: each hour runs just enough instances for that hour, never fewer than 2.</li>
+  <li><strong>Serverless</strong>: pay per request and per GB-second (40 ms at 512 MB per request).</li>
+</ul>
+<pre><code>// imports: math, slices. HYPOTHETICAL prices; the method is the point, not the numbers.
+type Prices struct {
+	InstanceHour float64 // one instance, per hour
+	PerMillion   float64 // serverless: per 1M requests
+	PerGBSecond  float64 // serverless: per GB-second of duration
+}
+
+type Workload struct {
+	Hourly      [24]float64 // average req/s in each hour of the day
+	PerInstance float64     // req/s one instance handles at target utilization
+	Headroom    float64     // e.g. 1.2 = keep 20% spare
+	MinReplicas int         // autoscaler floor (for availability)
+	DurationSec float64     // serverless: billed duration per request
+	MemoryGB    float64     // serverless: configured memory
+}
+
+func (w Workload) requests() (perHour [24]float64, total float64) {
+	for h, rps := range w.Hourly {
+		perHour[h] = rps * 3600
+		total += perHour[h]
+	}
+	return perHour, total
+}
+
+func (w Workload) instancesFor(rps float64) int {
+	return int(math.Ceil(rps * w.Headroom / w.PerInstance))
+}
+
+// AlwaysOn: a fixed fleet sized for the daily peak, running 24 h.
+func AlwaysOn(w Workload, p Prices) float64 {
+	n := max(w.instancesFor(slices.Max(w.Hourly[:])), w.MinReplicas)
+	return float64(n) * 24 * p.InstanceHour
+}
+
+// Autoscaled: each hour runs just enough instances, never below the floor.
+func Autoscaled(w Workload, p Prices) float64 {
+	var c float64
+	for _, rps := range w.Hourly {
+		c += float64(max(w.instancesFor(rps), w.MinReplicas)) * p.InstanceHour
+	}
+	return c
+}
+
+// Serverless: pay per request and per GB-second; zero traffic costs zero.
+func Serverless(w Workload, p Prices) float64 {
+	_, total := w.requests()
+	return total/1e6*p.PerMillion + total*w.DurationSec*w.MemoryGB*p.PerGBSecond
+}</code></pre>
+<p>Inputs. <strong>All prices are hypothetical round numbers</strong>, chosen to be easy to follow; plug in your provider's current prices for a real decision:</p>
+<pre><code>var prices = Prices{ // HYPOTHETICAL
+	InstanceHour: 0.10,
+	PerMillion:   0.20,
+	PerGBSecond:  0.000017,
+}
+
+var shop = Workload{
+	Hourly: [24]float64{20, 20, 20, 20, 20, 20, 20, 80, 200, 400, 500, 550,
+		600, 600, 550, 500, 450, 400, 350, 300, 250, 150, 80, 40},
+	PerInstance: 100, Headroom: 1.2, MinReplicas: 2,
+	DurationSec: 0.040, MemoryGB: 0.5,
+}</code></pre>
+<p>The <code>Example</code> test scales the traffic curve up and down and finds the break-even point (output pinned in the test, so this is what <code>go test</code> checks):</p>
+<pre><code>$ go test -run Example -v
+avg req/s  always-on autoscale serverless    cheapest
+        5      4.80$     4.80$      0.24$  serverless
+       26      4.80$     4.80$      1.19$  serverless
+       64      4.80$     4.80$      2.98$  serverless
+      256     19.20$     9.50$     11.94$   autoscale
+     1023     69.60$    30.80$     47.74$   autoscale
+
+per 1M requests at today's traffic (22.1M req/day):
+  always-on 0.869$  autoscale 0.430$  serverless 0.540$
+
+break-even: about 137 req/s average (11.9M req/day)</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 780 290" role="img" aria-label="Line chart of daily cost against average requests per second, from the Go model. Always-on is flat at 4.80 dollars until about 65 requests per second, then steps up steeply. Autoscaled is flat at 4.80 dollars, then rises slowly in steps. Serverless starts at zero and rises in a straight line, crossing the autoscaled line at about 137 requests per second.">
+  <path class="line" d="M80.0 240 V245"/><text x="80.0" y="258" text-anchor="middle" class="small">0</text>
+  <path class="line" d="M232.4 240 V245"/><text x="232.4" y="258" text-anchor="middle" class="small">50</text>
+  <path class="line" d="M384.8 240 V245"/><text x="384.8" y="258" text-anchor="middle" class="small">100</text>
+  <path class="line" d="M537.1 240 V245"/><text x="537.1" y="258" text-anchor="middle" class="small">150</text>
+  <path class="line" d="M689.5 240 V245"/><text x="689.5" y="258" text-anchor="middle" class="small">200</text>
+  <path class="line" d="M75 240.0 H80"/><text x="71" y="244.0" text-anchor="end" class="small">$0</text>
+  <path class="line" d="M75 173.3 H80"/><text x="71" y="177.3" text-anchor="end" class="small">$5</text>
+  <path class="line" d="M75 106.7 H80"/><text x="71" y="110.7" text-anchor="end" class="small">$10</text>
+  <path class="line" d="M75 40.0 H80"/><text x="71" y="44.0" text-anchor="end" class="small">$15</text>
+  <path class="line bad" d="M80.0 176.0 L119.0 176.0 L158.0 176.0 L197.0 176.0 L236.0 176.0 L275.0 176.0 L314.1 144.0 L352.8 144.0 L391.8 144.0 L430.8 112.0 L469.8 112.0 L508.8 112.0 L547.8 80.0 L586.8 80.0 L625.8 48.0 L664.8 48.0 L703.8 48.0"/>
+  <path class="line accent" d="M80.0 176.0 L119.0 176.0 L158.0 176.0 L197.0 176.0 L236.0 176.0 L275.0 176.0 L314.1 173.3 L352.8 168.0 L391.8 166.7 L430.8 161.3 L469.8 157.3 L508.8 154.7 L547.8 149.3 L586.8 144.0 L625.8 137.3 L664.8 134.7 L703.8 132.0"/>
+  <path class="line ok" d="M80.0 240.0 L119.0 232.0 L158.0 224.1 L197.0 216.1 L236.0 208.1 L275.0 200.3 L314.1 192.3 L352.8 184.3 L391.8 176.4 L430.8 168.4 L469.8 160.4 L508.8 152.5 L547.8 144.5 L586.8 136.5 L625.8 128.5 L664.8 120.7 L703.8 112.7"/>
+  <path class="line dashed" d="M497.5 40 V240" style="stroke: var(--line)"/>
+  <text x="491.5" y="48" text-anchor="end" class="small">break-even ≈ 137 req/s</text>
+  <path class="line" d="M80 240 H720"/>
+  <path class="line" d="M80 40 V240"/>
+  <text x="400" y="278" text-anchor="middle" class="small">average req/s over the day (hypothetical prices)</text>
+  <text x="90" y="34" class="small">cost per day</text>
+  <path class="line bad" d="M560 196 H590"/><text x="596" y="200" class="small">always-on</text>
+  <path class="line accent" d="M560 212 H590"/><text x="596" y="216" class="small">autoscaled (min 2)</text>
+  <path class="line ok" d="M560 228 H590"/><text x="596" y="232" class="small">serverless</text>
+</svg>
+<figcaption>Drawn from the model's own output (<code>TestCurve</code>). The flat start of the instance lines is the floor of 2 replicas; serverless has no floor but a steeper slope.</figcaption>
+</figure>
+<p>What the numbers say:</p>
+<ul>
+  <li><strong>Low or spiky traffic</strong>: serverless wins by a wide margin, because the instance models pay for 2 idle replicas all night. At 5 req/s it is 20× cheaper.</li>
+  <li><strong>Above about 137 req/s average</strong>, a well-autoscaled fleet wins: its cost per million requests (0.43) is lower than serverless (0.54) once the floor is amortized.</li>
+  <li><strong>Always-on is the worst at every size</strong> above the floor: it costs twice the autoscaled fleet at today's traffic, because it pays for lunchtime peak at 03:00.</li>
+  <li>The model ignores what a real decision must add: cold-start latency, commitments on the autoscaled base, spot for part of the fleet, data transfer, and the engineering time to run a cluster. It is a starting point for a conversation, not an answer.</li>
+</ul>
+
+<p><strong>Real-world scenario (hypothetical numbers).</strong> A B2B API's bill grows from 18,000 to 31,000 a month while requests grow only 10%. Unit cost: 0.62 to 0.97 per million requests. Tag-based breakdown shows three causes: log ingestion tripled after a team switched production to <code>DEBUG</code> (5,000), a new metric label with <code>tenant_id</code> created 2 million series (3,500), and services in different zones now call each other on every request (2,500). Reverting the log level with sampling, moving <code>tenant_id</code> to traces, and zone-aware routing bring unit cost back to about 0.63. A Savings Plan on the steady base and spot for the nightly batch take it to 0.51.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Optimizing before measuring.</strong> Teams spend weeks shaving a service that is 3% of the bill. Sort the bill by service and line item first; the top three items are usually most of it.</li>
+  <li><strong>Savings that cost reliability.</strong> Spot for a single-instance database, one zone for everything, or right-sizing that removes all headroom saves money until the first incident, which costs more. Price the risk too.</li>
+  <li><strong>Committing to the peak.</strong> A 3-year commitment sized for today's average becomes waste after a migration to ARM, serverless or a smaller fleet. Commit to the floor and revisit every quarter.</li>
+  <li><strong>Untagged resources.</strong> Without owner tags nobody can be asked about a cost, and nobody dares delete anything. Enforce tags at creation (policy in <a href="#infrastructure-as-code">Infrastructure as Code</a>), not by cleanup sprints.</li>
+  <li><strong>Forgetting the per-byte meters.</strong> Egress, cross-zone traffic, NAT processing, log ingestion and metric series all grow with traffic and don't show in CPU dashboards. Put them on the same dashboard as unit cost.</li>
+  <li><strong>Treating cost as finance's job.</strong> Engineers choose instance sizes, log levels, retries and data placement; that is where the money is decided. Show each team its own bill and unit cost.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Track cost per business unit (per 1M requests, per user, per tenant), per service, over time. Rising unit cost means waste; rising totals with flat unit cost mean growth.</li>
+  <li>Match the model to the traffic shape: serverless for idle or spiky, autoscaled containers for steady volume, commitments for the base and spot for interruptible work.</li>
+  <li>Watch the per-byte meters: egress, NAT, cross-zone traffic, logs and metric cardinality.</li>
+  <li>Run it as a loop (inform, optimize, operate) with tags and showback, not as a one-off cleanup.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#autoscaling">Autoscaling</a> · <a href="#serverless-limits">Serverless Limits</a> · <a href="#cdn">CDN</a> · <a href="#caching">Caching</a> · <a href="#metrics">Metrics</a> · <a href="#logging">Logging</a></p>
+`;
