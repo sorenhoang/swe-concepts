@@ -2510,3 +2510,361 @@ break-even: about 137 req/s average (11.9M req/day)</code></pre>
 
 <p><strong>Related:</strong> <a href="#autoscaling">Autoscaling</a> · <a href="#serverless-limits">Serverless Limits</a> · <a href="#cdn">CDN</a> · <a href="#caching">Caching</a> · <a href="#metrics">Metrics</a> · <a href="#logging">Logging</a></p>
 `;
+CONTENT["real-world-scaling-playbook"] = `
+<p class="tldr"><strong>TL;DR</strong>: Scaling a service for a launch is a sequence, not a single knob. Measure first (p99, throughput, Little's Law), scale up the stateful tier, make the app tier stateless and scale it out, autoscale on a signal that tracks the real bottleneck, make new pods start fast, protect the tail, push spiky async work to functions within their limits, and watch cost per request the whole time. Think of a restaurant before a festival: count how long each table takes, buy a bigger oven, hire cooks who can work any station, call them in when the queue at the door grows (not when the kitchen is hot), and check the cost per plate afterwards.</p>
+
+<h2>The problem it solves</h2>
+<p>The ten pages before this one each cover one dimension of scale. A launch tests all of them on the same morning. Scale only the one you know best and the next bottleneck shows up in production: pods waiting on one database, an autoscaler that never fires, a p99 averaged away, a surprise bill.</p>
+<p>This page follows one service through a <strong>hypothetical</strong> launch. All numbers are invented for the example, and the Go simulation below replays them. The service is a <strong>product API</strong> written in Go on Postgres:</p>
+<ul>
+  <li><strong>Product reads</strong> (about 98% of requests): list and detail pages. Cacheable, idempotent.</li>
+  <li><strong>Checkout</strong> (about 2%): writes an order and calls a payment provider. Not cacheable, must not run twice.</li>
+  <li><strong>Image resizing</strong>: every seller upload is resized into four sizes.</li>
+  <li><strong>A nightly batch</strong>: recompute prices and rebuild the search index at 02:00.</li>
+</ul>
+<p>Today it runs at 400 req/s on 3 pods. Marketing expects launch traffic to reach 2,400 req/s within two minutes of 09:00, hold for an hour, and decay to 1,000 req/s.</p>
+
+<h2>How it works: the architecture</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 420" role="img" aria-label="Users, CDN and load balancer in front of stateless Go API pods scaled by an HPA on in-flight requests. Pods use Redis, a connection pooler with a 300-connection budget, a scaled-up Postgres primary and a read replica, and a payment provider. Uploads trigger a resize function; a nightly batch runs on queue-driven functions with a concurrency cap.">
+  <defs><marker id="arr-rwsp-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="40" width="100" height="50" rx="8"/>
+  <text x="70" y="62" text-anchor="middle" class="title">Users</text>
+  <text x="70" y="80" text-anchor="middle" class="small">2,400 req/s</text>
+  <path class="line" d="M120 65 H148" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box ok" x="150" y="40" width="100" height="50" rx="8"/>
+  <text x="200" y="62" text-anchor="middle" class="title">CDN</text>
+  <text x="200" y="80" text-anchor="middle" class="small">images, assets</text>
+  <path class="line" d="M250 65 H278" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box" x="280" y="40" width="120" height="50" rx="8"/>
+  <text x="340" y="62" text-anchor="middle" class="title">Load balancer</text>
+  <text x="340" y="80" text-anchor="middle" class="small">least outstanding</text>
+  <path class="line" d="M340 90 V118" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box muted" x="150" y="120" width="380" height="130" rx="12"/>
+  <text x="164" y="140" class="title">Product API (Go), stateless</text>
+  <rect class="box accent" x="165" y="150" width="70" height="40" rx="6"/><text x="200" y="175" text-anchor="middle" class="small">pod</text>
+  <rect class="box accent" x="245" y="150" width="70" height="40" rx="6"/><text x="280" y="175" text-anchor="middle" class="small">pod</text>
+  <rect class="box accent" x="325" y="150" width="70" height="40" rx="6"/><text x="360" y="175" text-anchor="middle" class="small">pod ×N</text>
+  <rect class="box" x="402" y="150" width="122" height="40" rx="6"/>
+  <text x="463" y="166" text-anchor="middle" class="small">HPA: in-flight</text>
+  <text x="463" y="181" text-anchor="middle" class="small">60%, min 3, max 30</text>
+  <text x="340" y="212" text-anchor="middle" class="small">startup ≈ 20 s · readiness gated · hedge product reads at p95</text>
+  <text x="340" y="232" text-anchor="middle" class="small">checkout: timeout budget + idempotency key, never hedged</text>
+  <rect class="box" x="560" y="40" width="200" height="50" rx="8"/>
+  <text x="660" y="62" text-anchor="middle" class="title">Payment provider</text>
+  <text x="660" y="80" text-anchor="middle" class="small">external, can hang</text>
+  <path class="line dashed" d="M500 120 L590 92" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box ok" x="560" y="120" width="200" height="46" rx="8"/>
+  <text x="660" y="140" text-anchor="middle" class="title">Redis cache</text>
+  <text x="660" y="156" text-anchor="middle" class="small">sessions, carts, hot products</text>
+  <path class="line" d="M530 165 H558" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box" x="560" y="182" width="200" height="56" rx="8"/>
+  <text x="660" y="202" text-anchor="middle" class="title">Connection pooler</text>
+  <text x="660" y="220" text-anchor="middle" class="small">budget 300 = 30 pods × 10</text>
+  <path class="line" d="M530 196 H558" marker-end="url(#arr-rwsp-1)"/>
+  <path class="line" d="M610 238 V268" marker-end="url(#arr-rwsp-1)"/>
+  <path class="line" d="M710 238 V268" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box bad" x="560" y="270" width="95" height="56" rx="8"/>
+  <text x="607" y="292" text-anchor="middle" class="title">Primary</text>
+  <text x="607" y="310" text-anchor="middle" class="small">scaled up</text>
+  <rect class="box" x="665" y="270" width="95" height="56" rx="8"/>
+  <text x="712" y="292" text-anchor="middle" class="title">Replica</text>
+  <text x="712" y="310" text-anchor="middle" class="small">product reads</text>
+  <rect class="box" x="20" y="280" width="120" height="50" rx="8"/>
+  <text x="80" y="302" text-anchor="middle" class="title">Object storage</text>
+  <text x="80" y="320" text-anchor="middle" class="small">seller uploads</text>
+  <path class="line" d="M140 305 H168" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box accent" x="170" y="280" width="150" height="50" rx="8"/>
+  <text x="245" y="302" text-anchor="middle" class="title">Resize function</text>
+  <text x="245" y="320" text-anchor="middle" class="small">on upload event</text>
+  <rect class="box" x="20" y="350" width="120" height="50" rx="8"/>
+  <text x="80" y="372" text-anchor="middle" class="title">Schedule 02:00</text>
+  <text x="80" y="390" text-anchor="middle" class="small">nightly batch</text>
+  <path class="line" d="M140 375 H168" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box" x="170" y="350" width="150" height="50" rx="8"/>
+  <text x="245" y="372" text-anchor="middle" class="title">Queue → functions</text>
+  <text x="245" y="390" text-anchor="middle" class="small">concurrency cap 50</text>
+  <path class="line dashed" d="M320 375 H545 V226 H558" marker-end="url(#arr-rwsp-1)"/>
+  <rect class="box muted" x="340" y="270" width="190" height="70" rx="8"/>
+  <text x="435" y="292" text-anchor="middle" class="title">Metrics</text>
+  <text x="435" y="310" text-anchor="middle" class="small">histograms → p50 / p99</text>
+  <text x="435" y="326" text-anchor="middle" class="small">pod-hours → $ per 1M req</text>
+  <text x="560" y="356" class="small">The batch shares the pooler budget,</text>
+  <text x="560" y="372" class="small">so its cap is part of the same sum.</text>
+</svg>
+<figcaption>Red is the tier you can't simply clone (the primary), so it is scaled up. Accent is what scales out: API pods behind the HPA, and functions for spiky async work. Every path that reaches Postgres shares one connection budget.</figcaption>
+</figure>
+
+<h3>The playbook, in order</h3>
+<ol>
+  <li><strong>Measure before you scale.</strong> Record latency as histograms per endpoint and read p50 and p99 from them, never from averages (<a href="#p99-latency">P99 Latency</a>). Load-test one pod until the curve bends to find its capacity (<a href="#throughput">Throughput</a>). Then size with Little's Law: requests in flight <em>L</em> = arrival rate <em>λ</em> × time in system <em>W</em>. At 2,400 req/s and 65.5 ms, that is about 157 requests in flight.</li>
+  <li><strong>Find the tier that limits you, and scale up what can't be cloned.</strong> The Postgres primary takes every write. Give it a bigger instance before launch (<a href="#vertical-scaling">Vertical Scaling</a>), move product reads to a <a href="#read-replicas">read replica</a> and a <a href="#caching">cache</a>, and serve images from a <a href="#cdn">CDN</a>.</li>
+  <li><strong>Make the API tier stateless, then scale it out.</strong> Sessions and carts go to Redis, uploads go to object storage, and no pod keeps anything a request needs later. Then any pod can serve any request, and adding pods adds capacity (<a href="#horizontal-scaling">Horizontal Scaling</a>).</li>
+  <li><strong>Autoscale on the signal that tracks the bottleneck.</strong> This service waits on I/O: one pod is out of slots at about 37% CPU. Scale on in-flight requests per pod (a custom per-pod metric through a metrics adapter, or KEDA) and derive <code>maxReplicas</code> from the database connection budget (<a href="#autoscaling">Autoscaling</a>, <a href="#connection-pooling">Connection Pooling</a>).</li>
+  <li><strong>Make new capacity arrive quickly.</strong> A pod that needs 90 s to pull a large image and warm up arrives after the spike has already built a queue. Slim the image, initialize lazily, and gate traffic on a <a href="#liveness-readiness-probes">readiness probe</a> (<a href="#cold-starts">Cold Starts</a>). For a launch you know about, raise <code>minReplicas</code> ahead of time.</li>
+  <li><strong>Protect the tail.</strong> Give every call a <a href="#timeouts">timeout</a> from a budget. Hedge product reads after about their p95, with a cap on extra load. Never hedge checkout: it gets an <a href="#idempotency">idempotency key</a> and a single attempt with a timeout (<a href="#tail-latency">Tail Latency</a>).</li>
+  <li><strong>Send spiky async work to functions, within their limits.</strong> Image resizing and the nightly batch are short, bursty and stateless, which fits functions. Cap their concurrency so they can't open more database connections than the budget allows (<a href="#serverless-limits">Serverless Limits</a>).</li>
+  <li><strong>Track cost per request.</strong> Divide pod-hours (and function time) by successful requests. A setup that looks cheap because it drops traffic is not cheap (<a href="#cost-optimization">Cost Optimization</a>).</li>
+</ol>
+
+<h3>The launch, step by step</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 420" role="img" aria-label="Hypothetical launch timeline from four weeks before to the day after: measure, scale up the primary, make pods stateless, autoscale on in-flight with fast startup, protect the tail, launch at 09:00, nightly batch with a cap, cost review.">
+  <text x="20" y="24" class="title">When</text>
+  <text x="130" y="24" class="title">Step</text>
+  <text x="560" y="24" class="title">Evidence</text>
+  <text x="20" y="62">T − 4 weeks</text>
+  <rect class="box" x="130" y="40" width="415" height="36" rx="6"/>
+  <text x="337" y="62" text-anchor="middle">Measure: histograms per endpoint, load-test one pod</text>
+  <text x="560" y="62" class="small">1 pod saturates ≈ 244 req/s, 37% CPU</text>
+  <text x="20" y="104">T − 3 weeks</text>
+  <rect class="box" x="130" y="82" width="415" height="36" rx="6"/>
+  <text x="337" y="104" text-anchor="middle">Scale up the primary; replica, cache and CDN for reads</text>
+  <text x="560" y="104" class="small">primary CPU and IOPS headroom</text>
+  <text x="20" y="146">T − 2 weeks</text>
+  <rect class="box" x="130" y="124" width="415" height="36" rx="6"/>
+  <text x="337" y="146" text-anchor="middle">Stateless pods: sessions to Redis, uploads to storage</text>
+  <text x="560" y="146" class="small">kill any pod, no user notices</text>
+  <text x="20" y="188">T − 1 week</text>
+  <rect class="box accent" x="130" y="166" width="415" height="36" rx="6"/>
+  <text x="337" y="188" text-anchor="middle">HPA on in-flight, max 30; startup 90 s → 20 s</text>
+  <text x="560" y="188" class="small">sim: 3 → 20 pods in 60 s</text>
+  <text x="20" y="230">T − 1 day</text>
+  <rect class="box accent" x="130" y="208" width="415" height="36" rx="6"/>
+  <text x="337" y="230" text-anchor="middle">Timeouts, idempotency keys, hedging on product reads</text>
+  <text x="560" y="230" class="small">p99 at normal load 328 → 170 ms</text>
+  <text x="20" y="272">09:00 launch</text>
+  <rect class="box bad" x="130" y="250" width="415" height="36" rx="6"/>
+  <text x="337" y="272" text-anchor="middle">400 → 2,400 req/s in 2 min; 3 → 20 pods by 09:01</text>
+  <text x="560" y="272" class="small">spike p99 774 ms, 0.08% timeouts</text>
+  <text x="20" y="314">10:00 → 12:00</text>
+  <rect class="box ok" x="130" y="292" width="415" height="36" rx="6"/>
+  <text x="337" y="314" text-anchor="middle">Traffic decays to 1,000 req/s; pods follow after 300 s</text>
+  <text x="560" y="314" class="small">avg 11 pods, p99 169 ms</text>
+  <text x="20" y="356">02:00 batch</text>
+  <rect class="box" x="130" y="334" width="415" height="36" rx="6"/>
+  <text x="337" y="356" text-anchor="middle">Nightly batch on functions, concurrency cap 50</text>
+  <text x="560" y="356" class="small">pooler stays under 300 conns</text>
+  <text x="20" y="398">next day</text>
+  <rect class="box ok" x="130" y="376" width="415" height="36" rx="6"/>
+  <text x="337" y="398" text-anchor="middle">Cost review: pod-hours ÷ successful requests</text>
+  <text x="560" y="398" class="small">$0.112 vs $0.203 per 1M (static)</text>
+</svg>
+<figcaption>A hypothetical timeline. The launch-morning numbers in the right column come from the simulation in the Example; the earlier rows show what each step should let you prove before launch.</figcaption>
+</figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 320" role="img" aria-label="Chart of replicas from 08:59 to 09:10 in the simulation. The pods needed at 60 percent rise from about 3 to 16.4 between 09:00 and 09:02. Both autoscaled runs go 3, 5, 10, 20 by 09:01. With a 90 second startup the HPA keeps seeing a growing queue and jumps to the 30-pod maximum, staying there until about 09:07 before scale-down to 18. With a 20 second startup it stops at 20 pods.">
+  <path class="line" d="M80 30 V270 H740"/>
+  <text x="70" y="274.0" text-anchor="end" class="small">0</text><text x="70" y="209.0" text-anchor="end" class="small">10</text><text x="70" y="144.0" text-anchor="end" class="small">20</text><text x="70" y="79.0" text-anchor="end" class="small">30</text><path class="line" d="M80 270 V275"/><text x="80" y="290" text-anchor="middle" class="small">08:59</text><path class="line" d="M140 270 V275"/><text x="140" y="290" text-anchor="middle" class="small">09:00</text><path class="line" d="M260 270 V275"/><text x="260" y="290" text-anchor="middle" class="small">09:02</text><path class="line" d="M380 270 V275"/><text x="380" y="290" text-anchor="middle" class="small">09:04</text><path class="line" d="M500 270 V275"/><text x="500" y="290" text-anchor="middle" class="small">09:06</text><path class="line" d="M620 270 V275"/><text x="620" y="290" text-anchor="middle" class="small">09:08</text><path class="line" d="M740 270 V275"/><text x="740" y="290" text-anchor="middle" class="small">09:10</text>
+  <text x="20" y="22" class="small">replicas</text>
+  <path class="line dashed" d="M80 252.3 H140 L260 163.4 H740"/>
+  <path class="line bad" d="M80 250.5 H170 V237.5 H185 V205.0 H200 V140.0 H215 V75.0 H575 V101.0 H590 V153.0 H740 V153.0"/>
+  <path class="line ok" d="M80 250.5 H170 V237.5 H185 V205.0 H200 V140.0 H740 V140.0"/>
+  <text x="395" y="68" text-anchor="middle" class="small">90 s startup: queue keeps growing while pods boot → max 30</text>
+  <text x="470" y="132" text-anchor="middle" class="small">20 s startup: settles at 20</text>
+  <text x="620" y="190" text-anchor="middle" class="small">300 s after the queue drained: down to 18</text>
+  <rect class="box muted" x="470" y="204" width="260" height="56" rx="6"/>
+  <path class="line dashed" d="M482 218 H512"/><text x="520" y="222" class="small">pods needed at 60% (rps ÷ 244 ÷ 0.6)</text>
+  <path class="line bad" d="M482 234 H512"/><text x="520" y="238" class="small">right signal, 90 s startup</text>
+  <path class="line ok" d="M482 250 H512"/><text x="520" y="254" class="small">playbook, 20 s startup</text>
+</svg>
+<figcaption>Replicas during the launch ramp, from the simulation below (sampled every 15 s). Both runs make the same first three decisions. Slow startup turns the backlog into a bigger and bigger HPA signal, so the service overshoots to its maximum and the DB connection budget.</figcaption>
+</figure>
+
+<h3>Symptom → metric → lever</h3>
+<table>
+  <tr><th>Symptom</th><th>Metric that shows it</th><th>Likely cause</th><th>Lever (page)</th></tr>
+  <tr><td>p99 climbs, CPU flat, autoscaler idle</td><td>In-flight per pod at the slot limit; queue wait</td><td>Scaling on CPU for an I/O-bound service</td><td>Scale on in-flight or RPS per pod (<a href="#autoscaling">Autoscaling</a>)</td></tr>
+  <tr><td>More pods, same throughput</td><td>DB CPU, lock waits, pool wait time</td><td>The shared database is the bottleneck</td><td>Scale up the primary, replicas, cache (<a href="#vertical-scaling">Vertical Scaling</a>, <a href="#read-replicas">Read Replicas</a>)</td></tr>
+  <tr><td>Timeouts for the first minutes of every spike</td><td>Time from pod created to Ready</td><td>Slow startup: big image, eager init</td><td>Smaller image, lazy init, pre-scale (<a href="#cold-starts">Cold Starts</a>)</td></tr>
+  <tr><td>Replicas jump to max, DB refuses connections</td><td>Pods × pool size vs DB connection limit</td><td>maxReplicas not tied to the connection budget</td><td>Derive max from the budget, use a pooler (<a href="#connection-pooling">Connection Pooling</a>)</td></tr>
+  <tr><td>p99 far above p95 at normal load</td><td>Histogram tail; per-dependency latency</td><td>GC pauses, slow dependencies, noisy neighbours</td><td>Hedged reads, timeouts (<a href="#tail-latency">Tail Latency</a>)</td></tr>
+  <tr><td>Dashboard p99 looks fine, users complain</td><td>Per-host p99s averaged together</td><td>Averaging percentiles</td><td>Merge histograms, then read the quantile (<a href="#p99-latency">P99 Latency</a>)</td></tr>
+  <tr><td>Batch run makes the API slow at night</td><td>DB connections and CPU during the batch</td><td>Unbounded function concurrency</td><td>Concurrency cap, queue in front (<a href="#serverless-limits">Serverless Limits</a>)</td></tr>
+  <tr><td>Bill grows faster than traffic</td><td>$ per 1M successful requests, idle pod-hours</td><td>Static peak capacity, idle resources, log volume</td><td>Autoscale down, right-size (<a href="#cost-optimization">Cost Optimization</a>)</td></tr>
+</table>
+
+<h3>Defaults to start with</h3>
+<p>These are starting points to measure against, not rules. The Kubernetes values are the documented HPA defaults; the rest are what this page's service uses.</p>
+<table>
+  <tr><th>Setting</th><th>Start with</th><th>Why</th></tr>
+  <tr><td>Scaling signal</td><td>CPU for CPU-bound code; in-flight or RPS per pod for I/O-bound code; queue lag for workers</td><td>The signal must rise when users start waiting.</td></tr>
+  <tr><td>Target utilization</td><td>About 60% of the signal</td><td>Leaves headroom while new pods start; stays below the knee of the latency curve.</td></tr>
+  <tr><td>Scale-up policy</td><td>Default: per 15 s, the larger of +100% or +4 pods</td><td>3 → 5 → 10 → 20 in 45 s, as in the chart above.</td></tr>
+  <tr><td>Scale-down stabilization</td><td>300 s (default)</td><td>Stops flapping when traffic dips briefly.</td></tr>
+  <tr><td><code>minReplicas</code></td><td>At least 2–3, spread across zones; raise it before a known launch</td><td>One pod is a single point of failure; a cold scale-up is slower than a warm one.</td></tr>
+  <tr><td><code>maxReplicas</code></td><td>DB connection budget ÷ pool size per pod</td><td>The cap protects the database, not the pods.</td></tr>
+  <tr><td>Pod startup</td><td>Measure created → Ready; aim for seconds, not minutes</td><td>Every second of startup is a second of queue during a spike.</td></tr>
+  <tr><td>Hedging</td><td>Idempotent reads only, after about the p95, with a cap on extra load</td><td>Here it cost 5.9% extra requests and halved p99.</td></tr>
+  <tr><td>Dashboards</td><td>Histograms; p50, p99 and $ per 1M requests on one screen</td><td>Latency, throughput and cost are judged together.</td></tr>
+</table>
+
+<h2>Example</h2>
+<p><strong>The launch morning, replayed second by second in Go.</strong> The simulation is seeded, so it prints the same numbers on every run. Each second, it draws the offered load from the hypothetical curve (with ±5% noise), gives every request a service time, queues work that doesn't fit into the ready pods' slots, and times out anything that would wait past 2 s. Every 15 s it runs the HPA formula. It is a model, not a benchmark.</p>
+<p>The service's shape. The per-pod capacity comes straight from Little's Law: 16 slots ÷ 65.5 ms ≈ 244 req/s.</p>
+<pre><code>// Hypothetical service shape. Every number here is made up for the example.
+const (
+	slotsPerPod   = 16                       // concurrent requests one pod serves (worker limit)
+	meanSvcSec    = 0.0655                   // mean service time of draw(), seconds
+	capPerPod     = slotsPerPod / meanSvcSec // Little's Law: λ = L / W ≈ 244 req/s
+	cpuPerReq     = 0.0015                   // CPU-seconds per request: the service is I/O-bound
+	timeoutMs     = 2000                     // client gives up after 2 s
+	dbConnsPerPod = 10
+	pricePodHour  = 0.05 // hypothetical $ per pod-hour (1 vCPU, 2 GiB)
+	hpaPeriod     = 15   // seconds between HPA decisions (the default sync period)
+	tolerance     = 0.1  // HPA default tolerance
+)</code></pre>
+<p>The back-of-envelope sizing you do before trusting any autoscaler:</p>
+<pre><code>func Example_sizing() {
+	peak := 2400.0                       // req/s expected at launch (hypothetical)
+	inFlight := peak * meanSvcSec        // L = λ × W
+	pods := inFlight / slotsPerPod / 0.6 // keep slots 60% busy
+	fmt.Printf("in flight %.0f, per-pod capacity %.0f req/s, pods at 60%%: %.1f&#92;n", inFlight, capPerPod, pods)
+	// Output:
+	// in flight 157, per-pod capacity 244 req/s, pods at 60%: 16.4
+}</code></pre>
+<p>The HPA formula with the default tolerance and the default scale-up limit:</p>
+<pre><code>// desired is the HPA formula, ceil(current × metric / target), with the
+// default tolerance and the default scale-up limit: per 15 s period, at most
+// double or add 4 pods, whichever is more.
+func desired(current int, metric, target float64) int {
+	ratio := metric / target
+	if math.Abs(ratio-1) &lt;= tolerance {
+		return current
+	}
+	want := int(math.Ceil(float64(current) * ratio))
+	return min(want, max(2*current, current+4))
+}</code></pre>
+<p>Inside the per-second loop, requests queue for slots. A request that would wait past the client's 2 s timeout is shed, and a hedged request puts a second attempt into the queue, so hedging costs capacity:</p>
+<pre><code>capacity := float64(ready) * capPerPod
+waitMs := queue / capacity * 1000
+
+n := int(math.Round(rps(t) * (0.95 + 0.1*rng.Float64())))
+for range n {
+	res.Sent++
+	if waitMs &gt;= timeoutMs { // would wait past the deadline: shed
+		ph.Timeouts++
+		continue
+	}
+	ms := draw(rng)
+	queue++
+	if c.HedgeAfterMs &gt; 0 &amp;&amp; ms &gt; c.HedgeAfterMs {
+		res.Hedges++ // second attempt; the loser is cancelled
+		queue++
+		ms = min(ms, c.HedgeAfterMs+draw(rng))
+	}
+	if lat := int(waitMs + ms); lat &gt; timeoutMs {
+		ph.Timeouts++
+	} else {
+		ph.hist[lat]++
+		ph.OK++
+	}
+}
+served = min(queue, capacity)
+queue -= served</code></pre>
+<p>Every 15 s, the autoscaler reads the metric, counts pods that aren't Ready yet as 0% when scaling up (as the HPA does), and applies the scale-down window:</p>
+<pre><code>// The metric, averaged over Ready pods.
+var metric float64
+switch c.Signal {
+case CPU:
+	metric = served * cpuPerReq / float64(ready)
+case InFlight: // Little's Law: busy slots = λ × W, plus the queue
+	metric = (served*meanSvcSec + queue) / float64(ready) / slotsPerPod
+}
+cur := len(readyAt)
+if metric &gt; c.Target &amp;&amp; ready &lt; cur {
+	// Like the HPA: count not-yet-ready pods as 0% when scaling up.
+	metric = metric * float64(ready) / float64(cur)
+}
+want := max(c.Min, min(c.Max, desired(cur, metric, c.Target)))
+recs = append(recs, rec{t, want})
+for len(recs) &gt; 0 &amp;&amp; recs[0].t &lt;= t-c.DownWindowSec {
+	recs = recs[1:]
+}
+if want &lt; cur { // scale down only to the highest recent recommendation
+	for _, r := range recs {
+		want = max(want, r.n)
+	}
+	want = min(want, cur)
+}
+for len(readyAt) &lt; want {
+	readyAt = append(readyAt, t+c.StartupSec)
+}
+readyAt = readyAt[:want] // newest (least ready) pods go first</code></pre>
+<p>Four ways to run the same morning:</p>
+<pre><code>configs := []Config{
+	{Name: "before: HPA on CPU 60%, 90 s startup, no hedging",
+		Signal: CPU, Target: 0.6, Min: 3, Max: 30, StartupSec: 90},
+	{Name: "static: 20 pods all day",
+		Static: 20},
+	{Name: "right signal: HPA on in-flight 60%, 90 s startup",
+		Signal: InFlight, Target: 0.6, Min: 3, Max: 30, StartupSec: 90, DownWindowSec: 300},
+	{Name: "playbook: + 20 s startup, hedge at ~p95 (120 ms)",
+		Signal: InFlight, Target: 0.6, Min: 3, Max: 30, StartupSec: 20, DownWindowSec: 300, HedgeAfterMs: 120},
+}</code></pre>
+<p>Real output of <code>go test</code> (pinned in an <code>// Output:</code> block, so the test fails if any number changes):</p>
+<pre><code>before: HPA on CPU 60%, 90 s startup, no hedging
+  phase              p50     p99  timeouts  avg pods
+  08:00 normal       51ms   328ms     0.00%       3.0
+  09:00 spike      1488ms  1985ms    68.36%       3.0
+  09:10 peak       1527ms  1990ms    71.19%       3.0
+  10:00 cool-down  1537ms  1991ms    49.26%       3.0
+  peak pods 3 (DB conns 30), pod-hours 12.0, $0.068 per 1M ok, hedges 0.0%
+  replicas 09:00→09:05: 3 3 3 3 3 3
+static: 20 pods all day
+  phase              p50     p99  timeouts  avg pods
+  08:00 normal       51ms   328ms     0.00%      20.0
+  09:00 spike        51ms   346ms     0.00%      20.0
+  09:10 peak         51ms   341ms     0.00%      20.0
+  10:00 cool-down    51ms   333ms     0.00%      20.0
+  peak pods 20 (DB conns 200), pod-hours 80.0, $0.203 per 1M ok, hedges 0.0%
+  replicas 09:00→09:05: 20 20 20 20 20 20
+right signal: HPA on in-flight 60%, 90 s startup
+  phase              p50     p99  timeouts  avg pods
+  08:00 normal       51ms   328ms     0.00%       3.0
+  09:00 spike        54ms  1821ms     5.68%      24.5
+  09:10 peak         51ms   340ms     0.00%      18.0
+  10:00 cool-down    51ms   332ms     0.00%      10.5
+  peak pods 30 (DB conns 300), pod-hours 43.2, $0.110 per 1M ok, hedges 0.0%
+  replicas 09:00→09:05: 3 20 30 30 30 30
+playbook: + 20 s startup, hedge at ~p95 (120 ms)
+  phase              p50     p99  timeouts  avg pods
+  08:00 normal       51ms   170ms     0.00%       3.0
+  09:00 spike        51ms   774ms     0.08%      18.9
+  09:10 peak         51ms   169ms     0.00%      18.9
+  10:00 cool-down    51ms   169ms     0.00%      11.1
+  peak pods 20 (DB conns 200), pod-hours 44.1, $0.112 per 1M ok, hedges 5.9%
+  replicas 09:00→09:05: 3 20 20 20 20 20</code></pre>
+<p>What the numbers say:</p>
+<ul>
+  <li><strong>Before: the autoscaler never fired.</strong> A full pod uses 244 × 1.5 ms ≈ 37% of a CPU, below the 60% target, so the HPA saw an idle service while 68–71% of requests timed out. It also looks cheapest per request ($0.068 per 1M), because it served so few. Cost without an error rate is meaningless.</li>
+  <li><strong>Static: correct, and 1.8× the cost.</strong> Twenty pods all day have no timeouts, but you pay for peak capacity in quiet hours too: 80 pod-hours against 44.</li>
+  <li><strong>Right signal, slow startup: overshoot.</strong> The HPA made the right first three decisions (3 → 5 → 10 → 20). But the new pods needed 90 s, the queue kept growing, and in-flight per pod kept rising, so it went to the 30-pod maximum. That is exactly the 300-connection budget. 5.7% of spike requests still timed out.</li>
+  <li><strong>Playbook: fast startup stops the overshoot.</strong> With 20 s startup the pods were Ready before the backlog got large, so the HPA stopped at 20. Spike timeouts fell to 0.08% and peak DB connections to 200.</li>
+  <li><strong>Hedging halved the steady-state p99</strong> (328 → about 170 ms) for 5.9% extra requests. They are why the playbook used 44.1 pod-hours, not 43.2.</li>
+</ul>
+<p>What the model leaves out: the database itself (only its connection budget), variable pod startup, an imperfect load balancer, and the checkout, resize and batch paths. Run a real load test against staging before launch.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Scaling the wrong tier.</strong> Adding API pods when the database is the bottleneck adds connections and lock waits, not throughput. Check where requests spend their time before you add anything.</li>
+  <li><strong>Autoscaling on CPU for an I/O-bound service.</strong> The service runs out of slots, connections or threads long before CPU is busy. Scale on in-flight requests, RPS per pod or queue lag, and check that your signal actually moves in a load test.</li>
+  <li><strong>Averaging percentiles in dashboards.</strong> The mean of ten hosts' p99s is not the fleet's p99. Store histograms, merge them, then compute the quantile.</li>
+  <li><strong>An unlimited <code>maxReplicas</code>.</strong> The autoscaler will happily scale into the database's connection limit. Set the cap from the connection budget, and include functions and batch jobs in that sum.</li>
+  <li><strong>Ignoring startup time.</strong> An autoscaler can only react as fast as pods become Ready. A slow start doesn't just delay capacity: the backlog it creates makes the autoscaler overshoot, and you pay for the extra pods.</li>
+  <li><strong>Hedging writes, or hedging without a budget.</strong> A hedged checkout can charge a card twice. Hedge only idempotent reads, after a high percentile, and cap the extra load.</li>
+  <li><strong>Serverless for everything.</strong> Functions fit bursty, short, stateless work. They have hard limits: on AWS Lambda, as of November 2026, a 1,800 s maximum timeout, a 6 MB synchronous payload and 1,000 concurrent executions per region by default (<a href="https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html">Lambda quotas</a>). At steady high load, they can cost more than pods.</li>
+  <li><strong>Cost blind spots.</strong> Pod-hours are visible; data transfer between zones, NAT, log volume and metric cardinality often aren't until the bill arrives. Put cost per successful request on the same dashboard as p99.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Measure first: histograms for p99, a load test for per-pod capacity, and Little's Law for sizing.</li>
+  <li>Scale up what you can't clone, make the rest stateless, then scale out on a signal that rises when users wait.</li>
+  <li>Startup time and <code>maxReplicas</code> are part of the autoscaler: slow pods cause overshoot, and the cap protects the database.</li>
+  <li>Judge every change by p99, error rate and cost per successful request together.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#horizontal-scaling">Horizontal Scaling</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#tail-latency">Tail Latency</a> · <a href="#cost-optimization">Cost Optimization</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#real-world-traffic-stack">Real-World Traffic Stack</a></p>
+`;
