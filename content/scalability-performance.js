@@ -2027,3 +2027,268 @@ per-call client, call 3    4021 µs</code></pre>
 
 <p><strong>Related:</strong> <a href="#autoscaling">Autoscaling</a> · <a href="#serverless-limits">Serverless Limits</a> · <a href="#liveness-readiness-probes">Liveness &amp; Readiness Probes</a> · <a href="#latency">Latency</a> · <a href="#tail-latency">Tail Latency</a> · <a href="#docker">Docker</a></p>
 `;
+CONTENT["serverless-limits"] = `
+<p class="tldr"><strong>TL;DR</strong>: Serverless functions (AWS Lambda, Cloud Run and friends) remove servers from your to-do list, but each invocation lives inside a box with hard walls: a maximum duration, a payload size, a memory size that also sets your CPU, a concurrency quota and no life after the response. Design for the walls up front, and serverless is cheap and calm. Hit them in production, and you get timeouts, 413s and a database drowning in connections.</p>
+
+<h2>The problem it solves</h2>
+<p>Function-as-a-Service gives you scaling, patching and per-request billing for free. The price is a contract you don't control. A container on your own cluster can run for a week, return a 2 GB response and keep a background goroutine alive forever. A function can't. Most production incidents with serverless are not "Lambda is down"; they are a design that quietly assumed one of these was unlimited:</p>
+<ul>
+  <li>The request takes longer than the function or gateway timeout.</li>
+  <li>The request or response is bigger than the invocation payload.</li>
+  <li>Traffic needs more concurrent instances than the account quota, or arrives faster than the platform's scaling rate.</li>
+  <li>Each concurrent instance opens its own database connections.</li>
+  <li>Work started "in the background" after returning never finishes.</li>
+</ul>
+<p>This page lists the walls (with numbers checked against the providers' docs) and the code patterns that stay inside them. Start-up latency is a separate topic: see <a href="#cold-starts">Cold Starts</a>.</p>
+
+<h2>How it works</h2>
+<p>On Lambda, one execution environment handles <strong>one request at a time</strong>. More concurrent requests mean more environments: concurrency ≈ requests per second × average duration in seconds (the formula from the Lambda docs). 200 req/s at 250 ms needs about 50 environments. Every limit below applies to each of those environments, or to the account as a whole.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="A request path with its limits. Client to API Gateway: 29 second default integration timeout, 10 MB payload, 10,000 requests per second account throttle. API Gateway to a Lambda invocation: up to 30 minutes, 128 to 10,240 MB memory with CPU proportional, 6 MB synchronous payload each way, /tmp 512 MB to 10 GB, one request per environment. Account: 1,000 concurrent executions by default, each function adds at most 1,000 environments every 10 seconds. Lambda to database: every environment holds its own connections.">
+  <defs><marker id="arr-sless-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box muted" x="20" y="70" width="90" height="44" rx="8"/><text x="65" y="97" text-anchor="middle">client</text>
+  <rect class="box accent" x="160" y="60" width="150" height="64" rx="8"/><text x="235" y="84" text-anchor="middle" class="title">API Gateway</text><text x="235" y="102" text-anchor="middle" class="small">REST API</text>
+  <rect class="box ok" x="360" y="40" width="230" height="104" rx="8"/><text x="475" y="64" text-anchor="middle" class="title">Lambda invocation</text><text x="475" y="84" text-anchor="middle" class="small">one request per environment</text><text x="475" y="100" text-anchor="middle" class="small">frozen after it returns</text><text x="475" y="116" text-anchor="middle" class="small">environments recycled every few hours</text>
+  <rect class="box" x="640" y="70" width="120" height="44" rx="8"/><text x="700" y="97" text-anchor="middle">database</text>
+  <path class="line" d="M110 92 H158" marker-end="url(#arr-sless-1)"/>
+  <path class="line" d="M310 92 H358" marker-end="url(#arr-sless-1)"/>
+  <path class="line bad" d="M590 92 H638" marker-end="url(#arr-sless-1)"/>
+
+  <text x="235" y="160" text-anchor="middle" class="small">29 s integration timeout</text>
+  <text x="235" y="175" text-anchor="middle" class="small">(default; raisable for</text>
+  <text x="235" y="190" text-anchor="middle" class="small">Regional and private APIs)</text>
+  <text x="235" y="208" text-anchor="middle" class="small">10 MB payload</text>
+  <text x="235" y="223" text-anchor="middle" class="small">10,000 req/s account throttle</text>
+
+  <text x="475" y="160" text-anchor="middle" class="small">timeout up to 30 min</text>
+  <text x="475" y="175" text-anchor="middle" class="small">memory 128–10,240 MB; CPU scales with it</text>
+  <text x="475" y="190" text-anchor="middle" class="small">6 MB request / 6 MB response (sync)</text>
+  <text x="475" y="205" text-anchor="middle" class="small">1 MB async event · /tmp 512 MB–10 GB</text>
+  <text x="475" y="220" text-anchor="middle" class="small">1,024 file descriptors and threads</text>
+
+  <text x="700" y="160" text-anchor="middle" class="small">N environments</text>
+  <text x="700" y="175" text-anchor="middle" class="small">= N connection pools</text>
+
+  <rect class="box bad" x="160" y="250" width="600" height="56" rx="8"/>
+  <text x="460" y="273" text-anchor="middle">Account, per Region: 1,000 concurrent executions by default (shared by all functions)</text>
+  <text x="460" y="293" text-anchor="middle" class="small">each function can add at most 1,000 execution environments every 10 seconds; beyond that: 429 throttles</text>
+</svg>
+<figcaption>Lambda and API Gateway REST API defaults from the AWS quota pages, as of November 2026. The smallest wall on the path wins: a 10-minute function behind API Gateway still answers the client in 29 s or not at all.</figcaption>
+</figure>
+
+<h3>The limits, with numbers</h3>
+<table>
+  <tr><th>Limit</th><th>AWS Lambda</th><th>Google Cloud Run (services)</th><th>What breaks</th></tr>
+  <tr><td>Max duration</td><td>1,800 s (30 min) per invocation. Older docs and many articles still say 15 min (900 s)</td><td>60 min per request</td><td>Long exports, big imports, slow third parties</td></tr>
+  <tr><td>Front-door timeout</td><td>API Gateway REST: 50 ms–29 s, raisable for Regional/private APIs (may lower your throttle quota)</td><td>(the request timeout above)</td><td>Client sees 504 while the function keeps running and billing</td></tr>
+  <tr><td>Memory / CPU</td><td>128–10,240 MB in 1 MB steps; CPU is proportional, 1,769 MB ≈ 1 vCPU</td><td>Up to 32 GiB and 8 vCPU per instance</td><td>A 128 MB function is also a slow one</td></tr>
+  <tr><td>Payload</td><td>6 MB request and 6 MB response (sync); 200 MB streamed response; 1 MB async event</td><td>32 MiB HTTP/1 request (no limit for HTTP/2)</td><td>Big uploads, CSV/PDF downloads, batch results</td></tr>
+  <tr><td>Local disk</td><td><code>/tmp</code> 512–10,240 MB</td><td>In-memory filesystem (counts against memory)</td><td>Unpacking archives, ML models</td></tr>
+  <tr><td>Code size</td><td>50 MB zip upload, 250 MB unzipped incl. layers, 10 GB container image</td><td>Container image</td><td>Fat dependencies, bundled models</td></tr>
+  <tr><td>Concurrency</td><td>1,000 per Region per account by default (new accounts start lower); 1 request per environment</td><td>Up to 1,000 concurrent requests per instance (80 by default in the console); instance quota per project and region</td><td>Spikes get 429s; one noisy function starves the others</td></tr>
+  <tr><td>Scaling rate</td><td>+1,000 environments per 10 s per function</td><td>(platform-managed)</td><td>A cliff-edge spike queues or throttles</td></tr>
+  <tr><td>After the response</td><td>Environment frozen; unfinished goroutines resume only if it is reused</td><td>CPU throttled outside requests unless instance-based billing</td><td>"Fire and forget" work silently lost</td></tr>
+</table>
+<p>Sources: AWS Lambda quotas, Lambda scaling behaviour and API Gateway quota pages; Google Cloud Run quotas and concurrency pages. Quotas change: check them for your account (the Service Quotas console shows the real values) before you design around a number.</p>
+
+<h3>The connection storm</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 270" role="img" aria-label="Before and after. Before: 400 concurrent function environments each open their own connections directly to a database configured for 500 connections; with 2 connections each it is over the limit and new ones are refused. After: the same environments connect to a proxy that keeps a small pool of 50 connections to the database, and reserved concurrency caps the function at 400.">
+  <defs><marker id="arr-sless-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="190" y="26" text-anchor="middle" class="title">Before: every environment dials the DB</text>
+  <rect class="box ok" x="20" y="50" width="110" height="30" rx="6"/><text x="75" y="70" text-anchor="middle" class="small">fn env 1</text>
+  <rect class="box ok" x="20" y="90" width="110" height="30" rx="6"/><text x="75" y="110" text-anchor="middle" class="small">fn env 2</text>
+  <text x="75" y="142" text-anchor="middle" class="small">…</text>
+  <rect class="box ok" x="20" y="156" width="110" height="30" rx="6"/><text x="75" y="176" text-anchor="middle" class="small">fn env 400</text>
+  <rect class="box bad" x="250" y="90" width="120" height="56" rx="8"/><text x="310" y="113" text-anchor="middle">database</text><text x="310" y="131" text-anchor="middle" class="small">max 500 conns</text>
+  <path class="line bad" d="M130 65 L248 104" marker-end="url(#arr-sless-2)"/>
+  <path class="line bad" d="M130 105 L248 114" marker-end="url(#arr-sless-2)"/>
+  <path class="line bad" d="M130 171 L248 132" marker-end="url(#arr-sless-2)"/>
+  <text x="190" y="215" text-anchor="middle" class="small">400 envs × 2 pooled conns = 800 &gt; 500</text>
+  <text x="190" y="232" text-anchor="middle" class="small">"too many connections", retries make it worse</text>
+
+  <path class="line dashed" d="M400 20 V250" style="stroke: var(--line)"/>
+
+  <text x="590" y="26" text-anchor="middle" class="title">After: proxy + concurrency cap</text>
+  <rect class="box ok" x="420" y="50" width="100" height="30" rx="6"/><text x="470" y="70" text-anchor="middle" class="small">fn env 1</text>
+  <rect class="box ok" x="420" y="90" width="100" height="30" rx="6"/><text x="470" y="110" text-anchor="middle" class="small">fn env 2</text>
+  <text x="470" y="142" text-anchor="middle" class="small">…</text>
+  <rect class="box ok" x="420" y="156" width="100" height="30" rx="6"/><text x="470" y="176" text-anchor="middle" class="small">fn env 400</text>
+  <rect class="box accent" x="560" y="90" width="90" height="56" rx="8"/><text x="605" y="113" text-anchor="middle">proxy</text><text x="605" y="131" text-anchor="middle" class="small">pools conns</text>
+  <rect class="box ok" x="680" y="90" width="90" height="56" rx="8"/><text x="725" y="113" text-anchor="middle">database</text><text x="725" y="131" text-anchor="middle" class="small">50 conns</text>
+  <path class="line" d="M520 65 L558 104" marker-end="url(#arr-sless-2)"/>
+  <path class="line" d="M520 105 L558 114" marker-end="url(#arr-sless-2)"/>
+  <path class="line" d="M520 171 L558 132" marker-end="url(#arr-sless-2)"/>
+  <path class="line ok" d="M650 118 H678" marker-end="url(#arr-sless-2)"/>
+  <text x="590" y="215" text-anchor="middle" class="small">reserved concurrency caps the function at 400;</text>
+  <text x="590" y="232" text-anchor="middle" class="small">the proxy multiplexes them onto a small pool</text>
+</svg>
+<figcaption>Hypothetical numbers. Functions scale faster than databases. Cap the function (reserved concurrency is both a floor and a ceiling) and put a pooler such as RDS Proxy or PgBouncer between them; see <a href="#connection-pooling">Connection Pooling</a>.</figcaption>
+</figure>
+
+<h2>Example</h2>
+<p>A report export written as a Lambda-style handler: a plain Go function <code>Handle(ctx, Event) (Response, error)</code>, with no AWS SDK, so it runs in a unit test. (In production, <code>github.com/aws/aws-lambda-go/lambda</code> calls a function of this shape and passes a <code>ctx</code> whose deadline is the function timeout.) It handles three walls:</p>
+<ul>
+  <li><strong>Duration</strong>: it reads <code>ctx.Deadline()</code>, stops starting new work 300 ms before it, and returns a <code>Next</code> cursor so the caller (a queue, a Step Functions loop) can invoke it again.</li>
+  <li><strong>Payload</strong>: results over 6 MB go to object storage, and the response carries only the location.</li>
+  <li><strong>Downstream capacity</strong>: the fan-out is capped at 8 in-flight shards with <code>errgroup.SetLimit</code>, whatever the input size.</li>
+</ul>
+<pre><code>// imports: bytes, context, errors, fmt, sync, sync/atomic, time,
+//          golang.org/x/sync/errgroup
+const (
+	MaxPayload   = 6 &lt;&lt; 20                // sync response limit (6 MB)
+	SafetyMargin = 300 * time.Millisecond // stop this long before the deadline
+	MaxInFlight  = 8                      // what the database pool can take
+)
+
+type Event struct {
+	ReportID string
+	Shards   int // units of work
+	From     int // resume point from a previous invocation
+}
+
+type Response struct {
+	Done      bool   // false: call again with From = Next
+	Next      int    // first shard not processed yet
+	Location  string // set when the result went to object storage
+	Inline    []byte // set when the result is small enough to return
+	MaxActive int64  // peak concurrent shard workers (for the demo)
+}
+
+// ObjectStore is the slice of S3/GCS that the handler needs.
+type ObjectStore interface {
+	Put(ctx context.Context, key string, data []byte) (string, error)
+}
+
+// Work processes one shard; in real life a DB query or an API call.
+type Work func(ctx context.Context, shard int) ([]byte, error)
+
+func Handle(ctx context.Context, ev Event, work Work, store ObjectStore) (Response, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return Response{}, errors.New("no deadline: refusing to run unbounded")
+	}
+	// Our own budget ends before the platform's hard kill.
+	budget, cancel := context.WithDeadline(ctx, deadline.Add(-SafetyMargin))
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		results = make(map[int][]byte)
+		active  atomic.Int64
+		peak    atomic.Int64
+	)
+	g, gctx := errgroup.WithContext(budget)
+	g.SetLimit(MaxInFlight) // fan out, but never more than the DB can take
+	next := ev.From
+	for ; next &lt; ev.Shards; next++ {
+		if gctx.Err() != nil {
+			break // out of budget: stop starting new work
+		}
+		shard := next
+		g.Go(func() error {
+			n := active.Add(1)
+			defer active.Add(-1)
+			for p := peak.Load(); n &gt; p &amp;&amp; !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
+			out, err := work(gctx, shard)
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			results[shard] = out
+			mu.Unlock()
+			return nil
+		})
+	}
+	err := g.Wait()
+	if err != nil &amp;&amp; !errors.Is(err, context.DeadlineExceeded) {
+		return Response{}, err
+	}
+	// Resume from the first shard that has no result.
+	done := ev.From
+	for done &lt; ev.Shards &amp;&amp; results[done] != nil {
+		done++
+	}
+
+	var buf bytes.Buffer
+	for s := ev.From; s &lt; done; s++ {
+		buf.Write(results[s])
+	}
+	resp := Response{Done: done == ev.Shards, Next: done, MaxActive: peak.Load()}
+	if buf.Len() &lt;= MaxPayload {
+		resp.Inline = buf.Bytes()
+		return resp, nil
+	}
+	// Too big for the response: write it to storage, return a pointer.
+	// Use the parent ctx: the work budget is spent, the upload must still run.
+	key := fmt.Sprintf("reports/%s/%d-%d", ev.ReportID, ev.From, done)
+	loc, err := store.Put(ctx, key, buf.Bytes())
+	if err != nil {
+		return Response{}, err
+	}
+	resp.Location = loc
+	return resp, nil
+}</code></pre>
+<p>An 800-shard report at 50 ms per shard is 40 s of work, or 5 s at 8-way parallelism. With a simulated 3 s timeout it can't finish in one invocation, so it doesn't try:</p>
+<pre><code>$ go test -run TestReportAcrossInvocations -v   (laptop run; each invocation gets a simulated 3 s timeout)
+invocation 1: shards   0..415 in 2.75s, peak workers 8, done=false -&gt; s3://reports-bucket/reports/r-7/0-416
+invocation 2: shards 416..799 in 2.47s, peak workers 8, done=true -&gt; s3://reports-bucket/reports/r-7/416-800</code></pre>
+<p>Each invocation ends at about 2.7 s (3 s minus the margin), never in a platform timeout. Each saves a 40 MB chunk to storage instead of failing the 6 MB response limit, and the peak never exceeds 8 workers. The exact split point (416 here) depends on timing; the deterministic parts are pinned in an <code>Example</code>:</p>
+<pre><code>func ExampleHandle() {
+	store := memStore{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	small, _ := Handle(ctx, Event{ReportID: "a", Shards: 10}, slowShard, store)
+	fmt.Printf("10 shards:  done=%v inline=%d KB location=%q&#92;n", small.Done, len(small.Inline)&gt;&gt;10, small.Location)
+
+	big, _ := Handle(ctx, Event{ReportID: "b", Shards: 100}, slowShard, store)
+	fmt.Printf("100 shards: done=%v inline=%d KB location=%q stored=%d KB&#92;n",
+		big.Done, len(big.Inline)&gt;&gt;10, big.Location, len(store[big.Location[len("s3://reports-bucket/"):]])&gt;&gt;10)
+	fmt.Println("peak workers &lt;= cap:", big.MaxActive &lt;= MaxInFlight)
+
+	_, err := Handle(context.Background(), Event{Shards: 1}, slowShard, store)
+	fmt.Println(err)
+	// Output:
+	// 10 shards:  done=true inline=1000 KB location=""
+	// 100 shards: done=true inline=0 KB location="s3://reports-bucket/reports/b/0-100" stored=10000 KB
+	// peak workers &lt;= cap: true
+	// no deadline: refusing to run unbounded
+}</code></pre>
+<p>Three details carry the design. The handler <em>refuses</em> a context without a deadline, because unbounded work is the bug. The upload uses the parent <code>ctx</code>, not the spent work budget, so the margin is what pays for it. And the resume point is the first shard <em>without</em> a result, so shards cancelled mid-flight are redone next time rather than lost; that only works because shards are <a href="#idempotency">idempotent</a>.</p>
+
+<p><strong>Real-world scenario (hypothetical numbers).</strong> An "export orders as CSV" endpoint runs on Lambda behind API Gateway. For most customers it takes 2 s and returns 300 KB. The largest customer has 2 million orders: the query takes 45 s and the file is 180 MB. They get a 504 at 29 s, retry three times, and each retry runs a 45 s query against the primary database. The fix: the endpoint enqueues a job and returns <code>202</code> with a job ID; a worker function processes it in deadline-aware chunks, streams the file to object storage, and the client downloads it through a pre-signed URL. Nothing large passes through the gateway or the response payload.</p>
+
+<h3>Serverless or containers?</h3>
+<table>
+  <tr><th>Situation</th><th>Better fit</th><th>Why</th></tr>
+  <tr><td>Spiky or low traffic, idle most of the day</td><td>Serverless</td><td>Scale to zero; you pay per request (see <a href="#cost-optimization">Cost Optimization</a>)</td></tr>
+  <tr><td>Event glue: S3 upload, queue message, cron, webhook</td><td>Serverless</td><td>Short, independent, retried by the platform</td></tr>
+  <tr><td>Steady high traffic, 24/7</td><td>Containers / VMs</td><td>Per-request pricing loses to a busy, right-sized fleet</td></tr>
+  <tr><td>Long-lived connections: WebSockets, gRPC streams, consumers</td><td>Containers</td><td>Functions end per invocation; gateways add their own connection limits</td></tr>
+  <tr><td>Jobs longer than the max duration, or needing big local state</td><td>Containers / batch jobs</td><td>Or split them into checkpointed chunks as above</td></tr>
+  <tr><td>Strict p99 on every request</td><td>Containers, or functions with provisioned concurrency</td><td>Cold starts and per-environment warm-up hit the tail</td></tr>
+  <tr><td>Heavy use of a relational DB</td><td>Containers, or functions behind a pooler with capped concurrency</td><td>Connection storms</td></tr>
+</table>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Function timeout longer than the gateway timeout.</strong> The client gave up at 29 s; the function runs on, holds a DB connection and bills you, and the client's retry starts a second copy. Set the function timeout below the front door's, or make the endpoint asynchronous.</li>
+  <li><strong>Fire-and-forget goroutines.</strong> <code>go sendAnalytics()</code> before <code>return</code> looks fine locally. On Lambda the environment freezes after the response; the goroutine runs only if and when that environment is reused. Finish the work before returning, or put it on a queue.</li>
+  <li><strong>Treating memory as only memory.</strong> CPU scales with the memory setting. A CPU-bound function at 128 MB can be slower <em>and</em> more expensive than at 1,024 MB, because it runs many times longer. Measure duration × memory at a few sizes.</li>
+  <li><strong>One function uses the whole account.</strong> The 1,000 concurrency default is shared by every function in the Region. A runaway consumer can throttle your checkout API. Use reserved concurrency to protect critical functions and cap noisy ones.</li>
+  <li><strong>Retries multiply load.</strong> Async invocations and event sources retry failures. A function that times out because the DB is slow is retried and makes the DB slower. Use timeouts, <a href="#dead-letter-queues">dead-letter queues</a> and idempotent handlers.</li>
+  <li><strong>Observability and lock-in.</strong> No SSH, no long-running profiler, logs per invocation. And the event shapes, triggers and IAM wiring are provider-specific. Keep business logic in plain Go functions (like <code>Handle</code> above) with a thin adapter per platform, so moving to a container is a new <code>main</code>, not a rewrite.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Every invocation lives inside hard limits: duration, payload, memory (and so CPU), disk, concurrency and scaling rate. The tightest one on the whole path wins, often the gateway's 29 s.</li>
+  <li>Respect <code>ctx.Deadline()</code>: stop early, checkpoint, and resume in another invocation.</li>
+  <li>Large data goes through object storage, not through the response; fan-out goes through a concurrency cap.</li>
+  <li>Protect the database with capped concurrency and a connection pooler; serverless scales faster than anything behind it.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#cold-starts">Cold Starts</a> · <a href="#connection-pooling">Connection Pooling</a> · <a href="#timeouts">Timeouts</a> · <a href="#cost-optimization">Cost Optimization</a> · <a href="#message-queues">Message Queues</a> · <a href="#api-gateways">API Gateways</a></p>
+`;
