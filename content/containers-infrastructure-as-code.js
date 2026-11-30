@@ -1334,3 +1334,433 @@ func Example_imperativeTwice() {
 <p><strong>Related:</strong> <a href="#terraform">Terraform</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#helm-charts">Helm Charts</a> · <a href="#ci-cd">CI/CD</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-infrastructure-stack">Real-World Infrastructure Stack</a></p>
 `;
 
+CONTENT["terraform"] = `
+<p class="tldr"><strong>TL;DR</strong>: Terraform is a declarative <a href="#infrastructure-as-code">infrastructure as code</a> tool. You describe resources in HCL files; <code>terraform plan</code> compares them with a <strong>state file</strong> and the real world and prints a diff; <code>terraform apply</code> makes the diff real by calling provider APIs. Think of the state file as the tool's inventory list: it is how Terraform knows that <code>aws_s3_bucket.assets</code> in your code is that bucket in your account.</p>
+
+<h2>The problem it solves</h2>
+<p>A system spans many APIs: a cloud, a DNS provider, a CDN, a Kubernetes cluster, a monitoring SaaS, each with its own console. Terraform puts them behind one language and one workflow, with one plan that shows every change before it happens. <strong>Providers</strong> (plugins) translate HCL into each API's calls.</p>
+
+<h2>How it works</h2>
+<p>A configuration is a folder of <code>.tf</code> files in HCL (HashiCorp Configuration Language). Its blocks: <code>terraform</code> (versions, required providers, backend), <code>provider</code> (configures a plugin), <code>resource</code> (something Terraform creates, updates and deletes), <code>data</code> (something it only <em>reads</em>, like an existing VPC or a file), <code>variable</code> / <code>locals</code> / <code>output</code> (inputs, named expressions, results) and <code>module</code> (a call to another folder of <code>.tf</code> files: the unit of reuse).</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 320" role="img" aria-label="Terraform lifecycle. init downloads providers and modules and writes the lock file. plan reads the configuration, the state file, and refreshes real objects through provider APIs, then writes a plan. apply executes the saved plan through the providers and writes the new state after each change. destroy is a plan that deletes everything in state.">
+  <defs><marker id="arr-tf-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="30" width="140" height="64" rx="8"/>
+  <text x="90" y="55" text-anchor="middle" class="title">init</text>
+  <text x="90" y="73" text-anchor="middle" class="small">providers, modules,</text>
+  <text x="90" y="86" text-anchor="middle" class="small">lock file, backend</text>
+  <rect class="box accent" x="230" y="30" width="150" height="64" rx="8"/>
+  <text x="305" y="55" text-anchor="middle" class="title">plan</text>
+  <text x="305" y="73" text-anchor="middle" class="small">diff config vs state</text>
+  <text x="305" y="86" text-anchor="middle" class="small">vs refreshed reality</text>
+  <rect class="box" x="440" y="38" width="110" height="48" rx="8"/>
+  <text x="495" y="60" text-anchor="middle">saved plan</text>
+  <text x="495" y="76" text-anchor="middle" class="small">-out=x.tfplan</text>
+  <rect class="box ok" x="610" y="30" width="150" height="64" rx="8"/>
+  <text x="685" y="55" text-anchor="middle" class="title">apply</text>
+  <text x="685" y="73" text-anchor="middle" class="small">exactly that plan,</text>
+  <text x="685" y="86" text-anchor="middle" class="small">in dependency order</text>
+  <path class="line" d="M160 62 H228" marker-end="url(#arr-tf-1)"/>
+  <path class="line" d="M380 62 H438" marker-end="url(#arr-tf-1)"/>
+  <path class="line" d="M550 62 H608" marker-end="url(#arr-tf-1)"/>
+  <text x="579" y="54" text-anchor="middle" class="small">review</text>
+  <rect class="box" x="20" y="190" width="140" height="56" rx="8"/>
+  <text x="90" y="214" text-anchor="middle" class="title">*.tf config</text>
+  <text x="90" y="232" text-anchor="middle" class="small">desired state, in Git</text>
+  <rect class="box muted" x="230" y="190" width="150" height="56" rx="8"/>
+  <text x="305" y="214" text-anchor="middle" class="title">terraform.tfstate</text>
+  <text x="305" y="232" text-anchor="middle" class="small">address → real id</text>
+  <rect class="box" x="560" y="190" width="200" height="56" rx="8"/>
+  <text x="660" y="214" text-anchor="middle" class="title">real objects</text>
+  <text x="660" y="232" text-anchor="middle" class="small">via provider APIs</text>
+  <path class="line dashed" d="M120 188 L260 96" marker-end="url(#arr-tf-1)"/>
+  <path class="line dashed" d="M305 188 V96" marker-end="url(#arr-tf-1)"/>
+  <path class="line dashed" d="M558 218 H382" marker-end="url(#arr-tf-1)"/>
+  <text x="470" y="236" text-anchor="middle" class="small">refresh</text>
+  <path class="line ok" d="M700 94 V188" marker-end="url(#arr-tf-1)"/>
+  <text x="708" y="150" class="small">change</text>
+  <path class="line ok" d="M640 94 V150 H340 V188" marker-end="url(#arr-tf-1)"/>
+  <text x="490" y="142" text-anchor="middle" class="small">write state after each change</text>
+  <text x="390" y="282" text-anchor="middle" class="small">destroy = a plan that deletes everything in state · plan -refresh-only = update state, change nothing real</text>
+  <text x="390" y="302" text-anchor="middle" class="small">resources run in parallel when the graph allows it (default -parallelism=10)</text>
+</svg>
+<figcaption>Plan reads three things: your code, the state, and the real objects. Apply changes the real objects and the state, never your code.</figcaption>
+</figure>
+
+<h3>Providers and the lock file</h3>
+<p><code>terraform init</code> downloads the providers in <code>required_providers</code> and records exact versions and checksums in <code>.terraform.lock.hcl</code>. Commit it so every machine uses the same build; upgrade on purpose with <code>init -upgrade</code>. From the run below:</p>
+<pre><code>provider "registry.terraform.io/hashicorp/local" {
+  version     = "2.9.1"
+  constraints = "~&gt; 2.5"
+  hashes = [
+    "h1:OZGJN0LSSat5QIxZPxDXtVr4XpHb2oG7cVKJhSqBFIE=",
+    …
+  ]
+}</code></pre>
+
+<h3>The dependency graph</h3>
+<p>Terraform does not run blocks top to bottom. It builds a graph from references (<code>local_file.config</code> uses <code>random_id.suffix.hex</code>, so the id comes first), runs unrelated nodes in parallel, and destroys in reverse order. <code>depends_on</code> is only for dependencies no reference shows.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Dependency graph of the example configuration. var.services, local.prefix, data.local_file.version and random_id.suffix all feed the three local_file.config instances api, worker and web, which feed output.files. random_password.db has no edges, so it is created in parallel with everything else. terraform graph reported the edges from local_file.config to data.local_file.version and random_id.suffix.">
+  <defs><marker id="arr-tf-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="20" width="160" height="34" rx="6"/><text x="100" y="42" text-anchor="middle">var.services</text>
+  <rect class="box" x="20" y="70" width="160" height="34" rx="6"/><text x="100" y="92" text-anchor="middle">local.prefix</text>
+  <rect class="box muted" x="20" y="120" width="160" height="34" rx="6"/><text x="100" y="142" text-anchor="middle">data.local_file.version</text>
+  <rect class="box accent" x="20" y="170" width="160" height="34" rx="6"/><text x="100" y="192" text-anchor="middle">random_id.suffix</text>
+  <rect class="box muted" x="285" y="28" width="230" height="168" rx="8"/>
+  <rect class="box ok" x="300" y="40" width="200" height="34" rx="6"/><text x="400" y="62" text-anchor="middle">local_file.config["api"]</text>
+  <rect class="box ok" x="300" y="95" width="200" height="34" rx="6"/><text x="400" y="117" text-anchor="middle">local_file.config["worker"]</text>
+  <rect class="box ok" x="300" y="150" width="200" height="34" rx="6"/><text x="400" y="172" text-anchor="middle">local_file.config["web"]</text>
+  <rect class="box" x="600" y="95" width="150" height="34" rx="6"/><text x="675" y="117" text-anchor="middle">output.files</text>
+  <rect class="box accent" x="580" y="190" width="180" height="34" rx="6"/><text x="670" y="212" text-anchor="middle">random_password.db</text>
+  <path class="line" d="M180 37 L283 60" marker-end="url(#arr-tf-2)"/>
+  <path class="line" d="M180 87 L283 95" marker-end="url(#arr-tf-2)"/>
+  <path class="line" d="M180 137 L283 130" marker-end="url(#arr-tf-2)"/>
+  <path class="line" d="M180 187 L283 165" marker-end="url(#arr-tf-2)"/>
+  <path class="line" d="M515 112 H598" marker-end="url(#arr-tf-2)"/>
+  <text x="670" y="242" text-anchor="middle" class="small">no edges: created in parallel</text>
+  <text x="400" y="214" text-anchor="middle" class="small">each instance depends on all four inputs</text>
+</svg>
+<figcaption>Edges come from references in your code. Missing a reference (and the dependency) is how you get "bucket does not exist yet" races.</figcaption>
+</figure>
+
+<h3>State</h3>
+<p>The state file (<code>terraform.tfstate</code>, JSON) maps each resource address to the real object's id and <strong>all of its attributes</strong>, as of the last apply or refresh. It is how Terraform knows what it owns and what to delete. Three consequences:</p>
+<ul>
+  <li><strong>State holds secrets in plain text.</strong> Marking an output <code>sensitive</code> only hides it from the CLI. Generated passwords, private keys and database connection strings are all in the file (see the real run below). Encrypt it, restrict who can read it.</li>
+  <li><strong>Teams need remote state with locking.</strong> Two people applying at once corrupt a shared state. A <em>backend</em> stores it remotely (S3, GCS, Azure Blob, HCP Terraform, …) and locks it during plan and apply. The S3 backend now locks with a lock file next to the state (<code>use_lockfile</code>, added in Terraform 1.10); the old DynamoDB lock table is deprecated. If a run crashes holding a lock, <code>terraform force-unlock</code> exists for that case only.</li>
+  <li><strong>One state = one blast radius.</strong> Huge states mean slow plans and wide locks. Split by layer (network, data, cluster, apps); read across with data sources or <code>terraform_remote_state</code>.</li>
+</ul>
+<p><strong>Workspaces</strong> (<code>terraform workspace new staging</code>) give several states for the same configuration in the same backend. Fine for short-lived copies; HashiCorp's docs advise against them when environments need separate credentials and access controls, so for dev/staging/prod use separate root folders that call the same modules.</p>
+
+<h3>count vs for_each</h3>
+<p><code>count = 3</code> creates instances addressed by <strong>position</strong>: <code>[0]</code>, <code>[1]</code>, <code>[2]</code>. <code>for_each</code> over a set or map creates instances addressed by <strong>key</strong>: <code>["api"]</code>, <code>["worker"]</code>. Remove the first item of a <code>count</code> list and every later item shifts down one index, so Terraform sees changed arguments at every position. The real plan below shows it. Rule of thumb: <code>count</code> for "0 or 1" (an optional resource) or truly identical copies; <code>for_each</code> for anything with a name.</p>
+
+<h3>Refactoring and lifecycle without surprises</h3>
+<ul>
+  <li><strong><code>moved</code> block</strong> (Terraform 1.1+): "this address is now that address". Renames, <code>count</code> → <code>for_each</code>, moving into a module: the plan shows a move instead of destroy + create.</li>
+  <li><strong><code>import</code> block</strong> (1.5+): adopt an existing object through a normal plan and apply; <code>plan -generate-config-out=gen.tf</code> drafts the resource block.</li>
+  <li><strong><code>removed</code> block</strong> (1.7+): stop managing an object without destroying it (the config version of <code>terraform state rm</code>).</li>
+  <li><strong><code>lifecycle</code></strong>: <code>create_before_destroy</code> (create the replacement first, for zero-downtime swaps), <code>prevent_destroy</code> (any plan that would delete this fails), <code>ignore_changes</code> (let another system own a field, e.g. replicas set by an autoscaler), <code>replace_triggered_by</code> (replace when something else changes).</li>
+</ul>
+
+<h3>Licence and OpenTofu</h3>
+<p>On 10 August 2023 HashiCorp announced that future Terraform releases would move from the open-source MPL 2.0 licence to the Business Source License (BSL 1.1), which limits use in competing products. Community members forked the last MPL version; the Linux Foundation announced the fork as <strong>OpenTofu</strong> in September 2023, and OpenTofu 1.6.0 became generally available on 10 January 2024. It joined the CNCF as a sandbox project in April 2025. Both share HCL and the provider ecosystem; newer features have diverged (OpenTofu added client-side state encryption, for example).</p>
+
+<table>
+  <tr><th>Command</th><th>What it does</th><th>When</th></tr>
+  <tr><td><code>init</code></td><td>Download providers/modules, set up backend, write lock file</td><td>First run, new provider/module, <code>-upgrade</code> to move versions</td></tr>
+  <tr><td><code>fmt</code> / <code>validate</code></td><td>Format; check syntax and types (no API calls)</td><td>Every commit, in CI</td></tr>
+  <tr><td><code>plan -out=f</code></td><td>Refresh, diff, save the exact plan</td><td>Every PR; read it like code</td></tr>
+  <tr><td><code>apply f</code></td><td>Apply exactly the saved, reviewed plan</td><td>After review, from CI</td></tr>
+  <tr><td><code>plan -refresh-only</code></td><td>Show drift: what changed outside Terraform</td><td>Scheduled drift checks; accept drift with <code>apply -refresh-only</code></td></tr>
+  <tr><td><code>state list</code> / <code>state show</code></td><td>Inspect state</td><td>Debugging; prefer <code>moved</code>/<code>removed</code> blocks over <code>state mv</code>/<code>rm</code></td></tr>
+  <tr><td><code>destroy</code></td><td>Delete everything in this state</td><td>Short-lived environments; never casually on prod</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>Real runs (Terraform 1.15.4, laptop, local state) with the credential-free <code>local</code> and <code>random</code> providers. The configuration writes one file per service:</p>
+<pre><code>terraform {
+  required_version = "&gt;= 1.5"
+  required_providers {
+    local  = { source = "hashicorp/local", version = "~&gt; 2.5" }
+    random = { source = "hashicorp/random", version = "~&gt; 3.6" }
+  }
+}
+
+variable "env" {
+  type    = string
+  default = "dev"
+}
+
+variable "services" {
+  type    = list(string)
+  default = ["api", "worker", "web"]
+}
+
+locals {
+  prefix = "shop-&#36;{var.env}"
+}
+
+# A data source only reads something that already exists.
+data "local_file" "version" {
+  filename = "&#36;{path.module}/VERSION"
+}
+
+# Resources are things Terraform creates and owns.
+resource "random_id" "suffix" {
+  byte_length = 2
+}
+
+resource "local_file" "config" {
+  count    = length(var.services)
+  filename = "&#36;{path.module}/out/&#36;{var.services[count.index]}.conf"
+  content  = "name=&#36;{local.prefix}-&#36;{var.services[count.index]}-&#36;{random_id.suffix.hex}&#92;nversion=&#36;{trimspace(data.local_file.version.content)}&#92;n"
+}
+
+output "files" {
+  value = local_file.config[*].filename
+}</code></pre>
+<p><strong>1. init, plan, apply, plan again.</strong> Plan output trimmed: hash attributes removed.</p>
+<pre><code>$ terraform init   # installs hashicorp/local v2.9.1, hashicorp/random v3.9.1, writes .terraform.lock.hcl
+$ terraform plan -out=v1.tfplan
+  # local_file.config[0] will be created
+  + resource "local_file" "config" {
+      + content              = (known after apply)
+      + filename             = "./out/api.conf"
+      + id                   = (known after apply)
+    }
+  … config[1], config[2], random_id.suffix …
+Plan: 4 to add, 0 to change, 0 to destroy.</code></pre>
+<pre><code>$ terraform apply v1.tfplan
+random_id.suffix: Creation complete after 0s [id=9a4]
+local_file.config[0]: Creation complete after 0s [id=54930dd…]
+local_file.config[2]: Creation complete after 0s [id=3486d3f…]
+local_file.config[1]: Creation complete after 0s [id=9e097ec…]
+
+Apply complete! Resources: 4 added, 0 changed, 0 destroyed.
+$ cat out/api.conf
+name=shop-dev-api-f5ae
+version=1.4.2
+$ terraform plan
+…
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.</code></pre>
+<p><strong>2. Drift.</strong> Someone edits one file by hand and deletes another. The <code>local</code> provider checks content by checksum, so an edited file counts as gone. <code>-refresh-only</code> reports drift without proposing fixes; a normal plan proposes putting things back:</p>
+<pre><code>$ echo debug=true &gt;&gt; out/api.conf; rm out/web.conf     # "quick fixes" by hand
+$ terraform plan -refresh-only
+…
+Note: Objects have changed outside of Terraform
+
+Terraform detected the following changes made outside of Terraform since the
+last "terraform apply" which may have affected this plan:
+
+  # local_file.config[0] has been deleted
+  - resource "local_file" "config" {
+      …
+  # local_file.config[2] has been deleted
+  …
+$ terraform plan
+…
+Plan: 2 to add, 0 to change, 0 to destroy.</code></pre>
+<p><strong>3. The count index shift.</strong> Remove <code>"api"</code>, the first item of the list. Everything shifts: <code>[0]</code> becomes worker, <code>[1]</code> becomes web, <code>[2]</code> is out of range. Two replacements and a delete, where one delete was meant. On real infrastructure that is two servers rebuilt for no reason.</p>
+<pre><code>$ terraform plan -var='services=["worker","web"]' -out=shift.tfplan
+  # local_file.config[0] must be replaced
+-/+ resource "local_file" "config" {
+      ~ content              = &lt;&lt;-EOT # forces replacement
+          - name=shop-dev-api-f5ae
+          + name=shop-dev-worker-f5ae
+            version=1.4.2
+        EOT
+      ~ filename             = "./out/api.conf" -&gt; "./out/worker.conf" # forces replacement
+      ~ id                   = "54930dd…" -&gt; (known after apply)
+        # (2 unchanged attributes hidden)
+    }
+
+  # local_file.config[1] must be replaced     (worker.conf -&gt; web.conf, same pattern)
+  …
+
+  # local_file.config[2] will be destroyed
+  # (because index [2] is out of range for count)
+  - resource "local_file" "config" {
+      …
+      - filename             = "./out/web.conf" -&gt; null
+      - id                   = "3486d3f…" -&gt; null
+    }
+
+Plan: 2 to add, 0 to change, 3 to destroy.</code></pre>
+<p><strong>4. Switch to <code>for_each</code> with <code>moved</code> blocks</strong>, so state addresses are renamed instead of objects replaced:</p>
+<pre><code>resource "local_file" "config" {
+  for_each = toset(var.services)
+  filename = "&#36;{path.module}/out/&#36;{each.key}.conf"
+  content  = "name=&#36;{local.prefix}-&#36;{each.key}-&#36;{random_id.suffix.hex}&#92;nversion=&#36;{trimspace(data.local_file.version.content)}&#92;n"
+}
+
+# Tell Terraform the objects were renamed, not replaced.
+moved {
+  from = local_file.config[0]
+  to   = local_file.config["api"]
+}
+moved {
+  from = local_file.config[1]
+  to   = local_file.config["worker"]
+}
+moved {
+  from = local_file.config[2]
+  to   = local_file.config["web"]
+}</code></pre>
+<pre><code>$ terraform plan -out=moved.tfplan
+  # local_file.config[0] has moved to local_file.config["api"]
+    resource "local_file" "config" {
+        id                   = "54930dd…"
+        # (10 unchanged attributes hidden)
+    }
+
+  … config[1] → ["worker"], config[2] → ["web"] …
+Plan: 0 to add, 0 to change, 0 to destroy.</code></pre>
+<p>Now the same list change is what you meant:</p>
+<pre><code>$ terraform plan -var='services=["worker","web"]'     # same change, now with for_each
+  # local_file.config["api"] will be destroyed
+  # (because key ["api"] is not in for_each map)
+Plan: 0 to add, 0 to change, 1 to destroy.</code></pre>
+<p><strong>5. Secrets in state, and <code>prevent_destroy</code>.</strong> Add a generated password with a lifecycle guard:</p>
+<pre><code>resource "random_password" "db" {
+  length = 20
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+output "db_password" {
+  value     = random_password.db.result
+  sensitive = true
+}</code></pre>
+<pre><code>$ terraform output
+db_password = &lt;sensitive&gt;
+…
+$ grep '"result"' terraform.tfstate
+            "result": "DeP=icO%…",        # the real password, in plain text</code></pre>
+<pre><code>$ terraform destroy
+…
+Error: Instance cannot be destroyed
+
+  on main.tf line 57:
+  57: resource "random_password" "db" {
+
+Resource random_password.db has lifecycle.prevent_destroy set, but the plan
+calls for this resource to be destroyed. To avoid this error and continue
+with the plan, either disable lifecycle.prevent_destroy or reduce the scope
+of the plan using the -target option.</code></pre>
+<p>With <code>prevent_destroy = false</code>, <code>terraform destroy</code> removed all 5 resources and left the state empty.</p>
+
+<h3>A CI guard in Go: fail if the plan destroys anything</h3>
+<p><code>terraform show -json</code> turns a saved plan into JSON; each <code>resource_changes</code> entry has <code>change.actions</code>, where a replacement is <code>["delete","create"]</code> (or <code>["create","delete"]</code> with <code>create_before_destroy</code>). A few lines of Go turn that into a merge check:</p>
+<pre><code>// plan is the small part of "terraform show -json" output we need.
+type plan struct {
+	ResourceChanges []struct {
+		Address string &#96;json:"address"&#96;
+		Change  struct {
+			Actions []string &#96;json:"actions"&#96;
+		} &#96;json:"change"&#96;
+	} &#96;json:"resource_changes"&#96;
+}
+
+// Destroys lists every resource the plan would delete, including
+// replacements (actions ["delete","create"] or ["create","delete"]).
+func Destroys(planJSON []byte) ([]string, error) {
+	var p plan
+	if err := json.Unmarshal(planJSON, &amp;p); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, rc := range p.ResourceChanges {
+		if slices.Contains(rc.Change.Actions, "delete") {
+			out = append(out, fmt.Sprintf("%s %q", rc.Address, rc.Change.Actions))
+		}
+	}
+	return out, nil
+}</code></pre>
+<pre><code>// Run in CI after "terraform plan -out=$TF_PLAN":
+//
+//	TF_DIR=../stack TF_PLAN=shift.tfplan go test -v
+func TestPlanDestroysNothing(t *testing.T) {
+	dir, file := os.Getenv("TF_DIR"), os.Getenv("TF_PLAN")
+	if dir == "" || file == "" {
+		t.Skip("set TF_DIR and TF_PLAN")
+	}
+	cmd := exec.Command("terraform", "show", "-json", file)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("terraform show: %v", err)
+	}
+	destroys, err := Destroys(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range destroys {
+		t.Errorf("plan deletes %s", d)
+	}
+	if len(destroys) &gt; 0 {
+		t.Log("a human must review this plan before apply")
+	}
+}</code></pre>
+<p>Run on the real <code>count</code> shift plan from step 3, then on the <code>moved</code> plan from step 4:</p>
+<pre><code>$ TF_DIR=../stack TF_PLAN=shift.tfplan go test -v
+=== RUN   TestPlanDestroysNothing
+    guard_test.go:28: plan deletes local_file.config[0] ["delete" "create"]
+    guard_test.go:28: plan deletes local_file.config[1] ["delete" "create"]
+    guard_test.go:28: plan deletes local_file.config[2] ["delete"]
+    guard_test.go:31: a human must review this plan before apply
+--- FAIL: TestPlanDestroysNothing (0.35s)
+FAIL
+exit status 1
+FAIL	example.com/planguard	0.721s
+
+$ TF_DIR=../stack TF_PLAN=moved.tfplan go test -v
+=== RUN   TestPlanDestroysNothing
+--- PASS: TestPlanDestroysNothing (0.10s)
+PASS
+ok  	example.com/planguard	0.197s</code></pre>
+
+<h3>Illustration: remote state and import on AWS</h3>
+<p>For shape only. This was checked with <code>terraform init -backend=false</code> and <code>terraform validate</code> (no credentials needed), and was never planned or applied:</p>
+<pre><code># ILLUSTRATION ONLY: validated with "init -backend=false" + "validate".
+# Never planned or applied.
+terraform {
+  required_version = "&gt;= 1.10"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~&gt; 6.0" }
+  }
+  backend "s3" {
+    bucket       = "acme-tfstate"
+    key          = "shop/prod/terraform.tfstate"
+    region       = "eu-west-1"
+    encrypt      = true
+    use_lockfile = true # S3-native lock file, no DynamoDB table
+  }
+}
+
+provider "aws" {
+  region = "eu-west-1"
+}
+
+# Adopt a bucket that was created by hand, instead of recreating it.
+import {
+  to = aws_s3_bucket.assets
+  id = "acme-shop-assets-prod"
+}
+
+resource "aws_s3_bucket" "assets" {
+  bucket = "acme-shop-assets-prod"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}</code></pre>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A <code>count</code>-based list holds 6 queue worker VMs. A PR removes the second one. The plan says "4 to add, 0 to change, 5 to destroy" in 400 lines, and the reviewer skims it. Apply rebuilds four healthy VMs and the queue backs up for 12 minutes. With <code>for_each</code> the plan says "1 to destroy"; with the guard, the merge waits for a human.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Secrets in state.</strong> Anyone who can read the state can read every generated password. Encrypt the backend, limit read access, and prefer letting the platform own secrets (<a href="#secrets-management">secrets management</a>), passing only references through Terraform.</li>
+  <li><strong><code>count</code> over a list of names.</strong> Index shifts replace things you didn't touch. Use <code>for_each</code>, and migrate with <code>moved</code> blocks.</li>
+  <li><strong>Manual edits.</strong> Console changes are drift: the next apply reverts them, or worse, a later plan mixes the revert with your real change. Run scheduled <code>plan -refresh-only</code> and fix the code, not the console.</li>
+  <li><strong><code>-target</code> as a habit.</strong> It applies part of the graph and leaves the rest unchecked. It is for recovery, not for daily work.</li>
+  <li><strong>Unpinned providers and versions.</strong> No version constraint plus no committed lock file means a new provider major can arrive on any run. Pin with <code>~&gt;</code>, commit <code>.terraform.lock.hcl</code>, upgrade in a dedicated PR.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Terraform diffs three things: code, state and reality. Plan shows the diff; apply changes reality and state, never code.</li>
+  <li>State is sensitive and shared: remote backend, locking, encryption, small blast radius.</li>
+  <li>Prefer <code>for_each</code> to <code>count</code>, and <code>moved</code> / <code>import</code> / <code>removed</code> blocks to state surgery.</li>
+  <li>Review saved plans in CI, apply exactly that file, and make destroys need a human.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#infrastructure-as-code">Infrastructure as Code</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#helm-charts">Helm Charts</a> · <a href="#ci-cd">CI/CD</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-infrastructure-stack">Real-World Infrastructure Stack</a></p>
+`;
+
