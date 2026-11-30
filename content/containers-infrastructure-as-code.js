@@ -1764,3 +1764,476 @@ resource "aws_s3_bucket" "assets" {
 <p><strong>Related:</strong> <a href="#infrastructure-as-code">Infrastructure as Code</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#helm-charts">Helm Charts</a> · <a href="#ci-cd">CI/CD</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-infrastructure-stack">Real-World Infrastructure Stack</a></p>
 `;
 
+CONTENT["real-world-infrastructure-stack"] = `
+<p class="tldr"><strong>TL;DR</strong>: A real infrastructure stack is four tools stacked in layers, each owning one thing. Docker turns a commit into an immutable image tagged with its git SHA. Helm describes how that image runs. Kubernetes keeps it running. Terraform builds the ground it all stands on: network, cluster, add-ons. Environments differ only in values, changes reach production through Git, and every resource has exactly one owner. Think of a theatre: the set is built once by carpenters (Terraform), the script is printed once (the image), the stage directions say how to perform it (the chart), and the stage manager (Kubernetes) keeps the show running every night. If two people move the same piece of scenery, the show breaks.</p>
+
+<h2>The problem it solves</h2>
+<p>The five pages before this one each cover one tool: <a href="#docker">Docker</a>, <a href="#kubernetes">Kubernetes</a>, <a href="#helm-charts">Helm</a>, <a href="#infrastructure-as-code">Infrastructure as Code</a> and <a href="#terraform">Terraform</a>. Each works fine alone. The trouble starts at the seams:</p>
+<ul>
+  <li>Which version is running in prod? The tag says <code>latest</code>, Git says one commit, the cluster runs another.</li>
+  <li>Staging passed, prod failed, because the two environments were built by hand and drifted apart.</li>
+  <li>Terraform and Helm both think they own the same Deployment, and each one undoes the other.</li>
+  <li>A database password sits in <code>values.yaml</code>, in the Terraform state file and in CI logs.</li>
+  <li>A bad deploy is live, and nobody knows the command to go back.</li>
+</ul>
+<p>This page follows one Go service from commit to running pod, and one infrastructure change through the same pipeline. The Example runs it for real on a local <a href="https://kind.sigs.k8s.io/">kind</a> cluster.</p>
+
+<h2>How it works: the architecture</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 430" role="img" aria-label="Architecture: app repo, CI, registry and env config repo feed a GitOps controller that deploys one chart into dev, staging and prod namespaces; an infra repo feeds Terraform, which builds the cluster and add-ons; a secrets manager feeds secrets in.">
+  <defs><marker id="arr-rwis-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="30" width="100" height="50" rx="8"/>
+  <text x="70" y="52" text-anchor="middle" class="title">Developer</text>
+  <text x="70" y="70" text-anchor="middle" class="small">git push</text>
+  <path class="line" d="M120 55 H148" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box" x="150" y="30" width="160" height="50" rx="8"/>
+  <text x="230" y="52" text-anchor="middle" class="title">App repo</text>
+  <text x="230" y="70" text-anchor="middle" class="small">code, Dockerfile, chart</text>
+  <path class="line" d="M310 55 H338" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box accent" x="340" y="30" width="160" height="50" rx="8"/>
+  <text x="420" y="52" text-anchor="middle" class="title">CI</text>
+  <text x="420" y="70" text-anchor="middle" class="small">test → build → tag = SHA</text>
+  <path class="line" d="M500 55 H528" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box" x="530" y="30" width="230" height="50" rx="8"/>
+  <text x="645" y="52" text-anchor="middle" class="title">Registry</text>
+  <text x="645" y="70" text-anchor="middle" class="small">app:8b41d07 @sha256:bc44…</text>
+  <path class="line" d="M420 80 V118" marker-end="url(#arr-rwis-1)"/>
+  <text x="428" y="104" class="small">PR: bump tag</text>
+  <rect class="box" x="340" y="120" width="160" height="50" rx="8"/>
+  <text x="420" y="142" text-anchor="middle" class="title">Env config repo</text>
+  <text x="420" y="160" text-anchor="middle" class="small">image.tag + values per env</text>
+  <path class="line dashed" d="M420 170 V230" marker-end="url(#arr-rwis-1)"/>
+  <text x="428" y="192" class="small">pulled</text>
+  <text x="742" y="100" text-anchor="end" class="small">pull by tag or digest</text>
+  <rect class="box" x="20" y="120" width="160" height="50" rx="8"/>
+  <text x="100" y="142" text-anchor="middle" class="title">Infra repo</text>
+  <text x="100" y="160" text-anchor="middle" class="small">Terraform modules</text>
+  <path class="line" d="M100 170 V218" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box accent" x="20" y="220" width="240" height="80" rx="8"/>
+  <text x="140" y="244" text-anchor="middle" class="title">Terraform (plan → apply)</text>
+  <text x="140" y="264" text-anchor="middle" class="small">network, cluster, node pools,</text>
+  <text x="140" y="280" text-anchor="middle" class="small">IAM, platform add-ons</text>
+  <path class="line" d="M260 260 H298" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box ok" x="20" y="330" width="240" height="60" rx="8"/>
+  <text x="140" y="354" text-anchor="middle" class="title">Secrets manager</text>
+  <text x="140" y="372" text-anchor="middle" class="small">secret values live only here</text>
+  <path class="line dashed" d="M260 360 H298" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box muted" x="300" y="200" width="460" height="220" rx="12"/>
+  <text x="314" y="220" class="title">Kubernetes cluster</text>
+  <path class="line dashed" d="M752 80 V360 H747" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box accent" x="316" y="232" width="200" height="50" rx="8"/>
+  <text x="416" y="252" text-anchor="middle" class="title">Argo CD / Flux</text>
+  <text x="416" y="270" text-anchor="middle" class="small">applies the env repo</text>
+  <rect class="box" x="540" y="232" width="205" height="50" rx="8"/>
+  <text x="642" y="252" text-anchor="middle" class="title">Platform add-ons</text>
+  <text x="642" y="270" text-anchor="middle" class="small">ingress, cert-manager, ESO</text>
+  <path class="line" d="M416 282 V305"/>
+  <path class="line" d="M383 305 H677"/>
+  <path class="line" d="M383 305 V328" marker-end="url(#arr-rwis-1)"/>
+  <path class="line" d="M530 305 V328" marker-end="url(#arr-rwis-1)"/>
+  <path class="line" d="M677 305 V328" marker-end="url(#arr-rwis-1)"/>
+  <rect class="box ok" x="316" y="330" width="135" height="60" rx="8"/>
+  <text x="383" y="354" text-anchor="middle" class="title">app-dev</text>
+  <text x="383" y="372" text-anchor="middle" class="small">2 pods, auto</text>
+  <rect class="box ok" x="463" y="330" width="135" height="60" rx="8"/>
+  <text x="530" y="354" text-anchor="middle" class="title">app-staging</text>
+  <text x="530" y="372" text-anchor="middle" class="small">3 pods, auto</text>
+  <rect class="box ok" x="610" y="330" width="135" height="60" rx="8"/>
+  <text x="677" y="354" text-anchor="middle" class="title">app-prod</text>
+  <text x="677" y="372" text-anchor="middle" class="small">6 pods, approved</text>
+  <text x="530" y="408" text-anchor="middle" class="small">one chart, one image digest; only values differ per environment</text>
+</svg>
+<figcaption>Two pipelines meet at the cluster. Application changes go app repo → CI → registry + env repo → GitOps controller. Infrastructure changes go infra repo → Terraform. Secret values stay in the secrets manager and are synced in by an add-on such as External Secrets Operator (ESO). Pod counts are illustrative.</figcaption>
+</figure>
+
+<h3>The layers, bottom to top</h3>
+<ol>
+  <li><strong>Foundation and cluster (Terraform).</strong> Network, IAM, DNS, managed databases, the cluster. Rare, risky changes, each one a reviewed plan; remote locked state per environment and layer (<a href="#terraform">Terraform</a>).</li>
+  <li><strong>Platform add-ons (Terraform or GitOps, pick one).</strong> Ingress controller, cert-manager, a secrets syncer, the GitOps controller itself.</li>
+  <li><strong>Image (Dockerfile + CI).</strong> One image per commit, tagged with the git SHA; the same digest is promoted from dev to prod, never rebuilt (<a href="#docker">Docker</a>).</li>
+  <li><strong>Release (Helm, applied by GitOps or CD).</strong> One chart, one <code>values-&lt;env&gt;.yaml</code> per environment; promotion changes <code>image.tag</code> (<a href="#helm-charts">Helm Charts</a>).</li>
+  <li><strong>Runtime (Kubernetes).</strong> Controllers keep pods running; fast-changing things like HPA replica counts stay out of Git (<a href="#kubernetes">Kubernetes</a>, <a href="#autoscaling">Autoscaling</a>).</li>
+</ol>
+
+<h3>Push-based CD or GitOps?</h3>
+<p>In <strong>push-based</strong> CD, the CI pipeline runs <code>helm upgrade</code> or <code>terraform apply</code> against the cluster. In <strong>GitOps</strong>, CI only writes to Git; a controller in the cluster (Argo CD or Flux) pulls the desired state and applies it. The <a href="https://opengitops.dev/">OpenGitOps</a> principles name it: declarative, versioned and immutable, pulled automatically, continuously reconciled.</p>
+<table>
+  <tr><th></th><th>Push-based (CI runs the deploy)</th><th>GitOps (controller pulls)</th></tr>
+  <tr><td>Cluster credentials</td><td>CI holds them, often admin-level</td><td>Stay inside the cluster; CI only needs Git write access</td></tr>
+  <tr><td>Drift</td><td>Noticed only if the next run happens to touch it</td><td>Compared continuously; can be reverted automatically (Argo CD <code>selfHeal</code>)</td></tr>
+  <tr><td>Rollback</td><td>Re-run an old pipeline or <code>helm rollback</code></td><td><code>git revert</code> the tag bump (<a href="#rollbacks">Rollbacks</a>)</td></tr>
+  <tr><td>Audit trail</td><td>Pipeline logs</td><td>Git history: who, what, when, approved by whom</td></tr>
+  <tr><td>Cost</td><td>Nothing extra to run</td><td>One more component to install, upgrade and monitor</td></tr>
+</table>
+<p>A common split: Terraform runs push-based (plan on the PR, apply after review) for the foundation, and GitOps runs the apps. Either way, the deploy itself is a <a href="#rolling-deployments">rolling update</a> or a <a href="#canary-releases">canary</a>, and the pipeline around it is <a href="#ci-cd">CI/CD</a>.</p>
+
+<h3>How a change flows</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Two swimlanes. A code change goes commit, CI build, dev, staging, prod. An infra change goes PR, policy and plan, plan review, apply per environment, nightly drift check.">
+  <defs><marker id="arr-rwis-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box muted" x="14" y="20" width="752" height="122" rx="10"/>
+  <text x="22" y="64" class="title">Code</text>
+  <text x="22" y="82" class="title">change</text>
+  <rect class="box accent" x="110" y="40" width="118" height="54" rx="6"/>
+  <text x="169" y="62" text-anchor="middle">Commit 8b41d07</text>
+  <text x="169" y="80" text-anchor="middle" class="small">PR, tests, review</text>
+  <path class="line" d="M228 67 H242" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box" x="244" y="40" width="118" height="54" rx="6"/>
+  <text x="303" y="62" text-anchor="middle">CI build</text>
+  <text x="303" y="80" text-anchor="middle" class="small">image :8b41d07</text>
+  <path class="line" d="M362 67 H376" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box" x="378" y="40" width="118" height="54" rx="6"/>
+  <text x="437" y="62" text-anchor="middle">dev</text>
+  <text x="437" y="80" text-anchor="middle" class="small">auto, smoke test</text>
+  <path class="line" d="M496 67 H510" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box" x="512" y="40" width="118" height="54" rx="6"/>
+  <text x="571" y="62" text-anchor="middle">staging</text>
+  <text x="571" y="80" text-anchor="middle" class="small">same digest</text>
+  <path class="line" d="M630 67 H644" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box ok" x="646" y="40" width="112" height="54" rx="6"/>
+  <text x="702" y="62" text-anchor="middle">prod</text>
+  <text x="702" y="80" text-anchor="middle" class="small">approval, rollout</text>
+  <text x="110" y="122" class="small">Rollback: set image.tag back to 3f9c2e1 (a git revert), same path. Minutes, and nothing is rebuilt.</text>
+  <rect class="box muted" x="14" y="158" width="752" height="122" rx="10"/>
+  <text x="22" y="202" class="title">Infra</text>
+  <text x="22" y="220" class="title">change</text>
+  <rect class="box accent" x="110" y="178" width="118" height="54" rx="6"/>
+  <text x="169" y="200" text-anchor="middle">PR to infra</text>
+  <text x="169" y="218" text-anchor="middle" class="small">fmt, validate, lint</text>
+  <path class="line" d="M228 205 H242" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box" x="244" y="178" width="118" height="54" rx="6"/>
+  <text x="303" y="200" text-anchor="middle">Policy + plan</text>
+  <text x="303" y="218" text-anchor="middle" class="small">plan posted on PR</text>
+  <path class="line" d="M362 205 H376" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box" x="378" y="178" width="118" height="54" rx="6"/>
+  <text x="437" y="200" text-anchor="middle">Review plan</text>
+  <text x="437" y="218" text-anchor="middle" class="small">2nd person reads it</text>
+  <path class="line" d="M496 205 H510" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box" x="512" y="178" width="118" height="54" rx="6"/>
+  <text x="571" y="200" text-anchor="middle">Apply per env</text>
+  <text x="571" y="218" text-anchor="middle" class="small">one env at a time</text>
+  <path class="line" d="M630 205 H644" marker-end="url(#arr-rwis-2)"/>
+  <rect class="box ok" x="646" y="178" width="112" height="54" rx="6"/>
+  <text x="702" y="200" text-anchor="middle">Drift check</text>
+  <text x="702" y="218" text-anchor="middle" class="small">plan: no changes</text>
+  <text x="110" y="260" class="small">Rollback: revert the commit and apply again. A deleted database can't be reverted, so the plan review is the real safety net.</text>
+</svg>
+<figcaption>Both lanes go through Git, review and the same order of environments. The difference is what "undo" means: an app rollback is a tag change; an infra rollback may be impossible, which is why infra changes are reviewed as plans, not as code alone.</figcaption>
+</figure>
+
+<h3>Which tool owns which layer</h3>
+<table>
+  <tr><th>Layer</th><th>Examples</th><th>Owner</th><th>Changes</th><th>Source of truth</th></tr>
+  <tr><td>Foundation</td><td>VPC, subnets, IAM roles, DNS zones, managed DB</td><td>Terraform</td><td>Weeks</td><td>Infra repo + remote state</td></tr>
+  <tr><td>Cluster</td><td>Control plane version, node pools</td><td>Terraform</td><td>Months</td><td>Infra repo</td></tr>
+  <tr><td>Platform add-ons</td><td>Ingress controller, cert-manager, ESO, Argo CD</td><td>Terraform <em>or</em> GitOps, never both</td><td>Weeks</td><td>Infra repo or platform env repo</td></tr>
+  <tr><td>Image</td><td>Go binary on distroless</td><td>Dockerfile + CI</td><td>Every commit</td><td>Registry: tag = git SHA, plus digest</td></tr>
+  <tr><td>Release</td><td>Deployment, Service, per-env config</td><td>Helm chart via GitOps or CD</td><td>Every deploy</td><td>Env config repo</td></tr>
+  <tr><td>Secrets</td><td>DB password, API keys</td><td>Secrets manager (+ ESO)</td><td>On rotation</td><td>Secrets manager, never Git</td></tr>
+  <tr><td>Runtime</td><td>Live replica count, pod placement</td><td>Kubernetes controllers, HPA</td><td>Seconds</td><td>The cluster; keep it out of Git</td></tr>
+</table>
+
+<h3>Symptom → layer → fix</h3>
+<table>
+  <tr><th>Symptom</th><th>Layer</th><th>Likely cause</th><th>Fix</th></tr>
+  <tr><td>"Deployed", but users still see the old behaviour</td><td>Image / release</td><td>Mutable tag (<code>latest</code>) cached on nodes, or a manual rollback nobody recorded</td><td>Tag by SHA or pin the digest; smoke-test <code>/version</code> after every deploy</td></tr>
+  <tr><td>Every <code>plan</code> or sync wants to reset replicas</td><td>Release vs runtime</td><td>The chart sets <code>replicas</code> and the HPA changes it</td><td>Leave replicas out of the chart when an HPA is on (<a href="#autoscaling">Autoscaling</a>)</td></tr>
+  <tr><td>Deploy hangs, pods in <code>ErrImagePull</code></td><td>Image</td><td>Tag never pushed, wrong registry, missing pull secret</td><td>Deploy only digests CI produced; fail fast and roll back automatically</td></tr>
+  <tr><td>Works in staging, breaks in prod</td><td>Environment</td><td>Hand-built environments drifted; different images per env</td><td>Same modules, same chart, same digest; only values differ, and the diff is reviewed</td></tr>
+  <tr><td>Plan wants to destroy and recreate a cluster or DB</td><td>Foundation</td><td>A renamed resource or an attribute that forces replacement</td><td><code>moved</code> blocks, <code>prevent_destroy</code>, a CI guard on deletes (<a href="#terraform">Terraform</a>)</td></tr>
+  <tr><td>A hotfix made with <code>kubectl</code> or <code>helm</code> vanishes, or silently stays forever</td><td>Ownership</td><td>Change made outside the owning tool</td><td>Make every change in Git; let the owner apply it (see the Example)</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>The whole path, run for real on a laptop: a kind cluster stands in for the managed cluster, and Terraform installs the Helm release directly (push-based) so that one <code>apply</code> covers everything. Every file below was built, linted or applied as shown. Outputs are from one laptop run, trimmed with <code>…</code>; ids and ages will differ on yours. The git SHAs <code>3f9c2e1</code> and <code>8b41d07</code> are made up.</p>
+
+<h3>1. Commit → image tagged with its SHA</h3>
+<p>The binary knows its own version, so a test can later ask the running service which commit it is:</p>
+<pre><code>// version is stamped at build time: -ldflags "-X main.version=&lt;git sha&gt;".
+var version = "dev"
+
+// in main():
+mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode(map[string]string{
+		"version": version,
+		"env":     os.Getenv("APP_ENV"), // set by the Helm chart per environment
+	})
+})</code></pre>
+<p>The Dockerfile is the short version of the one on the <a href="#docker">Docker</a> page: multi-stage, static binary, distroless, non-root. CI passes the SHA as a build argument:</p>
+<pre><code># syntax=docker/dockerfile:1
+FROM golang:1.27-alpine AS build
+WORKDIR /src
+COPY go.mod ./
+RUN go mod download
+COPY app/ ./app/
+ARG VERSION=dev
+RUN --mount=type=cache,target=/root/.cache/go-build &#92;
+    CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=&#36;{VERSION}" -o /out/app ./app
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/app /app
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/app"]</code></pre>
+<pre><code>$ docker build --build-arg VERSION=8b41d07 -t swe-e/app:8b41d07 .   # and 3f9c2e1
+$ docker images --digests
+REPOSITORY   TAG       DIGEST                    IMAGE ID       SIZE
+swe-e/app    8b41d07   sha256:bc44a907b15b…      bc44a907b15b   14.9MB
+swe-e/app    3f9c2e1   sha256:79a961399e88…      79a961399e88   14.9MB</code></pre>
+
+<h3>2. Image → chart</h3>
+<p>Defaults in <code>values.yaml</code>; production overrides only what differs. <code>image.tag</code> has no usable default, so a release can't silently fall back to some old or floating tag:</p>
+<pre><code>replicas: 2
+image:
+  repository: swe-e/app
+  tag: ""          # required: the git SHA, set by the pipeline
+env: dev
+resources:
+  requests: { cpu: 50m, memory: 32Mi }
+  limits: { memory: 64Mi }</code></pre>
+<pre><code># values-prod.yaml
+replicas: 6
+env: prod
+resources:
+  requests: { cpu: 250m, memory: 128Mi }
+  limits: { memory: 256Mi }</code></pre>
+<p>The container part of the template. <code>required</code> fails the render when no tag is given, and <code>GOMEMLIMIT</code> is derived from the memory limit (90%) so the Go GC works to stay under it (<a href="#garbage-collection">Garbage Collection</a>):</p>
+<pre><code>      containers:
+        - name: app
+          image: "{{ .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: APP_ENV, value: {{ .Values.env | quote }} }
+            - { name: GOMEMLIMIT, value: "{{ div (mul (trimSuffix "Mi" .Values.resources.limits.memory) 9) 10 }}MiB" }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 2
+          resources: {{- toYaml .Values.resources | nindent 12 }}</code></pre>
+<pre><code>$ helm lint . --set image.tag=x &amp;&amp; helm lint . -f values-prod.yaml --set image.tag=x
+==&gt; Linting .
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+…</code></pre>
+
+<h3>3. Chart → cluster, through Terraform</h3>
+<p>Both providers point at the kind kubeconfig explicitly: never let a provider fall back to whatever your default kubeconfig happens to point at. <code>atomic</code> makes a failed upgrade roll itself back:</p>
+<pre><code>terraform {
+  required_version = "&gt;= 1.10"
+  required_providers {
+    kubernetes = { source = "hashicorp/kubernetes", version = "~&gt; 3.0" }
+    helm       = { source = "hashicorp/helm", version = "~&gt; 3.0" }
+  }
+}
+
+variable "kubeconfig" { type = string } # path to the kind cluster's kubeconfig, never the default
+variable "env" { type = string }        # dev | staging | prod
+variable "image_tag" { type = string }  # git SHA, set by CI
+
+provider "kubernetes" {
+  config_path = var.kubeconfig
+}
+
+provider "helm" {
+  kubernetes = { config_path = var.kubeconfig }
+}
+
+resource "kubernetes_namespace_v1" "app" {
+  metadata { name = "app-&#36;{var.env}" }
+}
+
+resource "helm_release" "app" {
+  name      = "app"
+  namespace = kubernetes_namespace_v1.app.metadata[0].name
+  chart     = "&#36;{path.module}/../chart"
+  values    = fileexists("&#36;{path.module}/../chart/values-&#36;{var.env}.yaml") ? [file("&#36;{path.module}/../chart/values-&#36;{var.env}.yaml")] : []
+  set = [
+    { name = "image.tag", value = var.image_tag },
+    { name = "env", value = var.env },
+  ]
+  wait    = true # apply fails if pods never become Ready...
+  atomic  = true # ...and Helm rolls the release back
+  timeout = 120
+}
+
+output "release" {
+  value = "&#36;{helm_release.app.name} rev &#36;{helm_release.app.metadata.revision} in &#36;{helm_release.app.namespace}"
+}</code></pre>
+<pre><code>$ terraform apply -var-file=dev.tfvars -var image_tag=3f9c2e1
+…
+Plan: 2 to add, 0 to change, 0 to destroy.
+kubernetes_namespace_v1.app: Creation complete after 1s [id=app-dev]
+helm_release.app: Creation complete after 10s [id=app]
+
+Apply complete! Resources: 2 added, 0 changed, 0 destroyed.
+release = "app rev 1 in app-dev"
+
+$ kubectl -n app-dev get deploy,pods,svc     # columns trimmed
+NAME                            READY   UP-TO-DATE   AVAILABLE   IMAGES
+deployment.apps/app             2/2     2            2           swe-e/app:3f9c2e1
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/app-6c8dd84c9-pqnf5   1/1     Running   0          18s
+pod/app-6c8dd84c9-zvn7f   1/1     Running   0          18s
+NAME          TYPE        CLUSTER-IP    PORT(S)
+service/app   ClusterIP   10.96.19.98   80/TCP
+
+$ terraform plan -var-file=dev.tfvars -var image_tag=3f9c2e1
+No changes. Your infrastructure matches the configuration.</code></pre>
+
+<h3>4. A smoke test that knows which commit should answer</h3>
+<p>Pods being Ready only proves that <em>something</em> answers <code>/healthz</code>. This test also proves it is the commit the pipeline meant to ship, in the right environment:</p>
+<pre><code>package smoke
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Run after every deploy:
+//   SMOKE_URL=http://localhost:18080 WANT_VERSION=&lt;git sha&gt; WANT_ENV=dev go test ./smoke -v
+func TestDeployedService(t *testing.T) {
+	base := os.Getenv("SMOKE_URL")
+	if base == "" {
+		t.Skip("SMOKE_URL not set")
+	}
+	client := &amp;http.Client{Timeout: 3 * time.Second}
+
+	resp, err := client.Get(base + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz: status %d", resp.StatusCode)
+	}
+
+	resp, err = client.Get(base + "/version")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	defer resp.Body.Close()
+	var got struct{ Version, Env string }
+	if err := json.NewDecoder(resp.Body).Decode(&amp;got); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	// The pipeline deployed one SHA; prove that SHA is what answers.
+	if want := os.Getenv("WANT_VERSION"); !strings.EqualFold(got.Version, want) {
+		t.Fatalf("version = %q, want %q (old pods still serving?)", got.Version, want)
+	}
+	if want := os.Getenv("WANT_ENV"); got.Env != want {
+		t.Fatalf("env = %q, want %q", got.Env, want)
+	}
+	t.Logf("healthz ok, version %s, env %s", got.Version, got.Env)
+}</code></pre>
+<pre><code>$ kubectl -n app-dev port-forward svc/app 18080:80 &amp;
+$ SMOKE_URL=http://localhost:18080 WANT_VERSION=3f9c2e1 WANT_ENV=dev go test ./smoke -v
+=== RUN   TestDeployedService
+    smoke_test.go:46: healthz ok, version 3f9c2e1, env dev
+--- PASS: TestDeployedService (0.01s)
+PASS
+ok  	example.com/rwis/smoke	0.374s</code></pre>
+
+<h3>5. A code change: bump the tag</h3>
+<p>The only input that changes is <code>image_tag</code>. The plan shows one in-place update and nothing else, which is exactly what a reviewer wants to see:</p>
+<pre><code>$ terraform plan -var-file=dev.tfvars -var image_tag=8b41d07 -out=bump.plan
+  # helm_release.app will be updated in-place
+  ~ resource "helm_release" "app" {
+      …
+      ~ set                        = [
+          ~ {
+                name  = "image.tag"
+              ~ value = "3f9c2e1" -&gt; "8b41d07"
+            },
+            # (1 unchanged element hidden)
+        ]
+    }
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+$ terraform apply bump.plan
+helm_release.app: Modifications complete after 2s [id=app]
+Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+release = "app rev 2 in app-dev"
+
+$ kubectl -n app-dev rollout status deploy/app
+deployment "app" successfully rolled out
+$ kubectl -n app-dev get rs
+NAME            DESIRED   CURRENT   READY   AGE   IMAGES
+app-6c8dd84c9   0         0         0       35s   swe-e/app:3f9c2e1
+app-dc7d96956   2         2         2       2s    swe-e/app:8b41d07
+$ … go test ./smoke -v    (WANT_VERSION=8b41d07)
+    smoke_test.go:46: healthz ok, version 8b41d07, env dev
+--- PASS: TestDeployedService (0.01s)</code></pre>
+<p>The old ReplicaSet is kept at 0 replicas: that is Kubernetes' own rollback path.</p>
+
+<h3>6. A bad deploy rolls itself back</h3>
+<p>Now a tag that was never built, the classic "CI deployed before the push finished". The new pod can't pull its image; the readiness gate keeps the old pods serving; after the 120 s timeout Helm rolls back:</p>
+<pre><code>$ terraform apply -var-file=dev.tfvars -var image_tag=deadbee
+helm_release.app: Still modifying... [id=app, 02m00s elapsed]
+Error: Error upgrading chart
+Upgrade failed: release app failed, and has been rolled back due to atomic
+being set: context deadline exceeded
+
+$ kubectl -n app-dev get pods          # 40 s into the apply
+NAME                   READY   STATUS         RESTARTS   AGE
+app-589c749dbd-nl5tz   0/1     ErrImagePull   0          40s
+app-dc7d96956-4wdfp    1/1     Running        0          63s
+app-dc7d96956-4z4h5    1/1     Running        0          64s
+
+$ helm -n app-dev history app        # columns trimmed
+REVISION  STATUS      DESCRIPTION
+1         superseded  Install complete
+2         superseded  Upgrade complete
+3         failed      Upgrade "app" failed: context deadline exceeded
+4         deployed    Rollback to 2</code></pre>
+<p>Users never lost capacity: the rolling update added one new pod and removed none, because it never became Ready. With <code>wait = false</code>, the apply would have reported success at once.</p>
+
+<h3>7. Two owners for one thing</h3>
+<p>Now someone fixes things by hand. First, <code>kubectl scale</code>; then a <code>helm rollback</code> to the first revision:</p>
+<pre><code>$ kubectl -n app-dev scale deploy/app --replicas=5
+$ terraform plan -var-file=dev.tfvars -var image_tag=8b41d07
+No changes. Your infrastructure matches the configuration.
+
+$ helm -n app-dev rollback app 1 --wait
+Rollback was a success! Happy Helming!
+$ terraform plan -var-file=dev.tfvars -var image_tag=8b41d07
+Note: Objects have changed outside of Terraform
+  # helm_release.app has changed
+      ~ metadata = {
+          ~ revision       = 2 -&gt; 5
+…
+You can apply this plan to save these new output values to the Terraform
+state, without changing any real infrastructure.
+
+$ … go test ./smoke    (WANT_VERSION=8b41d07)
+--- FAIL: TestDeployedService (0.01s)
+    smoke_test.go:41: version = "3f9c2e1", want "8b41d07" (old pods still serving?)
+FAIL</code></pre>
+<p>Terraform's <code>helm_release</code> compares the <em>release</em> (chart and values it sent), not the live objects. So it saw neither the extra replicas nor the old image. Git and the Terraform state both say <code>8b41d07</code>; the cluster runs <code>3f9c2e1</code>. Only the smoke test noticed.</p>
+<p>It gets worse. In the same run, one unrelated extra <code>set</code> value was applied: Helm re-sent all values, including <code>image.tag=8b41d07</code>, and the deployment was back on <code>8b41d07</code>. A <strong>hypothetical</strong> night: at 02:10 the on-call engineer runs <code>helm rollback</code> on prod to stop a 30% error rate from <code>8b41d07</code>; at 10:30 a teammate's unrelated replica change is applied, silently redeploys <code>8b41d07</code>, and the errors return. The fix is process: roll back by reverting the tag in Git, so the owner applies it and the record matches reality. A GitOps controller with self-heal would also have reverted both manual changes.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Two tools managing the same resource.</strong> Terraform and Argo CD both installing the ingress controller, or Helm and an HPA both setting replicas, means each undoes the other, or (as above) one never sees the other's change. Write down the owner per layer and enforce it.</li>
+  <li><strong>Mutable tags.</strong> <code>latest</code> or <code>v1</code> can point at a different image tomorrow, and a node with <code>IfNotPresent</code> may keep running yesterday's. Tag by git SHA, promote the digest, and never rebuild an image per environment.</li>
+  <li><strong>Secrets leaking into state and values.</strong> Anything passed to a Terraform resource, including a <code>helm_release</code> value, is stored in the state file in plain text (write-only arguments, such as this provider's <code>set_wo</code>, are the exception). Keep values in a secrets manager and sync them in-cluster; Terraform should only know the secret's name (<a href="#secrets-management">Secrets Management</a>, <a href="#iam">IAM</a>).</li>
+  <li><strong>Snowflake environments.</strong> If staging was built by hand, a green staging run proves little. Build every environment from the same modules and chart; let values differ, and keep that diff small enough to review.</li>
+  <li><strong>No rollback path.</strong> "Re-run the old pipeline" fails when the old image was garbage-collected from the registry or the old chart no longer renders. Keep old images, use <code>wait</code> plus automatic rollback on deploy, and practise a rollback before you need one (<a href="#rollbacks">Rollbacks</a>).</li>
+  <li><strong>Ready is not "the right version".</strong> Probes only show that pods answer. Check the version and environment after every deploy, like the smoke test above (<a href="#health-checks">Health Checks</a>).</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Stack the tools by layer: Terraform for foundation and cluster, Docker for the image, Helm for the release, Kubernetes for runtime, and exactly one owner per resource.</li>
+  <li>Build one image per commit, tag it with the SHA, and promote the same digest through dev, staging and prod; only values differ.</li>
+  <li>Every change goes through Git, including rollbacks. A manual fix that the owning tool can't see will come back to bite you.</li>
+  <li>Deploy with <code>wait</code> and automatic rollback, then prove the right version answers with a smoke test.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#docker">Docker</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#helm-charts">Helm Charts</a> · <a href="#infrastructure-as-code">Infrastructure as Code</a> · <a href="#terraform">Terraform</a> · <a href="#ci-cd">CI/CD</a></p>
+`;
+
