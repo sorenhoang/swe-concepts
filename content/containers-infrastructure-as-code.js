@@ -1057,3 +1057,280 @@ FAIL	example.com/policy	0.171s</code></pre>
 
 <p><strong>Related:</strong> <a href="#kubernetes">Kubernetes</a> · <a href="#docker">Docker</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#ci-cd">CI/CD</a> · <a href="#infrastructure-as-code">Infrastructure as Code</a></p>
 `;
+CONTENT["infrastructure-as-code"] = `
+<p class="tldr"><strong>TL;DR</strong>: Infrastructure as Code (IaC) means you describe servers, networks, databases and clusters in text files, keep them in Git, and let a tool make reality match the files. It is a recipe instead of a cook's memory: anyone can read it, review a change to it, and get the same dish twice. The heart of every IaC tool is one loop: <em>desired state → diff (plan) → apply → actual state</em>, run again and again.</p>
+
+<h2>The problem it solves</h2>
+<p>Without IaC, infrastructure is built by hand: clicks in a cloud console, commands typed over SSH, a wiki page that was right two years ago. This is called <strong>click-ops</strong>, and it causes the same problems everywhere:</p>
+<ul>
+  <li><strong>Snowflake servers.</strong> Every machine was set up a little differently. Nobody knows which differences matter, so nobody dares to rebuild one.</li>
+  <li><strong>No review.</strong> A firewall rule opened to the whole internet goes live the moment someone clicks Save. Nobody else ever sees it.</li>
+  <li><strong>No history.</strong> "Who changed the database instance size, and why?" has no answer. There is nothing to diff and nothing to roll back to.</li>
+  <li><strong>No repeatability.</strong> Building staging "like prod" is a week of guesswork. Rebuilding prod after a disaster is worse (<a href="#disaster-recovery">disaster recovery</a>).</li>
+</ul>
+<p>IaC turns infrastructure into code, so it gets everything code already has: version control, pull requests, CI checks, blame, revert, and copies that really are copies.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="The IaC loop. Code in Git describes desired state. The tool reads the actual state from the provider APIs and from its state record, computes a plan (create, update, delete), a human or policy reviews it, and apply calls the APIs. Actual state now matches. A manual change in the console causes drift, which the next plan detects.">
+  <defs><marker id="arr-iac-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="30" y="40" width="170" height="70" rx="8"/>
+  <text x="115" y="66" text-anchor="middle" class="title">desired state</text>
+  <text x="115" y="84" text-anchor="middle" class="small">code in Git (.tf, YAML,</text>
+  <text x="115" y="98" text-anchor="middle" class="small">Go, TypeScript…)</text>
+  <rect class="box" x="300" y="40" width="180" height="70" rx="8"/>
+  <text x="390" y="66" text-anchor="middle" class="title">plan (diff)</text>
+  <text x="390" y="84" text-anchor="middle" class="small">+ create  ~ update</text>
+  <text x="390" y="98" text-anchor="middle" class="small">- delete</text>
+  <rect class="box ok" x="580" y="40" width="170" height="70" rx="8"/>
+  <text x="665" y="66" text-anchor="middle" class="title">apply</text>
+  <text x="665" y="84" text-anchor="middle" class="small">call provider APIs,</text>
+  <text x="665" y="98" text-anchor="middle" class="small">one call per change</text>
+  <path class="line" d="M200 75 H298" marker-end="url(#arr-iac-1)"/>
+  <path class="line" d="M480 75 H578" marker-end="url(#arr-iac-1)"/>
+  <text x="529" y="66" text-anchor="middle" class="small">review</text>
+  <rect class="box" x="580" y="200" width="170" height="70" rx="8"/>
+  <text x="665" y="226" text-anchor="middle" class="title">actual state</text>
+  <text x="665" y="244" text-anchor="middle" class="small">real VMs, DNS records,</text>
+  <text x="665" y="258" text-anchor="middle" class="small">buckets, clusters</text>
+  <path class="line" d="M665 110 V198" marker-end="url(#arr-iac-1)"/>
+  <rect class="box muted" x="300" y="200" width="180" height="70" rx="8"/>
+  <text x="390" y="226" text-anchor="middle" class="title">state / inventory</text>
+  <text x="390" y="244" text-anchor="middle" class="small">what the tool created</text>
+  <text x="390" y="258" text-anchor="middle" class="small">(ids, attributes, owner)</text>
+  <path class="line dashed" d="M578 235 H482" marker-end="url(#arr-iac-1)"/>
+  <text x="530" y="227" text-anchor="middle" class="small">refresh</text>
+  <path class="line" d="M390 198 V112" marker-end="url(#arr-iac-1)"/>
+  <text x="400" y="160" class="small">read actual</text>
+  <rect class="box bad" x="30" y="200" width="170" height="70" rx="8"/>
+  <text x="115" y="226" text-anchor="middle" class="title">manual change</text>
+  <text x="115" y="244" text-anchor="middle" class="small">console click, SSH,</text>
+  <text x="115" y="258" text-anchor="middle" class="small">kubectl edit</text>
+  <path class="line bad dashed" d="M115 270 V300 H665 V272" marker-end="url(#arr-iac-1)"/>
+  <text x="390" y="316" text-anchor="middle" class="small">drift: actual moves away from desired; the next plan shows it and apply puts it back</text>
+</svg>
+<figcaption>Every IaC tool is this loop. They differ in the language, where the state lives and who runs the loop.</figcaption>
+</figure>
+
+<h3>Declarative vs imperative</h3>
+<p>An <strong>imperative</strong> script lists steps: "create 2 servers, then add them to the load balancer". A <strong>declarative</strong> file describes the result: "there are 2 servers behind the load balancer". The tool works out the steps by comparing that result with what exists. The difference shows up the second time you run it.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Before and after. Left: an imperative script that creates 2 servers is run twice, for example after a CI retry, and leaves 4 servers. Right: a declarative file that says 2 servers is applied twice; the second run finds no difference and does nothing, leaving 2 servers.">
+  <defs><marker id="arr-iac-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="195" y="28" text-anchor="middle" class="title">imperative: "create 2 servers"</text>
+  <text x="585" y="28" text-anchor="middle" class="title">declarative: "2 servers exist"</text>
+  <path class="line dashed" d="M390 15 V235" style="stroke: var(--line)"/>
+  <rect class="box" x="30" y="50" width="100" height="40" rx="6"/><text x="80" y="75" text-anchor="middle">run 1</text>
+  <rect class="box" x="30" y="150" width="100" height="40" rx="6"/><text x="80" y="175" text-anchor="middle">run 2 (retry)</text>
+  <path class="line" d="M130 70 H178" marker-end="url(#arr-iac-2)"/>
+  <path class="line" d="M130 170 H178" marker-end="url(#arr-iac-2)"/>
+  <rect class="box ok" x="180" y="50" width="80" height="40" rx="6"/><text x="220" y="75" text-anchor="middle" class="small">srv-1, srv-2</text>
+  <rect class="box bad" x="180" y="140" width="190" height="60" rx="6"/><text x="275" y="165" text-anchor="middle" class="small">srv-1, srv-2, srv-3, srv-4</text><text x="275" y="182" text-anchor="middle" class="small">double the bill</text>
+  <rect class="box" x="420" y="50" width="100" height="40" rx="6"/><text x="470" y="75" text-anchor="middle">apply 1</text>
+  <rect class="box" x="420" y="150" width="100" height="40" rx="6"/><text x="470" y="175" text-anchor="middle">apply 2</text>
+  <path class="line" d="M520 70 H568" marker-end="url(#arr-iac-2)"/>
+  <path class="line" d="M520 170 H568" marker-end="url(#arr-iac-2)"/>
+  <rect class="box ok" x="570" y="50" width="180" height="40" rx="6"/><text x="660" y="68" text-anchor="middle" class="small">diff: +web-1, +web-2</text><text x="660" y="82" text-anchor="middle" class="small">→ 2 servers</text>
+  <rect class="box ok" x="570" y="140" width="180" height="60" rx="6"/><text x="660" y="165" text-anchor="middle" class="small">diff: nothing to do</text><text x="660" y="182" text-anchor="middle" class="small">→ still 2 servers</text>
+  <text x="195" y="228" text-anchor="middle" class="small">steps don't know they already ran</text>
+  <text x="585" y="228" text-anchor="middle" class="small">idempotent: f(f(x)) = f(x)</text>
+</svg>
+<figcaption>Idempotence is what makes "just run it again" safe after a timeout, a crash halfway through, or a CI retry.</figcaption>
+</figure>
+
+<h3>The core ideas</h3>
+<ul>
+  <li><strong>Desired state.</strong> The files are the source of truth. If prod and the files disagree, the files win, or you change the files.</li>
+  <li><strong>Plan, then apply.</strong> A good tool shows the diff before it acts, so a human (or a policy) can read "1 to destroy" before it happens.</li>
+  <li><strong>Idempotence.</strong> Applying the same files twice gives the same result as applying them once. The second run is a no-op.</li>
+  <li><strong>State and ownership.</strong> The tool must know which real objects it manages: to map <code>web-1</code> in the code to <code>i-0abc…</code> in the cloud, and to know what to delete when a block is removed. Terraform keeps a state file; CloudFormation keeps stacks inside AWS; Kubernetes controllers use labels and owner references. Things the tool does not own are left alone.</li>
+  <li><strong>Drift.</strong> When reality changes outside the tool (a console click, an auto-repair, another tool), actual state drifts from desired state. A plan with no apply is a drift detector.</li>
+  <li><strong>Immutable vs mutable infrastructure.</strong> Mutable: log in and patch the existing server. Immutable: never change a running server; build a new image, start new servers from it, delete the old ones. Immutable is easier to reason about, because every server is exactly what an image and a file say. Containers made it the default for apps (<a href="#docker">Docker</a>).</li>
+</ul>
+
+<h3>Who runs the loop: push vs GitOps</h3>
+<p>In a <strong>push</strong> model, a CI job runs the tool after a merge (<code>terraform apply</code>, <code>helm upgrade</code>). It needs credentials to the target, and it only reconciles when a pipeline runs. In <strong>GitOps</strong>, an agent inside the target pulls the desired state from Git and reconciles all the time. The OpenGitOps project lists four principles: desired state is <em>declarative</em>, <em>versioned and immutable</em>, <em>pulled automatically</em>, and <em>continuously reconciled</em>. Argo CD and Flux are the two common GitOps agents for Kubernetes (both are CNCF graduated projects).</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 240" role="img" aria-label="Push vs pull. Top: a developer merges to Git, a CI job holding cluster credentials runs apply against the target once per pipeline. Bottom: a developer merges to Git, and an agent running inside the target polls Git and reconciles continuously; no credentials leave the cluster, and drift is reverted between deploys.">
+  <defs><marker id="arr-iac-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="34" class="title">push</text>
+  <rect class="box" x="80" y="15" width="120" height="34" rx="6"/><text x="140" y="37" text-anchor="middle">Git merge</text>
+  <rect class="box" x="280" y="15" width="200" height="34" rx="6"/><text x="380" y="37" text-anchor="middle">CI job (has credentials)</text>
+  <rect class="box" x="580" y="15" width="170" height="34" rx="6"/><text x="665" y="37" text-anchor="middle">target (cloud, cluster)</text>
+  <path class="line" d="M200 32 H278" marker-end="url(#arr-iac-3)"/>
+  <path class="line" d="M480 32 H578" marker-end="url(#arr-iac-3)"/>
+  <text x="529" y="72" text-anchor="middle" class="small">apply once, when the pipeline runs</text>
+  <text x="20" y="144" class="title">pull</text>
+  <rect class="box" x="80" y="125" width="120" height="34" rx="6"/><text x="140" y="147" text-anchor="middle">Git merge</text>
+  <rect class="box ok" x="420" y="110" width="330" height="80" rx="8"/>
+  <text x="585" y="130" text-anchor="middle" class="small">target</text>
+  <rect class="box accent" x="440" y="140" width="150" height="34" rx="6"/><text x="515" y="162" text-anchor="middle">GitOps agent</text>
+  <rect class="box" x="620" y="140" width="110" height="34" rx="6"/><text x="675" y="162" text-anchor="middle">workloads</text>
+  <path class="line" d="M438 150 H202" marker-end="url(#arr-iac-3)"/>
+  <text x="320" y="142" text-anchor="middle" class="small">poll / webhook</text>
+  <path class="line" d="M590 157 H618" marker-end="url(#arr-iac-3)"/>
+  <text x="585" y="212" text-anchor="middle" class="small">reconciles on a timer: drift is reverted between deploys</text>
+</svg>
+<figcaption>GitOps keeps credentials inside the target and keeps reconciling between deploys. Push is simpler and fits cloud resources that have no "inside" to run an agent in.</figcaption>
+</figure>
+
+<h3>Environments, promotion, policy and tests</h3>
+<ul>
+  <li><strong>Environments.</strong> Dev, staging and prod should use the same code with different inputs (a variables file, a values file, an overlay), never three copies. A change is <em>promoted</em>: merged and applied to dev, then the same commit to staging, then to prod.</li>
+  <li><strong>Policy as code.</strong> Rules like "no public buckets" or "every resource has an owner tag" are written as code and checked against the plan in CI. Examples: Open Policy Agent (Rego) with Conftest, HashiCorp Sentinel in HCP Terraform / Terraform Enterprise, and Kyverno for Kubernetes.</li>
+  <li><strong>Testing levels</strong>, cheapest first: format and validate (syntax, types), lint (tflint and similar), static security scans, plan review (read the diff, run policies on it), and integration tests that create real resources in a sandbox account and destroy them (<code>terraform test</code>, Terratest).</li>
+</ul>
+
+<h3>Tools</h3>
+<table>
+  <tr><th>Tool</th><th>Language</th><th>Declarative?</th><th>State</th><th>Scope</th></tr>
+  <tr><td><strong><a href="#terraform">Terraform</a></strong></td><td>HCL</td><td>Yes</td><td>State file (local or remote backend)</td><td>Any API with a provider: clouds, DNS, SaaS, Kubernetes</td></tr>
+  <tr><td><strong>OpenTofu</strong></td><td>HCL</td><td>Yes</td><td>State file, same format family</td><td>Open-source fork of Terraform under the Linux Foundation</td></tr>
+  <tr><td><strong>Pulumi</strong></td><td>Go, TypeScript, Python, C#, Java, YAML</td><td>Yes: code builds a desired graph, the engine diffs it</td><td>Pulumi Cloud or a self-managed backend (e.g. a bucket)</td><td>Multi-cloud, like Terraform</td></tr>
+  <tr><td><strong>CloudFormation</strong></td><td>JSON / YAML templates</td><td>Yes</td><td>Kept by AWS as a "stack"</td><td>AWS only</td></tr>
+  <tr><td><strong>AWS CDK</strong></td><td>TypeScript, Python, Java, C#, Go</td><td>Code that generates a declarative template</td><td>Synthesizes to CloudFormation, so AWS keeps it</td><td>AWS only</td></tr>
+  <tr><td><strong>Crossplane</strong></td><td>Kubernetes YAML (custom resources)</td><td>Yes, continuously reconciled</td><td>The Kubernetes API (etcd)</td><td>Cloud resources managed by controllers in a cluster</td></tr>
+  <tr><td><strong>Ansible</strong></td><td>YAML playbooks</td><td>Mostly procedural: ordered tasks, each module tries to be idempotent</td><td>None: it checks the hosts on each run</td><td>Configuring machines over SSH; can call cloud APIs too</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>The loop is small enough to write in Go. Desired state is a map of names to specs; the "cloud" is a fake API with a call counter. <code>Plan</code> is a pure diff; <code>Apply</code> does one API call per change. Notice the ownership check: <code>Plan</code> only deletes what it created.</p>
+<pre><code>// Spec is what we want a resource to look like.
+type Spec struct {
+	Size  string
+	Image string
+}
+
+// Resource is what the (fake) cloud API reports.
+type Resource struct {
+	Spec
+	ManagedBy string // ownership tag; real tools use a state file for this
+}
+
+// Change is one step of a plan, like a line in "terraform plan".
+type Change struct {
+	Op   string // "create", "update", "delete"
+	Name string
+	From Spec
+	To   Spec
+}
+
+// Plan compares desired with actual and returns the steps that close the gap.
+// It is pure: it reads, it never changes anything.
+func Plan(desired map[string]Spec, actual map[string]Resource) []Change {
+	var plan []Change
+	for _, name := range slices.Sorted(maps.Keys(desired)) {
+		want := desired[name]
+		got, ok := actual[name]
+		switch {
+		case !ok:
+			plan = append(plan, Change{Op: "create", Name: name, To: want})
+		case got.Spec != want:
+			plan = append(plan, Change{Op: "update", Name: name, From: got.Spec, To: want})
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(actual)) {
+		_, wanted := desired[name]
+		if !wanted &amp;&amp; actual[name].ManagedBy == "iac" { // never touch what we don't own
+			plan = append(plan, Change{Op: "delete", Name: name, From: actual[name].Spec})
+		}
+	}
+	return plan
+}
+
+// Apply executes a plan against the cloud, one API call per change.
+func Apply(c *Cloud, plan []Change) {
+	for _, ch := range plan {
+		c.Calls++
+		switch ch.Op {
+		case "create", "update":
+			c.Resources[ch.Name] = Resource{Spec: ch.To, ManagedBy: "iac"}
+		case "delete":
+			delete(c.Resources, ch.Name)
+		}
+	}
+}</code></pre>
+<p><strong>1. First apply on an empty account, then run it again and again.</strong> The first run creates three resources with three API calls. Later runs compute an empty plan and make zero calls: that is idempotence.</p>
+<pre><code>func Example_idempotent() {
+	cloud := &amp;Cloud{Resources: map[string]Resource{}}
+	for run := 1; run &lt;= 3; run++ {
+		Apply(cloud, Plan(desired, cloud.Resources))
+		fmt.Printf("run %d: resources=%d api calls=%d&#92;n", run, len(cloud.Resources), cloud.Calls)
+	}
+	Print(Plan(desired, cloud.Resources))
+}</code></pre>
+<pre><code>// Output of Example_firstApply:
+  + db     {large pg:17}
+  + web-1  {small app:1.4}
+  + web-2  {small app:1.4}
+Plan: 3 to add, 0 to change, 0 to destroy.
+resources: 3 api calls: 3
+// Output of Example_idempotent:
+run 1: resources=3 api calls=3
+run 2: resources=3 api calls=3
+run 3: resources=3 api calls=3
+No changes. Actual state matches desired state.</code></pre>
+<p><strong>2. Drift.</strong> Someone resizes <code>web-1</code> by hand, deletes <code>web-2</code>, and starts a <code>debug-vm</code> from the console. A plan shows exactly what moved. The <code>debug-vm</code> is not in the plan: it is tagged as owned by the console, and a tool must never delete what it does not own. (Finding unmanaged resources is a separate job, often for a cloud inventory or a policy scanner.)</p>
+<pre><code>func Example_drift() {
+	cloud := &amp;Cloud{Resources: map[string]Resource{}}
+	Apply(cloud, Plan(desired, cloud.Resources))
+
+	// 14:10, someone "fixes" production by hand in the console:
+	cloud.Resources["web-1"] = Resource{Spec{Size: "xlarge", Image: "app:1.4"}, "iac"}
+	delete(cloud.Resources, "web-2")
+	cloud.Resources["debug-vm"] = Resource{Spec{Size: "small", Image: "ubuntu"}, "console"}
+
+	Print(Plan(desired, cloud.Resources)) // drift detection = a plan with no apply
+}</code></pre>
+<pre><code>  ~ web-1  {xlarge app:1.4} -&gt; {small app:1.4}
+  + web-2  {small app:1.4}
+Plan: 1 to add, 1 to change, 0 to destroy.</code></pre>
+<p><strong>3. Changing the code.</strong> Deleting a block from the desired state deletes the real resource on the next apply; bumping a field updates it in place.</p>
+<pre><code>// delete(desired, "web-2"); desired["db"] = Spec{"large", "pg:18"}
+  ~ db     {large pg:17} -&gt; {large pg:18}
+  - web-2  {small app:1.4}
+Plan: 0 to add, 1 to change, 1 to destroy.</code></pre>
+<p><strong>4. The imperative version run twice.</strong> A CI job ran a "create 2 servers" script, timed out on the response, and was retried:</p>
+<pre><code>// CreateServers is the imperative version: "run this command to make 2 servers".
+// It says what to DO, not what should EXIST, so it can't tell it already ran.
+func CreateServers(c *Cloud, n int, spec Spec) {
+	for range n {
+		c.Calls++
+		name := fmt.Sprintf("srv-%d", len(c.Resources)+1)
+		c.Resources[name] = Resource{Spec: spec, ManagedBy: "script"}
+	}
+}
+
+func Example_imperativeTwice() {
+	cloud := &amp;Cloud{Resources: map[string]Resource{}}
+	CreateServers(cloud, 2, Spec{Size: "small", Image: "app:1.4"})
+	CreateServers(cloud, 2, Spec{Size: "small", Image: "app:1.4"}) // CI job retried
+	fmt.Println(slices.Sorted(maps.Keys(cloud.Resources)), "api calls:", cloud.Calls)
+}</code></pre>
+<pre><code>[srv-1 srv-2 srv-3 srv-4] api calls: 4</code></pre>
+<p>All outputs are pinned <code>// Output:</code> blocks in <code>Example</code> tests, so they are checked on every <code>go test</code>. Real tools add what this toy skips: a dependency graph so things are created in the right order, parallel API calls, and partial failure handling, which is why state is saved after every change.</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A team runs 12 API pods. At 14:10 during an incident, an engineer runs <code>kubectl scale --replicas=20</code> on prod to absorb load. Nobody updates Git. At 16:00 an unrelated merge triggers the pipeline, the apply sets replicas back to the declared 12, and the incident comes back during the evening peak. With GitOps and self-heal on, it would have been reverted within minutes instead, which is clearer but just as surprising. The fix is process, not tooling: in an incident, change the code (a one-line PR with a fast-path review), or pause reconciliation explicitly and write down that you did.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Manual changes "just this once".</strong> Every hand edit is drift that the next apply will silently undo, or that blocks the next apply. Make the code path fast enough that people use it during incidents, and run a scheduled plan to detect drift.</li>
+  <li><strong>State as a single point of failure.</strong> If the state is lost or corrupted, the tool no longer knows what it owns. Keep it in a remote, versioned, locked backend; never edit it by hand; back it up (<a href="#backups">backups</a>).</li>
+  <li><strong>Giant monolithic stacks.</strong> One stack for network, database and 40 services means slow plans, a huge blast radius and everyone blocked on one lock. Split by lifecycle and owner: network, data, cluster, apps.</li>
+  <li><strong>Copy-paste environments.</strong> Three copied folders for dev, staging and prod drift apart within months. Use one module with per-environment inputs, and promote the same commit.</li>
+  <li><strong>Secrets in code.</strong> A database password in a <code>.tf</code> or values file is in Git history forever. Reference a secrets manager instead (<a href="#secrets-management">secrets management</a>), and remember the state may still hold the value.</li>
+  <li><strong>Two tools owning one resource.</strong> Terraform sets replicas, the HPA sets replicas: they fight forever. Give each field exactly one owner, and tell the other tool to ignore it.</li>
+  <li><strong>Applying without reading the plan.</strong> "1 to destroy" on a database is one line in a long plan. Make destroys fail CI unless someone approves them (the <a href="#terraform">Terraform</a> page has a Go guard for that).</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>IaC = infrastructure described in files, reviewed in Git, and made real by a tool that runs desired → plan → apply.</li>
+  <li>Declarative + idempotent means "run it again" is always safe; imperative scripts double things on retry.</li>
+  <li>The tool must track what it owns (state); a plan without apply is your drift detector.</li>
+  <li>Keep stacks small, environments as one module with different inputs, secrets out of code, and every field owned by exactly one tool.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#terraform">Terraform</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#helm-charts">Helm Charts</a> · <a href="#ci-cd">CI/CD</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-infrastructure-stack">Real-World Infrastructure Stack</a></p>
+`;
+
