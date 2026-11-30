@@ -318,3 +318,326 @@ $ docker logs swe-A-shellform
 
 <p><strong>Related:</strong> <a href="#kubernetes">Kubernetes</a> · <a href="#build-caching">Build Caching</a> · <a href="#health-checks">Health Checks</a> · <a href="#garbage-collection">Garbage Collection</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#ci-cd">CI/CD</a></p>
 `;
+CONTENT["kubernetes"] = `
+<p class="tldr"><strong>TL;DR</strong>: Kubernetes runs containers across a fleet of machines. You write down what you want (3 replicas of image v2, 64 MiB each, reachable as <code>web</code>), and controllers keep comparing it with reality and fixing the difference. A thermostat for your deployment, not a script.</p>
+
+<h2>The problem it solves</h2>
+<p>A <a href="#docker">Docker</a> image makes one process portable. Production needs more: place it on a machine with room, restart it when it crashes, replace it when the machine dies, run 4 copies then 12, roll out versions without downtime, give the copies one stable address, hand them config.</p>
+<p>Scripts and SSH work for 3 machines. At 50 machines and 200 services, nobody knows what runs where, and a dead machine is a 3 a.m. page. Kubernetes turns all of that into one API with one model: <strong>declare desired state, let controllers converge to it</strong>.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 380" role="img" aria-label="Kubernetes architecture: kubectl talks to the API server; scheduler, controller manager and etcd sit behind it; kubelets on two nodes watch it and run pods.">
+  <defs><marker id="arr-k8s-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="300" y="12" width="240" height="40" rx="8"/><text x="420" y="37" text-anchor="middle">kubectl apply / CI / Argo CD</text>
+  <rect class="box muted" x="30" y="66" width="720" height="134" rx="10"/>
+  <text x="740" y="86" text-anchor="end" class="title">control plane</text>
+  <rect class="box" x="50" y="84" width="220" height="44" rx="6"/><text x="160" y="102" text-anchor="middle">kube-scheduler</text><text x="160" y="119" text-anchor="middle" class="small">picks a node for each new pod</text>
+  <rect class="box" x="50" y="142" width="220" height="50" rx="6"/><text x="160" y="161" text-anchor="middle">kube-controller-manager</text><text x="160" y="179" text-anchor="middle" class="small">Deployment, ReplicaSet, Job … loops</text>
+  <rect class="box accent" x="330" y="104" width="180" height="62" rx="8"/><text x="420" y="129" text-anchor="middle" class="title">kube-apiserver</text><text x="420" y="148" text-anchor="middle" class="small">auth · validate · store · watch</text>
+  <rect class="box" x="570" y="110" width="160" height="50" rx="6"/><text x="650" y="131" text-anchor="middle">etcd</text><text x="650" y="148" text-anchor="middle" class="small">the only database</text>
+  <path class="line" d="M420 52 V102" marker-end="url(#arr-k8s-1)"/>
+  <path class="line" d="M510 135 H568" marker-end="url(#arr-k8s-1)"/>
+  <path class="line" d="M270 106 L328 122" marker-start="url(#arr-k8s-1)" marker-end="url(#arr-k8s-1)"/>
+  <path class="line" d="M270 167 L328 150" marker-start="url(#arr-k8s-1)" marker-end="url(#arr-k8s-1)"/>
+  <path class="line dashed" d="M420 166 V222 H200 V238" marker-end="url(#arr-k8s-1)"/>
+  <path class="line dashed" d="M420 222 H580 V238" marker-end="url(#arr-k8s-1)"/>
+  <text x="300" y="216" text-anchor="middle" class="small">watch: pods bound to my node</text>
+  <text x="510" y="216" text-anchor="middle" class="small">report pod status</text>
+  <rect class="box muted" x="30" y="240" width="340" height="120" rx="10"/>
+  <text x="44" y="260" class="title">node 1</text>
+  <rect class="box" x="44" y="272" width="150" height="40" rx="6"/><text x="119" y="289" text-anchor="middle">kubelet</text><text x="119" y="304" text-anchor="middle" class="small">runs pods via the CRI</text>
+  <rect class="box" x="208" y="272" width="148" height="40" rx="6"/><text x="282" y="289" text-anchor="middle">kube-proxy</text><text x="282" y="304" text-anchor="middle" class="small">Service → pod rules</text>
+  <rect class="box ok" x="44" y="322" width="96" height="28" rx="6"/><text x="92" y="340" text-anchor="middle" class="small">pod</text>
+  <rect class="box ok" x="150" y="322" width="96" height="28" rx="6"/><text x="198" y="340" text-anchor="middle" class="small">pod</text>
+  <rect class="box ok" x="256" y="322" width="96" height="28" rx="6"/><text x="304" y="340" text-anchor="middle" class="small">pod</text>
+
+  <rect class="box muted" x="410" y="240" width="340" height="120" rx="10"/>
+  <text x="424" y="260" class="title">node 2</text>
+  <rect class="box" x="424" y="272" width="150" height="40" rx="6"/><text x="499" y="289" text-anchor="middle">kubelet</text><text x="499" y="304" text-anchor="middle" class="small">runs pods via the CRI</text>
+  <rect class="box" x="588" y="272" width="148" height="40" rx="6"/><text x="662" y="289" text-anchor="middle">kube-proxy</text><text x="662" y="304" text-anchor="middle" class="small">Service → pod rules</text>
+  <rect class="box ok" x="424" y="322" width="96" height="28" rx="6"/><text x="472" y="340" text-anchor="middle" class="small">pod</text>
+  <rect class="box ok" x="530" y="322" width="96" height="28" rx="6"/><text x="578" y="340" text-anchor="middle" class="small">pod</text>
+
+  <text x="390" y="376" text-anchor="middle" class="small">Components only talk to the API server; only the API server talks to etcd.</text>
+</svg>
+<figcaption>The control plane stores and decides; nodes run the containers. Managed services (EKS, GKE, AKS) run the control plane for you.</figcaption>
+</figure>
+<p><strong>kube-apiserver</strong> authenticates, validates, stores objects in <strong>etcd</strong> (a Raft-replicated key-value store, see <a href="#leader-election">leader election</a>; back it up) and lets clients <em>watch</em> for changes. The <strong>scheduler</strong> picks a node where a new pod's <em>requests</em> fit and writes <code>nodeName</code>. The <strong>controller manager</strong> runs the built-in loops (Deployment, ReplicaSet, Job, EndpointSlice …). On each node the <strong>kubelet</strong> starts containers through the runtime (containerd, CRI-O), runs probes and reports status, and <strong>kube-proxy</strong> turns Services into packet-rewrite rules (iptables, or nftables, GA since 1.33; some network plugins such as Cilium replace it with eBPF).</p>
+<p>On <code>kubectl apply</code> of a Deployment: the API server stores it; the Deployment controller creates a ReplicaSet; the ReplicaSet controller creates 2 pods; the scheduler binds each to a node; that node's kubelet starts the containers and marks the pod Ready once its readiness probe passes; the EndpointSlice controller puts the pod's IP behind the Service. No component called another: each reacted to a change it watched.</p>
+
+<h3>Desired state and the reconciliation loop</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Reconciliation loop: desired, actual, diff, act. A Deployment owns a ReplicaSet that replaces a deleted pod.">
+  <defs><marker id="arr-k8s-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="30" y="40" width="180" height="60" rx="8"/><text x="120" y="64" text-anchor="middle" class="title">1. desired</text><text x="120" y="84" text-anchor="middle" class="small">spec: replicas 3</text>
+  <rect class="box" x="250" y="40" width="180" height="60" rx="8"/><text x="340" y="64" text-anchor="middle" class="title">2. actual</text><text x="340" y="84" text-anchor="middle" class="small">2 pods match the selector</text>
+  <rect class="box bad" x="250" y="180" width="180" height="60" rx="8"/><text x="340" y="204" text-anchor="middle" class="title">3. diff</text><text x="340" y="224" text-anchor="middle" class="small">want 3, have 2</text>
+  <rect class="box ok" x="30" y="180" width="180" height="60" rx="8"/><text x="120" y="204" text-anchor="middle" class="title">4. act</text><text x="120" y="224" text-anchor="middle" class="small">create 1 pod via the API</text>
+  <path class="line" d="M210 70 H248" marker-end="url(#arr-k8s-2)"/>
+  <path class="line" d="M340 100 V178" marker-end="url(#arr-k8s-2)"/>
+  <path class="line" d="M250 210 H212" marker-end="url(#arr-k8s-2)"/>
+  <path class="line" d="M120 180 V102" marker-end="url(#arr-k8s-2)"/>
+  <text x="230" y="136" text-anchor="middle" class="small">repeat on every</text><text x="230" y="151" text-anchor="middle" class="small">watch event + resync</text>
+  <path class="line dashed" d="M455 20 V280" style="stroke: var(--line)"/>
+  <rect class="box accent" x="490" y="20" width="250" height="44" rx="8"/><text x="615" y="39" text-anchor="middle" class="title">Deployment web</text><text x="615" y="55" text-anchor="middle" class="small">replicas: 3 · pod template v2</text>
+  <rect class="box" x="490" y="96" width="250" height="44" rx="8"/><text x="615" y="115" text-anchor="middle">ReplicaSet web-76857d66fc</text><text x="615" y="131" text-anchor="middle" class="small">one per template version</text>
+  <path class="line" d="M615 64 V94" marker-end="url(#arr-k8s-2)"/>
+  <path class="line" d="M530 140 V170" marker-end="url(#arr-k8s-2)"/><path class="line" d="M615 140 V170" marker-end="url(#arr-k8s-2)"/><path class="line" d="M700 140 V170" marker-end="url(#arr-k8s-2)"/>
+  <rect class="box ok" x="495" y="172" width="70" height="40" rx="6"/><text x="530" y="197" text-anchor="middle" class="small">pod</text>
+  <rect class="box bad" x="580" y="172" width="70" height="40" rx="6"/><text x="615" y="197" text-anchor="middle" class="small">deleted</text>
+  <rect class="box ok" x="665" y="172" width="70" height="40" rx="6"/><text x="700" y="197" text-anchor="middle" class="small">pod</text>
+  <rect class="box ok" x="580" y="238" width="70" height="32" rx="6"/><text x="615" y="259" text-anchor="middle" class="small">new pod</text>
+  <path class="line ok dashed" d="M615 212 V236" marker-end="url(#arr-k8s-2)"/>
+  <text x="615" y="292" text-anchor="middle" class="small">ReplicaSet controller: 2 ≠ 3 → create one</text>
+</svg>
+<figcaption>Every controller runs the same loop. You change the spec; controllers move the world toward it, and keep moving it back when something breaks.</figcaption>
+</figure>
+<p>Every object has a <code>spec</code> (what you want) and a <code>status</code> (what is, written by controllers). Controllers are level-based: they act on the current difference, not on which event happened. So a lost event is harmless, and one loop handles "scaled to 3", "node died" and "pod deleted".</p>
+<p>Objects are linked by <strong>labels and selectors</strong>, not by names. The ReplicaSet owns pods whose labels match <code>app=web</code>; the Service sends traffic to Ready pods with <code>app=web</code>. A typo in a label means a Service with no endpoints and no error message.</p>
+
+<h3>Core objects</h3>
+<table>
+  <tr><th>Object</th><th>What it is</th><th>Use it for</th></tr>
+  <tr><td><strong>Pod</strong></td><td>One or more containers sharing a network namespace (one IP) and volumes; the unit of scheduling</td><td>Almost never created directly: a controller creates them</td></tr>
+  <tr><td><strong>ReplicaSet</strong></td><td>Keeps N pods matching a selector running</td><td>Managed by a Deployment; one per pod-template version</td></tr>
+  <tr><td><strong>Deployment</strong></td><td>Manages ReplicaSets for rolling updates and rollbacks of stateless pods</td><td>Web services, APIs, workers (<a href="#rolling-deployments">rolling deployments</a>)</td></tr>
+  <tr><td><strong>StatefulSet / DaemonSet</strong></td><td>Stable names and per-pod volumes / one pod per node</td><td>Databases, brokers / log and metrics agents</td></tr>
+  <tr><td><strong>Job / CronJob</strong></td><td>Run pods to completion, with retries / on a schedule</td><td>Migrations, batch work (<a href="#cron-jobs">cron jobs</a>)</td></tr>
+  <tr><td><strong>Service</strong></td><td>Stable virtual IP and DNS name in front of a set of pods</td><td>In-cluster calls (<a href="#service-discovery">service discovery</a>)</td></tr>
+  <tr><td><strong>Ingress / Gateway API</strong></td><td>HTTP routing from outside to Services. The Ingress API is frozen; Gateway API (GA since v1.0, 2023) is its successor</td><td>Host and path routing, TLS (<a href="#reverse-proxies">reverse proxies</a>)</td></tr>
+  <tr><td><strong>ConfigMap / Secret</strong></td><td>Key-value config injected as env vars or files. Secret values are only base64-encoded</td><td>Config; credentials (<a href="#secrets-management">secrets management</a>)</td></tr>
+  <tr><td><strong>Namespace</strong></td><td>A name scope for objects, with its own quotas and access rules</td><td>Teams, apps, environments in one cluster. Not a security boundary on its own</td></tr>
+</table>
+<p><strong>Service types.</strong> <code>ClusterIP</code> (default): in-cluster only. <code>NodePort</code>: plus a port (30000–32767) on every node. <code>LoadBalancer</code>: plus a cloud load balancer (<a href="#load-balancing">load balancing</a>). <code>ExternalName</code>: a DNS CNAME. <em>Headless</em> (<code>clusterIP: None</code>): DNS returns the pod IPs.</p>
+
+<h3>How a request reaches a pod</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 310" role="img" aria-label="Request path: DNS gives the ClusterIP; node rules rewrite it to one Ready pod IP from the EndpointSlice.">
+  <defs><marker id="arr-k8s-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="20" width="150" height="50" rx="8"/><text x="95" y="41" text-anchor="middle">CoreDNS</text><text x="95" y="59" text-anchor="middle" class="small">→ 10.96.19.192</text>
+  <rect class="box" x="20" y="130" width="150" height="60" rx="8"/><text x="95" y="155" text-anchor="middle" class="title">client pod</text><text x="95" y="174" text-anchor="middle" class="small">GET http://web.shop</text>
+  <path class="line dashed" d="M95 128 V72" marker-end="url(#arr-k8s-3)"/><text x="103" y="104" class="small">1. DNS</text>
+  <rect class="box accent" x="210" y="130" width="170" height="60" rx="8"/><text x="295" y="152" text-anchor="middle" class="title">Service web</text><text x="295" y="170" text-anchor="middle" class="small">ClusterIP 10.96.19.192:80</text><text x="295" y="210" text-anchor="middle" class="small">virtual IP: nothing listens</text>
+  <path class="line" d="M170 160 H208" marker-end="url(#arr-k8s-3)"/><text x="190" y="150" text-anchor="middle" class="small">2. TCP</text>
+  <rect class="box" x="420" y="130" width="160" height="60" rx="8"/><text x="500" y="152" text-anchor="middle">node rules</text><text x="500" y="170" text-anchor="middle" class="small">iptables / nftables DNAT</text>
+  <path class="line" d="M380 160 H418" marker-end="url(#arr-k8s-3)"/>
+  <rect class="box ok" x="620" y="50" width="140" height="40" rx="6"/><text x="690" y="75" text-anchor="middle" class="small">10.244.0.5:8080</text>
+  <rect class="box ok" x="620" y="140" width="140" height="40" rx="6"/><text x="690" y="165" text-anchor="middle" class="small">10.244.0.6:8080</text>
+  <rect class="box bad" x="620" y="230" width="140" height="40" rx="6"/><text x="690" y="248" text-anchor="middle" class="small">10.244.0.9 (not Ready)</text><text x="690" y="262" text-anchor="middle" class="small">left out</text>
+  <path class="line" d="M580 150 L618 72" marker-end="url(#arr-k8s-3)"/>
+  <path class="line" d="M580 160 H618" marker-end="url(#arr-k8s-3)"/>
+  <text x="588" y="112" text-anchor="end" class="small">3. pick one</text>
+  <rect class="box" x="420" y="240" width="160" height="50" rx="8"/><text x="500" y="261" text-anchor="middle">EndpointSlice</text><text x="500" y="278" text-anchor="middle" class="small">Ready pods, app=web</text>
+  <path class="line dashed" d="M500 238 V192" marker-end="url(#arr-k8s-3)"/><text x="508" y="222" class="small">kube-proxy watches</text>
+</svg>
+<figcaption>The Service is a stable name and IP; the EndpointSlice is the changing list of Ready pods behind it. Readiness decides who gets traffic.</figcaption>
+</figure>
+<p>No process listens on the ClusterIP. kube-proxy programs rules on every node that rewrite packets for <code>10.96.19.192:80</code> to one pod's <code>IP:8080</code>, chosen per connection. Two consequences: long-lived connections (gRPC, HTTP/2) stick to one pod and don't rebalance when you scale out (use client-side balancing over a headless Service, or a max connection age); and a pod that is not Ready is removed from the slice, which is why readiness matters (<a href="#liveness-readiness-probes">liveness &amp; readiness probes</a>).</p>
+
+<h3>Requests, limits and QoS</h3>
+<ul>
+  <li><strong>Requests</strong> are a reservation. The scheduler only places a pod where the sum of requests fits. CPU requests also set the pod's share when the node is busy. HPA utilization is a percentage of the request (<a href="#autoscaling">autoscaling</a>).</li>
+  <li><strong>Limits</strong> are enforced by the kernel through cgroups. Over the CPU limit, the container is <em>throttled</em> (slower, not killed). Over the memory limit, the kernel OOM-kills it: <code>OOMKilled</code>, exit code 137 (128 + SIGKILL's 9). If you set only a limit, the request defaults to it.</li>
+</ul>
+<p><strong>QoS classes</strong> decide who is evicted first when a node runs short of memory: <strong>BestEffort</strong> (no requests or limits) first, then <strong>Burstable</strong> (some set, roughly by how far over its requests), and <strong>Guaranteed</strong> (every container's CPU and memory requests equal its limits) last.</p>
+<p>For Go, set <code>GOMEMLIMIT</code> a bit below the memory limit (around 90%) so the GC works harder before the kernel kills the process (<a href="#garbage-collection">garbage collection</a>).</p>
+
+<h2>Example</h2>
+<p>A small Go service in the style of the <a href="#docker">Docker</a> page: it answers with its pod name and version, and drains on SIGTERM, which the kubelet sends when a pod is deleted. Not shown: an optional <code>ALLOC_MB</code> env var that allocates memory at startup, used for the OOM demo.</p>
+<pre><code>func main() {
+	…
+	host, _ := os.Hostname() // the pod name
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hello from %s (version %s)&#92;n", host, version)
+	})
+	srv := &amp;http.Server{Addr: ":8080", Handler: mux}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	go func() {
+		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+	log.Printf("listening on :8080 version=%s", version)
+
+	&lt;-ctx.Done() // kubelet sends SIGTERM when the pod is deleted
+	log.Print("SIGTERM: draining")
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdown); err != nil {
+		log.Print(err)
+	}
+	log.Print("bye")
+}</code></pre>
+<p>It's built into a distroless image twice, as <code>swe-b/app:v1</code> and <code>v2</code> (<code>-ldflags "-X main.version=…"</code>), and loaded into a local kind cluster (Kubernetes 1.37 in Docker). The manifest: a namespace, a Deployment and a Service.</p>
+<pre><code>apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web            # must match the pod template labels
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: swe-b/app:v1   # pinned tag, never :latest
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:            # what the scheduler reserves
+              cpu: 50m
+              memory: 32Mi
+            limits:              # what the kernel enforces
+              memory: 64Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  selector:
+    app: web               # traffic goes to Ready pods with this label
+  ports:
+    - port: 80
+      targetPort: 8080</code></pre>
+<p>All outputs below are from one real laptop run (ids, IPs and ages will differ).</p>
+<p><strong>1. Apply, and look at the chain</strong> Deployment → ReplicaSet → pods, plus the Service and its EndpointSlice:</p>
+<pre><code>$ kind load docker-image swe-b/app:v1 swe-b/app:v2 --name swe-b
+$ kubectl apply -f app.yaml
+namespace/shop created
+deployment.apps/web created
+service/web created
+$ kubectl -n shop get deploy,rs,pods,svc      (columns trimmed)
+NAME                  READY   UP-TO-DATE   AVAILABLE   IMAGES
+deployment.apps/web   2/2     2            2           swe-b/app:v1
+
+NAME                             DESIRED   CURRENT   READY
+replicaset.apps/web-79758d8f8b   2         2         2
+
+NAME                       READY   STATUS    RESTARTS   IP
+pod/web-79758d8f8b-9gflj   1/1     Running   0          10.244.0.6
+pod/web-79758d8f8b-tmpqm   1/1     Running   0          10.244.0.5
+
+NAME          TYPE        CLUSTER-IP     PORT(S)   SELECTOR
+service/web   ClusterIP   10.96.19.192   80/TCP    app=web
+$ kubectl -n shop get endpointslices
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+web-x4whp   IPv4          8080    10.244.0.6,10.244.0.5   7s</code></pre>
+<p><strong>2. Self-healing and scaling.</strong> Delete a pod: the ReplicaSet sees 1 of 2 and creates a new one (4 s old). Then change the desired count:</p>
+<pre><code>$ kubectl -n shop delete pod/web-79758d8f8b-9gflj
+pod "web-79758d8f8b-9gflj" deleted from shop namespace
+$ kubectl -n shop get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-79758d8f8b-tmpqm   1/1     Running   0          11s
+web-79758d8f8b-wmz7z   1/1     Running   0          4s
+$ kubectl -n shop scale deploy/web --replicas=4
+deployment.apps/web scaled
+$ kubectl -n shop get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    4/4     4            4           12s</code></pre>
+<p><strong>3. Rolling update to v2.</strong> A new pod template means a new ReplicaSet. The Deployment scales it up and the old one down within <code>maxSurge</code>/<code>maxUnavailable</code> (both default to 25%: with 4 replicas, at most 5 pods and at least 3 available). The old ReplicaSet stays at 0 for <code>kubectl rollout undo</code> (<a href="#rollbacks">rollbacks</a>).</p>
+<pre><code>$ kubectl -n shop set image deploy/web web=swe-b/app:v2
+deployment.apps/web image updated
+$ kubectl -n shop rollout status deploy/web     # repeated lines removed
+Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 3 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "web" rollout to finish: 3 of 4 updated replicas are available...
+deployment "web" successfully rolled out
+$ kubectl -n shop get rs
+NAME             DESIRED   CURRENT   READY   AGE
+web-76857d66fc   4         4         4       1s
+web-79758d8f8b   0         0         0       18s</code></pre>
+<p><strong>4. Calling the Service by DNS name</strong> from another pod. Each <code>wget</code> is a new connection, so it lands on a pod chosen by the node's rules: here 4 of 6 hit the same pod, because the choice is random per connection, not round-robin.</p>
+<pre><code>$ kubectl -n shop run client --rm -i --restart=Never --image=busybox:1.37 &#92;
+    -- sh -c 'for i in 1 2 3 4 5 6; do wget -qO- http://web.shop.svc.cluster.local; done'
+hello from web-76857d66fc-x5sqr (version v2)
+hello from web-76857d66fc-6j77m (version v2)
+hello from web-76857d66fc-x5sqr (version v2)
+hello from web-76857d66fc-x5sqr (version v2)
+hello from web-76857d66fc-wvmtb (version v2)
+hello from web-76857d66fc-x5sqr (version v2)</code></pre>
+<p><strong>5. Graceful shutdown.</strong> On delete, the pod is removed from the endpoints and the kubelet sends SIGTERM; the process has <code>terminationGracePeriodSeconds</code> (default 30 s) before SIGKILL:</p>
+<pre><code>$ kubectl -n shop logs -f &lt;pod&gt; &amp;  kubectl -n shop delete &lt;pod&gt;
+2026/11/30 11:12:02 listening on :8080 version=v2
+2026/11/30 11:16:42 SIGTERM: draining
+2026/11/30 11:16:42 bye</code></pre>
+<p>Endpoint removal and SIGTERM happen in parallel, so requests can still arrive after SIGTERM. A short <code>preStop</code> sleep lets every node's rules catch up first.</p>
+<p><strong>6. OOMKilled.</strong> A bare pod with the same image, <code>ALLOC_MB=100</code> and only <code>limits.memory: 32Mi</code>:</p>
+<pre><code>$ kubectl -n shop get pod hungry
+NAME     READY   STATUS      RESTARTS      AGE
+hungry   0/1     OOMKilled   2 (24s ago)   25s
+$ kubectl -n shop describe pod hungry
+…
+    State:          Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+…
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+…
+    Restart Count:  2
+    Limits:
+      memory:  32Mi
+    Requests:
+      memory:  32Mi
+…
+QoS Class:                   Burstable
+…
+$ kubectl -n shop get pod hungry -o jsonpath='{.status.containerStatuses[0].state}'   # a minute later
+{"waiting":{"message":"back-off 2m40s restarting failed container=app pod=hungry_shop(…)","reason":"CrashLoopBackOff"}}</code></pre>
+<p>Exit code 137, reason <code>OOMKilled</code>: the kernel killed it, so the app logged nothing. The request was copied from the limit, yet QoS is <strong>Burstable</strong>, because no CPU was set. The kubelet restarts it with exponential back-off (10 s, 20 s, 40 s …, capped at 5 minutes, reset after 10 minutes of clean running); "2m40s" is the fifth delay, 10 s × 2⁴. That waiting state is <code>CrashLoopBackOff</code>: a symptom. The cause is in <code>Last State</code> and <code>kubectl logs --previous</code>.</p>
+<p><strong>7. Secrets are base64, not encryption:</strong></p>
+<pre><code>$ kubectl -n shop create secret generic db --from-literal=password=hunter2
+secret/db created
+$ kubectl -n shop get secret db -o jsonpath='{.data.password}'
+aHVudGVyMg==
+$ kubectl -n shop get secret db -o jsonpath='{.data.password}' | base64 -d
+hunter2</code></pre>
+<p><strong>Real-world scenario (hypothetical).</strong> A checkout service runs 6 pods with no requests or limits (BestEffort). A batch job lands on the same nodes, memory runs low, and the kubelet evicts BestEffort pods first: 4 of 6 checkout pods go at once, at peak. Fix: requests from real usage (a week's p95), a memory limit with <code>GOMEMLIMIT</code> at 90% of it, and the batch job in its own namespace with a ResourceQuota.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>No requests or limits.</strong> The scheduler packs blind, the HPA can't compute CPU utilization, and the pods are evicted first. Set requests everywhere and a memory limit; be careful with CPU limits, which throttle even when the node has idle CPU.</li>
+  <li><strong>Thinking Secrets are secret.</strong> Base64 is an encoding (step 7): anyone who can read Secrets in the namespace has the password, and committed Secret YAML puts it in Git. Use RBAC, encryption at rest for etcd, or an external store (<a href="#secrets-management">secrets management</a>).</li>
+  <li><strong><code>:latest</code> and mutable tags.</strong> With <code>imagePullPolicy: IfNotPresent</code>, each node runs whatever it pulled first under that tag, so replicas can run different code (<code>:latest</code> or no tag defaults to <code>Always</code>). Re-pushing a tag also doesn't change the pod template, so nothing rolls out. Use immutable tags (git SHA) or digests.</li>
+  <li><strong>Missing or wrong probes.</strong> No readiness probe: traffic arrives before the app can serve. No liveness probe: a deadlocked pod lives forever. A liveness probe that checks the database restarts every pod when it blips (<a href="#liveness-readiness-probes">probes</a>).</li>
+  <li><strong>No PodDisruptionBudget.</strong> Node drains during upgrades are voluntary disruptions; without a PDB, a drain can evict all replicas that happen to share a node at once. A PDB doesn't help with crashes or node failures, so also spread replicas across nodes and zones.</li>
+  <li><strong><code>kubectl edit</code> in production.</strong> The change works, nobody reviews it, and the next deploy from Git silently reverts it (or a GitOps controller reverts it in minutes). Change the source in Git (<a href="#infrastructure-as-code">infrastructure as code</a>).</li>
+  <li><strong>Kubernetes for a small system.</strong> A cluster is a distributed system you must operate and upgrade. For a few services, a managed container platform may be the better trade.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Declare desired state; controllers reconcile it forever. That gives self-healing and also reverts manual changes.</li>
+  <li>Everything goes through the API server; objects are tied together by labels and selectors.</li>
+  <li>A Service is a stable name and virtual IP over the Ready pods in an EndpointSlice; readiness decides who gets traffic.</li>
+  <li>Requests drive scheduling, limits are enforced by the kernel: over the memory limit means <code>OOMKilled</code>, exit 137, then CrashLoopBackOff.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#docker">Docker</a> · <a href="#helm-charts">Helm Charts</a> · <a href="#liveness-readiness-probes">Liveness &amp; Readiness Probes</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#rolling-deployments">Rolling Deployments</a> · <a href="#service-discovery">Service Discovery</a></p>
+`;
