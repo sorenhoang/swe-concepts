@@ -1614,3 +1614,405 @@ no-such-flag  user-7   value=false variant=    reason=ERROR err=error code: FLAG
 
 <p><strong>Related:</strong> <a href="#ci-cd">CI/CD</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#blue-green-deployment">Blue-Green Deployment</a> · <a href="#metrics">Metrics</a> · <a href="#real-world-release-pipeline">Real-World Release Pipeline</a></p>
 `;
+CONTENT["blue-green-deployment"] = `
+<p class="tldr"><strong>TL;DR</strong>: Blue-green deployment runs two complete production environments. One (say blue) serves all traffic; you deploy the new version to the other (green), test it there, then move all traffic to green in one step at the router. If green misbehaves, you move it back just as fast, because blue is still running. Like a stage with two sets: the audience sees one while the crew builds the next one behind the curtain.</p>
+
+<h2>The problem it solves</h2>
+<p>A <a href="#rolling-deployments">rolling update</a> changes the running fleet in place: for minutes, old and new versions share traffic, and undoing it is another slow rollout. Blue-green separates <em>installing</em> a release from <em>exposing</em> it. The new version is fully started, warmed and checked while it gets no user traffic, the cut-over takes seconds, and rollback is the same switch in reverse. Martin Fowler described the pattern in 2010; its key promise is a fast, boring rollback.</p>
+
+<h2>How it works</h2>
+<ol>
+  <li><strong>Deploy to the idle stack.</strong> Green gets the new version at full production size. Blue keeps serving.</li>
+  <li><strong>Test green in production conditions</strong>: same network, same database, same config, through a private route (a preview Service, an internal host name, a header). Smoke tests run here, before any user sees it.</li>
+  <li><strong>Switch the router.</strong> One atomic change moves new traffic: a Kubernetes Service selector, a load balancer listener pointing at another target group, an ingress backend, or a DNS record.</li>
+  <li><strong>Watch, then keep blue around.</strong> If errors climb, switch back. Once you trust green, drain blue and scale it down (or keep it as the target for the next release: the colours swap roles every time).</li>
+</ol>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Before the switch the Service selects blue pods running v1 while green v2 is reachable only through a preview Service for smoke tests. After the switch the same Service selects green; blue stays running for an instant switch back. Both stacks share one database.">
+  <defs><marker id="arr-bg-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="185" y="22" text-anchor="middle" class="title">before the switch</text>
+  <rect class="box" x="80" y="34" width="120" height="32" rx="6"/><text x="140" y="55" text-anchor="middle">users</text>
+  <path class="line" d="M140 66 V88" marker-end="url(#arr-bg-1)"/>
+  <rect class="box" x="60" y="90" width="160" height="46" rx="6"/>
+  <text x="140" y="109" text-anchor="middle">Service shop</text>
+  <text x="140" y="127" text-anchor="middle" class="small">selector: slot=blue</text>
+  <path class="line" d="M140 136 L90 178" marker-end="url(#arr-bg-1)"/>
+  <rect class="box" x="10" y="180" width="160" height="58" rx="8"/>
+  <text x="90" y="203" text-anchor="middle" class="title">blue: v1 × 2</text>
+  <text x="90" y="224" text-anchor="middle" class="small">LIVE</text>
+  <path class="line dashed" d="M90 238 L185 272"/>
+  <rect class="box ok" x="200" y="180" width="160" height="58" rx="8"/>
+  <text x="280" y="203" text-anchor="middle" class="title">green: v2 × 2</text>
+  <text x="280" y="224" text-anchor="middle" class="small">idle</text>
+  <path class="line dashed" d="M280 238 L185 272"/>
+  <rect class="box muted" x="100" y="274" width="170" height="40" rx="6"/>
+  <text x="185" y="299" text-anchor="middle">shared database</text>
+  <rect class="box muted" x="238" y="90" width="125" height="46" rx="6"/>
+  <text x="300" y="109" text-anchor="middle" class="small">shop-preview</text>
+  <text x="300" y="126" text-anchor="middle" class="small">smoke tests only</text>
+  <path class="line dashed" d="M300 136 V178" marker-end="url(#arr-bg-1)"/>
+  <text x="585" y="22" text-anchor="middle" class="title">after the switch</text>
+  <rect class="box" x="480" y="34" width="120" height="32" rx="6"/><text x="540" y="55" text-anchor="middle">users</text>
+  <path class="line" d="M540 66 V88" marker-end="url(#arr-bg-1)"/>
+  <rect class="box" x="460" y="90" width="160" height="46" rx="6"/>
+  <text x="540" y="109" text-anchor="middle">Service shop</text>
+  <text x="540" y="127" text-anchor="middle" class="small">selector: slot=green</text>
+  <path class="line" d="M540 136 L680 178" marker-end="url(#arr-bg-1)"/>
+  <rect class="box" x="410" y="180" width="160" height="58" rx="8"/>
+  <text x="490" y="203" text-anchor="middle" class="title">blue: v1 × 2</text>
+  <text x="490" y="224" text-anchor="middle" class="small">idle</text>
+  <path class="line dashed" d="M490 238 L585 272"/>
+  <rect class="box ok" x="600" y="180" width="160" height="58" rx="8"/>
+  <text x="680" y="203" text-anchor="middle" class="title">green: v2 × 2</text>
+  <text x="680" y="224" text-anchor="middle" class="small">LIVE</text>
+  <path class="line dashed" d="M680 238 L585 272"/>
+  <rect class="box muted" x="500" y="274" width="170" height="40" rx="6"/>
+  <text x="585" y="299" text-anchor="middle">shared database</text>
+  <text x="490" y="160" text-anchor="middle" class="small">blue kept warm for switch back</text>
+  <path class="line dashed" d="M390 20 V320"/>
+</svg>
+<figcaption>The switch is one field: <code>selector.slot</code> on the live Service. Nothing is restarted, so switching back is just as fast.</figcaption>
+</figure>
+
+<p><strong>Where the switch lives</strong> decides how instant it is:</p>
+<ul>
+  <li><strong>Kubernetes Service selector</strong> (our demo): endpoints change in about a second for <em>new</em> connections. Existing TCP connections stay on the pod they were opened to.</li>
+  <li><strong>Load balancer</strong>: point a listener rule at the green target group. AWS ALB has supported weighted target groups since November 2019, so the same mechanism can also shift 10% first (that is a canary). Old connections finish under the deregistration delay.</li>
+  <li><strong>Ingress / service mesh / Gateway API</strong>: change the backend or route weights; same caveats about open connections.</li>
+  <li><strong>DNS</strong>: change the record to green's address. Slowest and least predictable: resolvers and clients cache answers for up to the TTL, and some clients cache longer than the TTL says. Lower the TTL well before the release, and expect a tail of traffic on blue anyway.</li>
+</ul>
+
+<p><strong>The database is shared.</strong> Blue and green are two copies of the stateless tier; there is usually one database. Before the switch blue writes to it while green is being tested; after a switch back, blue reads what green wrote. So the schema must work for <em>both</em> versions at once: add columns and tables first (expand), switch, and drop old columns only in a later release (contract). Fowler's advice is the same: separate schema changes from application upgrades (<a href="#database-migrations">database migrations</a>, <a href="#schema-versioning">schema versioning</a>).</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 200" role="img" aria-label="Blue-green release steps: deploy green while blue is live, smoke test green through a preview route, switch the router, watch metrics with blue still running so a switch back takes seconds, then drain and retire blue, which becomes the target of the next release.">
+  <defs><marker id="arr-bg-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="10" y="60" width="132" height="60" rx="8"/>
+  <text x="76" y="84" text-anchor="middle" class="title">1. deploy</text>
+  <text x="76" y="104" text-anchor="middle" class="small">green gets v2</text>
+  <rect class="box" x="166" y="60" width="132" height="60" rx="8"/>
+  <text x="232" y="84" text-anchor="middle" class="title">2. smoke test</text>
+  <text x="232" y="104" text-anchor="middle" class="small">via preview route</text>
+  <rect class="box accent" x="322" y="60" width="132" height="60" rx="8"/>
+  <text x="388" y="84" text-anchor="middle" class="title">3. switch</text>
+  <text x="388" y="104" text-anchor="middle" class="small">router → green</text>
+  <rect class="box ok" x="478" y="60" width="132" height="60" rx="8"/>
+  <text x="544" y="84" text-anchor="middle" class="title">4. watch</text>
+  <text x="544" y="104" text-anchor="middle" class="small">blue still running</text>
+  <rect class="box muted" x="634" y="60" width="136" height="60" rx="8"/>
+  <text x="702" y="84" text-anchor="middle" class="title">5. retire blue</text>
+  <text x="702" y="104" text-anchor="middle" class="small">drain, scale down</text>
+  <path class="line" d="M142 90 H164" marker-end="url(#arr-bg-2)"/>
+  <path class="line" d="M298 90 H320" marker-end="url(#arr-bg-2)"/>
+  <path class="line" d="M454 90 H476" marker-end="url(#arr-bg-2)"/>
+  <path class="line" d="M610 90 H632" marker-end="url(#arr-bg-2)"/>
+  <path class="line bad" d="M544 120 V150 H388 V122" marker-end="url(#arr-bg-2)"/>
+  <text x="466" y="168" text-anchor="middle" class="small">errors? switch back: seconds</text>
+  <path class="line bad dashed" d="M232 60 V36 H76 V58" marker-end="url(#arr-bg-2)"/>
+  <text x="154" y="28" text-anchor="middle" class="small">smoke fails: fix, redeploy</text>
+  <text x="390" y="194" text-anchor="middle" class="small">2× capacity from step 1 until step 5; users only ever see one version at a time</text>
+</svg>
+<figcaption>Before step 3 a failure costs nothing; between 3 and 5 it costs one switch. After step 5, rollback means redeploying: keep blue until you trust green.</figcaption>
+</figure>
+
+<p><strong>What doesn't move with the switch.</strong> Requests in flight finish where they started. Keep-alive HTTP connections, gRPC channels and <a href="#websockets">WebSockets</a> are bound to the pod or instance they were opened to, so they stay on blue until blue closes them. In-memory sessions stay on blue too. And green starts cold: empty caches, fresh connection pools, a JIT or lazy init that hasn't run. Warm it with the smoke tests or synthetic traffic before the switch (<a href="#cold-starts">cold starts</a>).</p>
+
+<h3>Deployment strategies compared</h3>
+<table>
+  <tr><th>Strategy</th><th>Downtime</th><th>Rollback speed</th><th>Extra capacity</th><th>Users exposed to a bad release</th><th>Complexity</th></tr>
+  <tr><td><strong>Recreate</strong> (stop all, start all)</td><td>yes, start-up time</td><td>another full redeploy</td><td>none</td><td>everyone, after an outage</td><td>lowest</td></tr>
+  <tr><td><strong><a href="#rolling-deployments">Rolling</a></strong></td><td>none if probes and drain are right</td><td>a reverse rollout: minutes</td><td>a few surge pods</td><td>a growing share, then everyone</td><td>low (Kubernetes default)</td></tr>
+  <tr><td><strong>Blue-green</strong></td><td>none</td><td>one switch: seconds</td><td>2× during the release</td><td>everyone at once, after a smoke test</td><td>medium: two stacks, a router, shared-DB discipline</td></tr>
+  <tr><td><strong><a href="#canary-releases">Canary</a></strong></td><td>none</td><td>set weight to 0: seconds</td><td>small (the canary pods)</td><td>a small slice first (1–5%), then more</td><td>higher: traffic splitting + metric analysis</td></tr>
+  <tr><td><strong>Shadow / dark launch</strong></td><td>none</td><td>nothing to undo: users never saw it</td><td>up to 2× (mirrored traffic)</td><td>no one: responses are discarded</td><td>highest: side effects of mirrored writes must be suppressed</td></tr>
+</table>
+<p>They combine. A common setup is blue-green for the infrastructure switch plus <a href="#feature-flags">feature flags</a> to release behaviour, or a canary step on the way to the full switch.</p>
+
+<h2>Example</h2>
+<p>On a kind cluster (Kubernetes in Docker), two Deployments run the same Go service image as the <a href="#rolling-deployments">rolling deployments</a> example (it answers <code>GET /</code> with its version): <code>shop-blue</code> with v1 and <code>shop-green</code> with v2. Green's manifest is identical except for <code>slot: green</code> and the image tag:</p>
+<pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-blue
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: shop, slot: blue}
+  template:
+    metadata:
+      labels: {app: shop, slot: blue}
+    spec:
+      containers:
+        - name: web
+          image: swe-cicd-d/app:v1
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+            periodSeconds: 2
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}</code></pre>
+<p>Two Services: <code>shop</code> is what users call; <code>shop-preview</code> always points at the idle stack:</p>
+<pre><code>apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+spec:
+  selector: {app: shop, slot: blue} # live: the switch is this one label
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-preview
+spec:
+  selector: {app: shop, slot: green} # idle stack, for smoke tests only
+  ports:
+    - port: 80
+      targetPort: 8080</code></pre>
+<p>The gate before the switch is a small Go smoke test that runs inside the cluster against the preview Service. It fails the release if any request errors, reports the wrong version, or is slower than a budget:</p>
+<pre><code>func main() {
+	url := flag.String("url", "http://web-preview/", "the idle stack, not the live one")
+	want := flag.String("want", "", "version the idle stack must report")
+	n := flag.Int("n", 50, "requests to send")
+	maxLat := flag.Duration("max", 300*time.Millisecond, "slowest acceptable response")
+	flag.Parse()
+
+	client := &amp;http.Client{Timeout: 2 * time.Second}
+	var fails []string
+	var slowest time.Duration
+	for i := range *n {
+		start := time.Now()
+		resp, err := client.Get(*url)
+		if err != nil {
+			fails = append(fails, err.Error())
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		lat := time.Since(start)
+		slowest = max(slowest, lat)
+		got := strings.TrimSpace(string(body))
+		switch {
+		case resp.StatusCode != http.StatusOK:
+			fails = append(fails, fmt.Sprintf("req %d: HTTP %d", i, resp.StatusCode))
+		case got != *want:
+			fails = append(fails, fmt.Sprintf("req %d: version %q, want %q", i, got, *want))
+		case lat &gt; *maxLat:
+			fails = append(fails, fmt.Sprintf("req %d: %v &gt; %v", i, lat.Round(time.Millisecond), *maxLat))
+		}
+	}
+	if len(fails) &gt; 0 {
+		fmt.Printf("smoke FAILED: %d/%d bad, first: %s&#92;n", len(fails), *n, fails[0])
+		os.Exit(1)
+	}
+	fmt.Printf("smoke ok: %d/%d answered %s, slowest %v&#92;n", *n, *n, *want, slowest.Round(time.Millisecond))
+}</code></pre>
+<p>Two Go load clients run in the cluster at 50 requests per second each. Client 1 opens a new connection per request; client 2 reuses keep-alive connections, as most real HTTP clients and proxies do. We smoke-test green, switch to it, and switch back:</p>
+<pre><code># laptop run: kind cluster, 2 blue pods (v1) + 2 green pods (v2); two Go load clients
+# at 50 req/s each, started at t=0 (one new connection per request, one keep-alive)
+t=3s $ kubectl run smoke --image=swe-cicd-d/smoke:1 -- -url http://shop-preview/ -want v2
+smoke ok: 50/50 answered v2, slowest 57ms
+t=14s $ kubectl patch svc shop -p '{"spec":{"selector":{"slot":"green"}}}'
+service/shop patched
+t=26s $ kubectl patch svc shop -p '{"spec":{"selector":{"slot":"blue"}}}'
+service/shop patched
+
+# client 1: new connection per request
+t=12s v1=50
+t=13s v1=49
+t=14s v1=1 v2=49
+t=15s v2=50
+t=16s v2=50
+…
+t=24s v2=50
+t=25s v2=50
+t=26s v1=43 v2=7
+t=27s v1=49
+t=28s v1=50
+…
+total: v1=1388 v2=604     (no errors)
+
+# client 2: keep-alive, same 40 s
+t=12s v1=50
+t=13s v1=49
+t=14s v1=50
+t=15s v1=50
+t=16s v1=50
+…
+total: v1=1992           (never saw green)</code></pre>
+<figure class="diagram">
+<svg viewBox="0 0 780 260" role="img" aria-label="Which version answered, second by second: the new-connection client flips to green at second 14 and back to blue at second 26; the keep-alive client stays on blue the whole time; in a second run the keep-alive client moves to green only when blue is scaled down and drains, around second 17.">
+  <defs><marker id="arr-bg-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="170" y="24" class="small">each cell = 1 second of answers: plain = mostly v1 (blue stack), green = mostly v2</text>
+  <path class="line bad dashed" d="M380 64 V136"/>
+  <text x="380" y="58" text-anchor="middle" class="small">switch to green</text>
+  <path class="line bad dashed" d="M560 64 V136"/>
+  <text x="560" y="58" text-anchor="middle" class="small">switch back</text>
+  <text x="160" y="85" text-anchor="end" class="small">new conn per request</text>
+  <rect class="box" x="170" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="185" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="200" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="215" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="230" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="245" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="260" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="275" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="290" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="305" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="320" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="335" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="350" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="365" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="380" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="395" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="410" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="425" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="440" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="455" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="470" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="485" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="500" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="515" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="530" y="70" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="545" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="560" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="575" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="590" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="605" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="620" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="635" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="650" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="665" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="680" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="695" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="710" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="725" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="740" y="70" width="14" height="22" rx="2"/>
+  <rect class="box" x="755" y="70" width="14" height="22" rx="2"/>
+  <text x="160" y="125" text-anchor="end" class="small">keep-alive client</text>
+  <rect class="box" x="170" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="185" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="200" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="215" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="230" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="245" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="260" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="275" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="290" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="305" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="320" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="335" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="350" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="365" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="380" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="395" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="410" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="425" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="440" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="455" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="470" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="485" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="500" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="515" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="530" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="545" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="560" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="575" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="590" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="605" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="620" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="635" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="650" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="665" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="680" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="695" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="710" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="725" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="740" y="110" width="14" height="22" rx="2"/>
+  <rect class="box" x="755" y="110" width="14" height="22" rx="2"/>
+  <text x="160" y="205" text-anchor="end" class="small">keep-alive, run 2</text>
+  <rect class="box" x="170" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="185" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="200" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="215" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="230" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="245" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="260" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="275" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="290" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="305" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="320" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="335" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="350" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="365" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="380" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="395" y="190" width="14" height="22" rx="2"/>
+  <rect class="box" x="410" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="425" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="440" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="455" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="470" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="485" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="500" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="515" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="530" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="545" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="560" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="575" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="590" y="190" width="14" height="22" rx="2"/>
+  <rect class="box ok" x="605" y="190" width="14" height="22" rx="2"/>
+  <path class="line" d="M170 150 H770"/>
+  <text x="170" y="166" text-anchor="middle" class="small">0 s</text>
+  <text x="470" y="166" text-anchor="middle" class="small">20 s</text>
+  <text x="765" y="166" text-anchor="middle" class="small">40 s</text>
+  <path class="line bad dashed" d="M230 182 V218"/>
+  <text x="236" y="236" class="small">switch</text>
+  <path class="line bad dashed" d="M350 182 V218"/>
+  <text x="356" y="236" class="small">blue scaled to 0 (preStop 5 s, then drain)</text>
+</svg>
+<figcaption>Real per-second results from the runs above and below. Mixed seconds (14 and 26 for client 1, 17 in run 2) are drawn by majority.</figcaption>
+</figure>
+<p>Client 1 flipped from v1 to v2 within one second of the patch, and back within one second of the second patch, with zero errors: 1,992 requests, all answered. Client 2 <strong>never saw green</strong>: its pooled connections were opened to blue pods, and a selector change only affects new connections. Run 2 shows when such clients do move: when blue is drained.</p>
+<pre><code># run 2: keep-alive client only; switch at t=4 s, then scale blue to 0 at t=12 s
+$ kubectl patch svc shop -p '{"spec":{"selector":{"slot":"green"}}}'
+$ kubectl scale deploy/shop-blue --replicas=0
+t=12s v1=50
+t=13s v1=50
+t=14s v1=49
+t=15s v1=48
+t=16s v1=45
+t=17s v1=11 v2=39
+t=18s v2=45
+t=19s v2=50
+…
+total: v1=850 v2=634     (no errors)</code></pre>
+<p>Five seconds after the scale-down (the preStop sleep), the blue pods received SIGTERM, Go's <code>Shutdown</code> closed the idle keep-alive connections, and the client reconnected to green, again without a single error. If blue had been killed abruptly instead, those pooled connections would have failed.</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A checkout service runs 20 instances behind an ALB. Release day: 20 green instances start, warm their caches from a synthetic replay for 10 minutes, pass smoke tests, and the listener is switched. Four minutes later the payment error rate goes from 0.2% to 3%. The on-call engineer switches the listener back: errors drop within seconds, because 20 warm blue instances were still there. The cost: 40 instances for about an hour per release. The catch found in the postmortem: green had already written 1,200 orders with a new optional field; blue ignored it safely only because the column was added in the release before (expand first).</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Migrations that break blue.</strong> Dropping or renaming a column in the green release makes the switch back fail. Every schema change must be compatible with both versions; contract in a later release.</li>
+  <li><strong>Stateful sessions and long-lived connections.</strong> In-memory sessions are lost at the switch, and pooled connections stay on blue (our keep-alive client never moved). Keep sessions in a shared store; make servers close idle connections on drain; give WebSocket clients a reconnect path.</li>
+  <li><strong>Forgetting to drain blue, or killing it too early.</strong> Blue left running forever doubles cost and serves stale traffic to old connections; blue killed at once breaks those connections and removes your instant rollback. Drain gracefully, after a watch period.</li>
+  <li><strong>DNS-based switching.</strong> Caches ignore your urgency: the switch (and the switch back) takes TTL plus client caching, never one step. Prefer a load balancer or Service switch.</li>
+  <li><strong>A cold green.</strong> The first minutes after the switch are the slowest: empty caches and new connection pools. Warm up before the switch, and compare green's latency against blue's, not against zero.</li>
+  <li><strong>Drift between stacks.</strong> If green is rebuilt by hand, it differs from blue in config, size or network rules. Create both from the same code (<a href="#infrastructure-as-code">infrastructure as code</a>) and smoke-test the real thing.</li>
+</ul>
+<div class="callout warn"><strong>The switch back is only instant while blue is intact.</strong> Once blue is scaled down, or green has written data blue can't read, "rollback" becomes a redeploy or a data fix (<a href="#rollbacks">rollbacks</a>).</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Two full stacks; deploy and test the idle one, then switch all traffic at the router in one step. Rollback is the same switch in reverse.</li>
+  <li>The database is shared, so every release must work with the schema of the other colour: expand, switch, contract later.</li>
+  <li>A switch moves new connections only. Our keep-alive client stayed on blue until blue drained; plan drains and reconnects.</li>
+  <li>The price is 2× capacity during the release, plus warm-up and drift risk; DNS switches are slow and fuzzy.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#rolling-deployments">Rolling Deployments</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#database-migrations">Database Migrations</a> · <a href="#load-balancing">Load Balancing</a> · <a href="#feature-flags">Feature Flags</a></p>
+`;
