@@ -1312,3 +1312,196 @@ users table afterwards: 0 rows []</code></pre>
 
 <p><strong>Related:</strong> <a href="#xss">XSS</a> · <a href="#waf">WAF</a> · <a href="#ssrf">SSRF</a> · <a href="#iam">IAM</a> · <a href="#logging">Logging</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
+CONTENT["xss"] = `
+<p class="tldr"><strong>TL;DR</strong>: Cross-site scripting (XSS) happens when a page includes attacker-controlled text in a way the browser treats as code: a <code>&lt;script&gt;</code> tag, an event handler, a <code>javascript:</code> URL. The script then runs with the site's full authority, as the logged-in user. The fix is <strong>output encoding for the right context</strong> (Go's <code>html/template</code> does it for you), <strong>sanitizing</strong> when you must accept user HTML, and a <strong>nonce-based Content Security Policy</strong> as a safety net. Think of a newspaper printing a reader's letter: fine as long as the printer never treats the letter as instructions to the press.</p>
+
+<h2>The problem it solves</h2>
+<p>A browser runs every script that appears in a page with the authority of that page's origin. It can't tell the site's own code from a comment someone posted. So an attacker who gets markup into your page can read what the user sees, call your API with the user's cookies, change their settings, or show a fake login form, all from your real domain with a valid TLS certificate. XSS is how "a text box that echoes input" turns into account takeover.</p>
+<p>OWASP folded XSS into the <strong>Injection</strong> category in its 2021 Top 10 (A03; Injection is A05 in the 2025 list). Like <a href="#sql-injection">SQL injection</a>, it is code/data confusion; here the parser is the browser's HTML, JavaScript, CSS and URL parsers, and there are several of them on one page.</p>
+
+<h2>How it works</h2>
+<p>There are three ways the payload gets into the page. They differ in where the bug lives and who is hit:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Reflected XSS: a link carries a script, the server echoes it into the page. Stored XSS: a posted comment is saved and served to every visitor. DOM-based XSS: page JavaScript copies location.hash into innerHTML, without the server seeing it.">
+  <defs><marker id="arr-xss-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="65" class="title">Reflected</text><text x="20" y="83" class="small">one click, one victim</text><rect class="box " x="150" y="40" width="140" height="56" rx="6"/><text x="220" y="64" text-anchor="middle">attacker's link</text><text x="220" y="82" text-anchor="middle" class="small">?q=&lt;script&gt;…</text><path class="line" d="M290 68 H303" marker-end="url(#arr-xss-1)"/><rect class="box " x="305" y="40" width="140" height="56" rx="6"/><text x="375" y="64" text-anchor="middle">victim clicks it</text><text x="375" y="82" text-anchor="middle" class="small">browser sends q</text><path class="line" d="M445 68 H458" marker-end="url(#arr-xss-1)"/><rect class="box " x="460" y="40" width="140" height="56" rx="6"/><text x="530" y="64" text-anchor="middle">server echoes q</text><text x="530" y="82" text-anchor="middle" class="small">into the HTML, raw</text><path class="line bad" d="M600 68 H613" marker-end="url(#arr-xss-1)"/><rect class="box bad" x="615" y="40" width="140" height="56" rx="6"/><text x="685" y="64" text-anchor="middle">script runs</text><text x="685" y="82" text-anchor="middle" class="small">as the site's origin</text><text x="20" y="160" class="title">Stored</text><text x="20" y="178" class="small">every visitor</text><rect class="box " x="150" y="135" width="140" height="56" rx="6"/><text x="220" y="159" text-anchor="middle">attacker posts</text><text x="220" y="177" text-anchor="middle" class="small">a comment with a script</text><path class="line" d="M290 163 H303" marker-end="url(#arr-xss-1)"/><rect class="box " x="305" y="135" width="140" height="56" rx="6"/><text x="375" y="159" text-anchor="middle">server stores it</text><text x="375" y="177" text-anchor="middle" class="small">in the database</text><path class="line" d="M445 163 H458" marker-end="url(#arr-xss-1)"/><rect class="box " x="460" y="135" width="140" height="56" rx="6"/><text x="530" y="159" text-anchor="middle">anyone opens</text><text x="530" y="177" text-anchor="middle" class="small">the page later</text><path class="line bad" d="M600 163 H613" marker-end="url(#arr-xss-1)"/><rect class="box bad" x="615" y="135" width="140" height="56" rx="6"/><text x="685" y="159" text-anchor="middle">script runs</text><text x="685" y="177" text-anchor="middle" class="small">for every viewer</text><text x="20" y="255" class="title">DOM-based</text><text x="20" y="273" class="small">client-side only</text><rect class="box " x="150" y="230" width="140" height="56" rx="6"/><text x="220" y="254" text-anchor="middle">attacker's link</text><text x="220" y="272" text-anchor="middle" class="small">/page#&lt;img onerror=…&gt;</text><path class="line" d="M290 258 H303" marker-end="url(#arr-xss-1)"/><rect class="box " x="305" y="230" width="140" height="56" rx="6"/><text x="375" y="254" text-anchor="middle">server sends a</text><text x="375" y="272" text-anchor="middle" class="small">static page (no #)</text><path class="line" d="M445 258 H458" marker-end="url(#arr-xss-1)"/><rect class="box " x="460" y="230" width="140" height="56" rx="6"/><text x="530" y="254" text-anchor="middle">page JS reads</text><text x="530" y="272" text-anchor="middle" class="small">location.hash</text><path class="line bad" d="M600 258 H613" marker-end="url(#arr-xss-1)"/><rect class="box bad" x="615" y="230" width="140" height="56" rx="6"/><text x="685" y="254" text-anchor="middle">el.innerHTML = it</text><text x="685" y="272" text-anchor="middle" class="small">handler runs</text>
+  <text x="460" y="318" text-anchor="middle" class="small">The URL fragment (#…) is never sent to the server, so server-side escaping can't see a DOM-based payload.</text>
+</svg>
+<figcaption>Reflected and stored XSS are server bugs (fix the template); DOM-based XSS is a JavaScript bug (fix the sink).</figcaption>
+</figure>
+<ul>
+  <li><strong>Reflected</strong>: input from the request (query string, form field, header) is written straight back into the response. The attacker must get each victim to open a crafted link.</li>
+  <li><strong>Stored</strong>: input is saved (comment, profile name, file name, support ticket) and rendered later to other users, often to admins with more power. No link needed: the most damaging kind.</li>
+  <li><strong>DOM-based</strong>: the server's response is harmless; the page's own JavaScript takes data from a source (<code>location</code>, <code>postMessage</code>, <code>localStorage</code>) and writes it to a dangerous sink (<code>innerHTML</code>, <code>document.write</code>, <code>eval</code>, a <code>javascript:</code> URL).</li>
+</ul>
+
+<p><strong>Escaping depends on the context.</strong> "Escape <code>&lt;</code> and <code>&gt;</code>" is enough between tags, but the same value inside an attribute needs its quotes escaped, inside a <code>&lt;script&gt;</code> block it needs JavaScript string escaping, and inside <code>href</code> it must not be a <code>javascript:</code> URL at all, however well-escaped. Go's <code>html/template</code> parses your template, tracks the context at each <code>{{.}}</code>, and picks the escaper for it. Its security model: template authors are trusted, the data passed to <code>Execute</code> is not. <code>text/template</code> has the same syntax and escapes nothing.</p>
+<table>
+  <tr><th>Context</th><th>Template</th><th>Payload</th><th><code>html/template</code> emits (real run below)</th></tr>
+  <tr><td>HTML body</td><td><code>&lt;p&gt;{{.Name}}&lt;/p&gt;</code></td><td><code>&lt;script&gt;…&lt;/script&gt;</code></td><td><code>&amp;lt;script&amp;gt;…</code>: shown as text</td></tr>
+  <tr><td>Quoted attribute</td><td><code>alt="{{.Alt}}"</code></td><td><code>x" onerror="…</code></td><td><code>x&amp;#34; onerror=&amp;#34;…</code>: stays inside the attribute</td></tr>
+  <tr><td>URL</td><td><code>href="{{.Site}}"</code></td><td><code>javascript:steal(…)</code></td><td><code>#ZgotmplZ</code>: unsafe scheme replaced</td></tr>
+  <tr><td>CSS</td><td><code>style="color: {{.Color}}"</code></td><td><code>red; background: url(…)</code></td><td><code>ZgotmplZ</code>: not a safe CSS value</td></tr>
+  <tr><td>JavaScript</td><td><code>var q = {{.Query}};</code></td><td><code>"; steal(…); "</code></td><td>a JSON-style quoted string; the quotes are escaped</td></tr>
+</table>
+<p><code>ZgotmplZ</code> is <code>html/template</code>'s marker for "unsafe content reached a CSS or URL context at runtime". If you see it in a page, a value was blocked, not corrupted.</p>
+
+<p><strong>Typed strings are the escape hatch.</strong> <code>template.HTML</code>, <code>template.HTMLAttr</code>, <code>template.JS</code>, <code>template.CSS</code> and <code>template.URL</code> tell the engine "already safe, emit as-is". They exist for markup you produced yourself. Wrapping user input in one of them switches the protection off for that value: <code>template.HTML(r.FormValue("bio"))</code> is a stored XSS bug written in one line.</p>
+
+<p><strong>When users may write HTML</strong> (rich-text comments, Markdown output), escaping is wrong: you'd show their tags as text. Instead, <strong>sanitize</strong> with an allowlist of elements and attributes, and drop everything else. In Go that is <code>bluemonday</code>: <code>UGCPolicy()</code> allows common formatting and safe links; <code>StrictPolicy()</code> strips all tags. Sanitize when rendering (or both on write and on render), and only then convert to <code>template.HTML</code>.</p>
+
+<h3>CSP: limiting what injected markup can do</h3>
+<p>A <strong>Content Security Policy</strong> is a response header that tells the browser which scripts may run. The robust form (CSP Level 3) is nonce-based: each response gets a fresh random nonce, the page's own <code>&lt;script&gt;</code> tags carry it, and <code>'strict-dynamic'</code> lets those scripts load further scripts. Injected inline scripts and inline event handlers have no nonce and are blocked. When a nonce is present, browsers ignore <code>'unsafe-inline'</code>, and with <code>'strict-dynamic'</code> they also ignore host allowlists, which is why older domain-allowlist policies (easily bypassed via a JSONP endpoint on an allowed CDN) are no longer recommended.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 345" role="img" aria-label="A response with a CSP nonce header: the app's nonced script runs, scripts it loads run through strict-dynamic, an injected inline script and an injected inline event handler are blocked.">
+  <defs><marker id="arr-xss-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="20" y="20" width="740" height="62" rx="8"/>
+  <text x="390" y="44" text-anchor="middle" class="title">Content-Security-Policy: script-src 'nonce-R4nd' 'strict-dynamic'; object-src 'none'; base-uri 'none'</text>
+  <text x="390" y="66" text-anchor="middle" class="small">a new random nonce (here "R4nd") on every response; the same value goes into the page's own script tags</text>
+  <rect class="box muted" x="20" y="100" width="280" height="235" rx="8"/>
+  <text x="160" y="124" text-anchor="middle" class="title">scripts in the page</text>
+  <text x="600" y="124" text-anchor="middle" class="title">browser decision</text>
+  <rect class="box " x="30" y="150" width="260" height="38" rx="5"/><text x="160" y="167" text-anchor="middle">&lt;script nonce="R4nd"&gt;</text><text x="160" y="181" text-anchor="middle" class="small">the app's own script</text><path class="line ok" d="M290 169 H446" marker-end="url(#arr-xss-2)"/><rect class="box ok" x="450" y="150" width="300" height="38" rx="5"/><text x="600" y="174" text-anchor="middle">runs: nonce matches</text><rect class="box " x="30" y="196" width="260" height="38" rx="5"/><text x="160" y="213" text-anchor="middle">script it creates at runtime</text><text x="160" y="227" text-anchor="middle" class="small">e.g. a lazy-loaded bundle</text><path class="line ok" d="M290 215 H446" marker-end="url(#arr-xss-2)"/><rect class="box ok" x="450" y="196" width="300" height="38" rx="5"/><text x="600" y="220" text-anchor="middle">runs: 'strict-dynamic' trust</text><rect class="box bad" x="30" y="242" width="260" height="38" rx="5"/><text x="160" y="259" text-anchor="middle">&lt;script&gt;steal()&lt;/script&gt;</text><text x="160" y="273" text-anchor="middle" class="small">injected, no nonce</text><path class="line bad" d="M290 261 H446" marker-end="url(#arr-xss-2)"/><rect class="box ok" x="450" y="242" width="300" height="38" rx="5"/><text x="600" y="266" text-anchor="middle">blocked: inline script</text><rect class="box bad" x="30" y="288" width="260" height="38" rx="5"/><text x="160" y="305" text-anchor="middle">&lt;img onerror="steal()"&gt;</text><text x="160" y="319" text-anchor="middle" class="small">injected handler</text><path class="line bad" d="M290 307 H446" marker-end="url(#arr-xss-2)"/><rect class="box ok" x="450" y="288" width="300" height="38" rx="5"/><text x="600" y="312" text-anchor="middle">blocked: inline event handler</text>
+</svg>
+<figcaption>A safety net, not the fix: CSP blocks the injected script from running; the template bug that let it in still needs fixing. The two blocked rows are what headless Chrome does in the run below.</figcaption>
+</figure>
+<p>Two more layers. <strong><code>HttpOnly</code> cookies</strong> can't be read by <code>document.cookie</code>, so XSS can't steal the session token. But the injected script runs inside your origin: it can still call your API, and the browser attaches the cookie. <code>HttpOnly</code> stops theft, not actions. <strong>Trusted Types</strong> (CSP directive <code>require-trusted-types-for 'script'</code>) makes DOM sinks like <code>innerHTML</code> reject plain strings, so only values from a reviewed policy reach them; MDN lists it as Baseline since February 2026, newly available across current browsers.</p>
+
+<table>
+  <tr><th>Type</th><th>Source</th><th>Sink</th><th>Primary fix</th><th>Also helps</th></tr>
+  <tr><td>Reflected</td><td>query string, form field, header</td><td>server template, error pages</td><td>contextual escaping (<code>html/template</code>)</td><td>CSP nonce; strict input validation</td></tr>
+  <tr><td>Stored</td><td>database: comments, names, file names</td><td>server template, admin views, emails</td><td>escaping; sanitizing allowed HTML (bluemonday)</td><td>CSP; <code>HttpOnly</code>; escape in every view, not just the main one</td></tr>
+  <tr><td>DOM-based</td><td><code>location</code>, <code>postMessage</code>, <code>localStorage</code></td><td><code>innerHTML</code>, <code>document.write</code>, <code>eval</code>, <code>href</code></td><td>safe sinks: <code>textContent</code>, <code>setAttribute</code> with URL checks</td><td>Trusted Types; CSP</td></tr>
+  <tr><td>Via typed strings</td><td>any user input</td><td><code>template.HTML(…)</code>, <code>template.URL(…)</code></td><td>never wrap untrusted data; sanitize first</td><td>code review rule: grep for the conversions</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>One template with a value in each of five contexts, rendered by both packages. The two parsers share syntax, so the only difference is the import:</p>
+<pre><code>// One template, five contexts: HTML body, quoted attribute, URL, CSS, JavaScript.
+const page = &#96;&lt;p&gt;Hello, {{.Name}}&lt;/p&gt;
+&lt;img alt="{{.Alt}}" src="/a.png"&gt;
+&lt;a href="{{.Site}}"&gt;website&lt;/a&gt;
+&lt;div style="color: {{.Color}}"&gt;hi&lt;/div&gt;
+&lt;script&gt;var q = {{.Query}};&lt;/script&gt;&#96;
+
+type Profile struct {
+	Name, Alt, Site, Color, Query string
+}
+
+var (
+	textT = texttemplate.Must(texttemplate.New("p").Parse(page))
+	htmlT = htmltemplate.Must(htmltemplate.New("p").Parse(page))
+)
+
+// RenderText uses text/template: no escaping at all. Wrong for HTML.
+func RenderText(w io.Writer, p Profile) error { return textT.Execute(w, p) }
+// RenderHTML uses html/template: escapes each value for the context it lands in.
+func RenderHTML(w io.Writer, p Profile) error { return htmlT.Execute(w, p) }</code></pre>
+<pre><code>var attack = Profile{
+	Name:  &#96;&lt;script&gt;steal(document.cookie)&lt;/script&gt;&#96;,
+	Alt:   &#96;x" onerror="steal(document.cookie)&#96;,
+	Site:  &#96;javascript:steal(document.cookie)&#96;,
+	Color: &#96;red; background: url(//evil.example/x)&#96;,
+	Query: &#96;"; steal(document.cookie); "&#96;,
+}</code></pre>
+<p><strong>Vulnerable</strong>: with <code>text/template</code>, every payload lands in the page as code. Real output, pinned in an <code>Example</code> test:</p>
+<pre><code>$ go test -run Example_textTemplate -v   # text/template
+&lt;p&gt;Hello, &lt;script&gt;steal(document.cookie)&lt;/script&gt;&lt;/p&gt;
+&lt;img alt="x" onerror="steal(document.cookie)" src="/a.png"&gt;
+&lt;a href="javascript:steal(document.cookie)"&gt;website&lt;/a&gt;
+&lt;div style="color: red; background: url(//evil.example/x)"&gt;hi&lt;/div&gt;
+&lt;script&gt;var q = "; steal(document.cookie); ";&lt;/script&gt;</code></pre>
+<p>A browser would run the script in the body, attach an <code>onerror</code> handler to the image, run <code>steal()</code> when the link is clicked, load a URL from the attacker's style, and run the <code>steal()</code> call that broke out of the JavaScript string.</p>
+<p><strong>Fixed</strong>: the same data through <code>html/template</code>:</p>
+<pre><code>$ go test -run Example_htmlTemplate -v   # html/template
+&lt;p&gt;Hello, &amp;lt;script&amp;gt;steal(document.cookie)&amp;lt;/script&amp;gt;&lt;/p&gt;
+&lt;img alt="x&amp;#34; onerror=&amp;#34;steal(document.cookie)" src="/a.png"&gt;
+&lt;a href="#ZgotmplZ"&gt;website&lt;/a&gt;
+&lt;div style="color: ZgotmplZ"&gt;hi&lt;/div&gt;
+&lt;script&gt;var q = "&#92;"; steal(document.cookie); &#92;"";&lt;/script&gt;</code></pre>
+<p>Each value was escaped for its context: entity-encoded in the body and attribute, replaced with <code>ZgotmplZ</code> in the URL and CSS, quoted and backslash-escaped in the script.</p>
+<p><strong>The bypass</strong>: same template, same input, once as a <code>string</code>, once wrapped in <code>template.HTML</code>:</p>
+<pre><code>t := template.Must(template.New("x").Parse(&#96;&lt;p&gt;{{.}}&lt;/p&gt;&#96;))
+in := &#96;&lt;img src=x onerror="steal(document.cookie)"&gt;&#96;
+t.Execute(os.Stdout, in) // string: escaped
+fmt.Println()
+t.Execute(os.Stdout, template.HTML(in)) // "trusted": emitted as-is
+fmt.Println()</code></pre>
+<pre><code>&lt;p&gt;&amp;lt;img src=x onerror=&amp;#34;steal(document.cookie)&amp;#34;&amp;gt;&lt;/p&gt;
+&lt;p&gt;&lt;img src=x onerror="steal(document.cookie)"&gt;&lt;/p&gt;</code></pre>
+<p><strong>Sanitizing user HTML</strong> with <code>bluemonday</code> (v1.0.27) instead:</p>
+<pre><code>// UGCPolicy allows common formatting and links, and strips scripts, event handlers
+// and javascript: URLs. Build it once: policies are safe for concurrent use.
+var ugc = bluemonday.UGCPolicy()
+
+// CommentHTML is the only place where user HTML becomes template.HTML,
+// and only after sanitizing.
+func CommentHTML(userHTML string) template.HTML {
+	return template.HTML(ugc.Sanitize(userHTML))
+}</code></pre>
+<pre><code>comment := &#96;&lt;b&gt;Great post!&lt;/b&gt; &lt;a href="https://go.dev"&gt;Go&lt;/a&gt;&#96; +
+	&#96;&lt;img src=x onerror="steal()"&gt;&lt;a href="javascript:steal()"&gt;click&lt;/a&gt;&lt;script&gt;steal()&lt;/script&gt;&#96;</code></pre>
+<pre><code>&lt;b&gt;Great post!&lt;/b&gt; &lt;a href="https://go.dev" rel="nofollow"&gt;Go&lt;/a&gt;&lt;img src="x"&gt;click</code></pre>
+<p>Formatting and the https link survive (with <code>rel="nofollow"</code> added). The <code>onerror</code> attribute, the <code>javascript:</code> link and the <code>&lt;script&gt;</code> element are gone; the dead link keeps its text.</p>
+<p><strong>CSP with a per-request nonce.</strong> The middleware makes 16 random bytes, encodes them as base64url (CSP accepts it, and <code>html/template</code> leaves it unchanged in an attribute), sets the header, and passes the nonce to the template:</p>
+<pre><code>// WithCSP gives every response a fresh nonce and a strict policy: only scripts
+// carrying that nonce (and scripts they load) may run.
+func WithCSP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 16)
+		rand.Read(b)
+		nonce := base64.RawURLEncoding.EncodeToString(b) // CSP allows base64url; no "+" or "=" to escape
+		w.Header().Set("Content-Security-Policy",
+			"script-src 'nonce-"+nonce+"' 'strict-dynamic'; object-src 'none'; base-uri 'none'")
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), nonceKey{}, nonce)))
+	})
+}
+
+var commentPage = template.Must(template.New("c").Parse(&#96;&lt;!doctype html&gt;
+&lt;html&gt;&lt;body&gt;
+&lt;h1&gt;Comments&lt;/h1&gt;
+&lt;div class="comment"&gt;{{.Comment}}&lt;/div&gt;
+&lt;script nonce="{{.Nonce}}"&gt;document.body.dataset.app = "loaded";&lt;/script&gt;
+&lt;/body&gt;&lt;/html&gt;&#96;))</code></pre>
+<pre><code>nonce length: 22
+page script carries it: true
+CSP: script-src 'nonce-&lt;random&gt;' 'strict-dynamic'; object-src 'none'; base-uri 'none'</code></pre>
+<p><strong>In a real browser.</strong> To see CSP as a safety net, the demo serves a stored comment that skipped sanitizing (a bug), on one route without CSP and one with it, on 127.0.0.1 only:</p>
+<pre><code>stored := template.HTML(&#96;&lt;script&gt;document.body.dataset.pwned = "yes";&lt;/script&gt;&#96; +
+	&#96;&lt;img src="/nope" onerror="document.body.dataset.img = 'yes'"&gt;&#96;)</code></pre>
+<p>Headless Chrome loads each page and prints the final DOM; the payload marks <code>&lt;body&gt;</code> if it runs. Real run on a laptop, trimmed:</p>
+<pre><code>$ go run ./cmd/demo          # serves both pages on 127.0.0.1:54063
+$ chrome --headless=new --dump-dom http://127.0.0.1:54063/nocsp | grep -o '&lt;body[^&gt;]*&gt;'
+&lt;body data-pwned="yes" data-app="loaded" data-img="yes"&gt;
+
+$ chrome --headless=new --enable-logging=stderr --dump-dom http://127.0.0.1:54063/csp
+&lt;body data-app="loaded"&gt;
+CONSOLE:4] "Executing inline script violates the following Content Security Policy
+  directive 'script-src 'nonce-Hb73t5OGvJZZTenP10jbWw' 'strict-dynamic''. …"
+CONSOLE:0] "Executing inline event handler violates the following Content Security
+  Policy directive 'script-src 'nonce-Hb73t5OGvJZZTenP10jbWw' 'strict-dynamic''. …"</code></pre>
+<p>Without CSP both injected payloads ran. With CSP, only the page's nonced script ran (<code>data-app="loaded"</code>), and the browser logged one violation per blocked payload. In production, add <code>report-to</code> to collect those violation reports: each one points at an injection bug to fix.</p>
+<p><strong>Scenario (hypothetical).</strong> A support tool shows customer-submitted ticket titles to 40 agents. One title is <code>&lt;img src=x onerror=…&gt;</code> and the agent view uses <code>template.HTML</code> "to allow bold text". Every agent who opens the queue runs the script. Their session cookie is <code>HttpOnly</code>, so it can't be copied, but the script calls the admin API from inside the agent's browser and changes the email on 12 customer accounts. A nonce CSP would have blocked the handler; sanitizing would have removed it; plain escaping would never have let it in.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong><code>text/template</code> for HTML.</strong> Same syntax, zero escaping. Anything that writes HTML must import <code>html/template</code>; check the import in review.</li>
+  <li><strong><code>template.HTML(userInput)</code> and friends.</strong> Each conversion is a promise that the value is safe. Allow it only for your own markup or bluemonday output, and grep for <code>template.HTML(</code>, <code>template.JS(</code> and <code>template.URL(</code>.</li>
+  <li><strong><code>innerHTML</code> in front-end code.</strong> Server escaping does not help DOM-based XSS. Use <code>textContent</code>; frameworks escape by default, so search for their raw-HTML escape hatches (<code>dangerouslySetInnerHTML</code>, <code>v-html</code>).</li>
+  <li><strong><code>javascript:</code> URLs.</strong> A URL can be perfectly HTML-escaped and still be code. Allow only <code>http</code>/<code>https</code> (and maybe <code>mailto</code>) for user-supplied links; <code>html/template</code> does this for <code>href</code> and <code>src</code>.</li>
+  <li><strong>CSP with <code>'unsafe-inline'</code> or a static nonce.</strong> <code>'unsafe-inline'</code> without a nonce allows exactly what XSS injects; a nonce reused across responses (or cached in a shared page) can be copied into the payload. Generate a new nonce per response and don't cache nonce pages in shared caches.</li>
+  <li><strong>Injection inside a trusted script.</strong> If untrusted data is pasted into a nonced <code>&lt;script&gt;</code> block with <code>text/template</code>, CSP allows it: the nonce is on the tag, not the content. Context escaping is still the fix.</li>
+  <li><strong>Escaping on input instead of output.</strong> HTML-escaping before saving breaks the data for JSON APIs, emails and search, and still misses other contexts. Store raw text; escape for the context where it is rendered.</li>
+</ul>
+<div class="callout warn"><strong><code>HttpOnly</code> is not an XSS fix.</strong> It stops the session cookie from being read, but injected script still runs as the user in your origin and can call any API they can. Prevent the injection; treat <code>HttpOnly</code> and CSP as damage limits.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>XSS is untrusted data parsed as code by the browser: reflected (echoed), stored (saved and served), DOM-based (page JS into a sink).</li>
+  <li>Escape for the context. <code>html/template</code> does it per context; <code>text/template</code> and <code>template.HTML(userInput)</code> turn it off.</li>
+  <li>Accept user HTML only through an allowlist sanitizer like bluemonday.</li>
+  <li>Add a per-response nonce CSP with <code>'strict-dynamic'</code> and <code>HttpOnly</code> cookies as safety nets, not as the fix.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#sql-injection">SQL Injection</a> · <a href="#csrf">CSRF</a> · <a href="#cors">CORS</a> · <a href="#waf">WAF</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
