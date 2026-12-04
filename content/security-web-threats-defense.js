@@ -1808,3 +1808,397 @@ DNS rebinding
 
 <p><strong>Related:</strong> <a href="#iam">IAM</a> · <a href="#dns">DNS</a> · <a href="#waf">WAF</a> · <a href="#webhooks">Webhooks</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
+CONTENT["real-world-web-defense-stack"] = `
+<p class="tldr"><strong>TL;DR</strong>: No single control stops web attacks. A real stack puts one cheap, specific control at each point on the request path: the edge absorbs floods, a WAF drops known payloads, the Go server sets timeouts and limits, middleware handles rate limits, CORS, CSRF and security headers, and the code itself escapes HTML, binds SQL parameters and checks outbound IPs. Think of an airport: the perimeter fence, the ID check, the X-ray, the gate agent and the locked cockpit door each catch different things, and each assumes the one before it will sometimes fail.</p>
+
+<h2>The problem it solves</h2>
+<p>The seven pages before this one each cover one threat: <a href="#waf">WAF</a>, <a href="#ddos-protection">DDoS Protection</a>, <a href="#cors">CORS</a>, <a href="#csrf">CSRF</a>, <a href="#sql-injection">SQL Injection</a>, <a href="#xss">XSS</a> and <a href="#ssrf">SSRF</a>. In a real service they meet in one request path, and the failures are at the seams:</p>
+<ul>
+  <li>The team bought a WAF and stopped fixing code. The first payload the rules don't know walks straight through.</li>
+  <li>Someone added CORS headers "to fix CSRF", or turned on SameSite cookies "so we don't need CORS". They solve different problems.</li>
+  <li>The CSP header is set in the HTML handler but not on the error pages or the new admin route.</li>
+  <li>The app has perfect input checks, but <code>http.Server</code> has no timeouts, so 200 slow connections take it down.</li>
+  <li>The link-preview feature was written by a different team, with <code>http.Get(userURL)</code>.</li>
+</ul>
+<p>This page follows one request from the internet to the database and back out again, names which layer stops which attack, and then attacks one Go server built twice: once naked, once with every layer on.</p>
+
+<h2>How it works: the request path</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 495" role="img" aria-label="Request path: client, anycast CDN with DDoS scrubbing, WAF, load balancer, then one Go process with server timeouts, a middleware chain (body limit, rate limit, security headers, CORS, CSRF, router), handlers, and three sinks: html/template, database/sql, safe http.Client.">
+  <defs><marker id="arr-rwwd-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="26" width="100" height="70" rx="8"/>
+  <text x="70" y="46" text-anchor="middle" class="title">Client</text>
+  <text x="70" y="64" text-anchor="middle" class="small">browser, bot,</text>
+  <text x="70" y="79" text-anchor="middle" class="small">attacker</text>
+  <rect class="box accent" x="140" y="26" width="170" height="70" rx="8"/>
+  <text x="225" y="46" text-anchor="middle" class="title">Anycast CDN</text>
+  <text x="225" y="64" text-anchor="middle" class="small">+ DDoS scrubbing</text>
+  <text x="225" y="79" text-anchor="middle" class="small">stops: floods, SYN</text>
+  <rect class="box accent" x="330" y="26" width="150" height="70" rx="8"/>
+  <text x="405" y="46" text-anchor="middle" class="title">WAF</text>
+  <text x="405" y="64" text-anchor="middle" class="small">CRS, virtual patches</text>
+  <text x="405" y="79" text-anchor="middle" class="small">stops: known payloads</text>
+  <rect class="box accent" x="500" y="26" width="150" height="70" rx="8"/>
+  <text x="575" y="46" text-anchor="middle" class="title">Load balancer</text>
+  <text x="575" y="64" text-anchor="middle" class="small">TLS, conn limits</text>
+  <text x="575" y="79" text-anchor="middle" class="small">stops: bad TLS, idle</text>
+  <path class="line" d="M120 61 H138" marker-end="url(#arr-rwwd-1)"/>
+  <path class="line" d="M310 61 H328" marker-end="url(#arr-rwwd-1)"/>
+  <path class="line" d="M480 61 H498" marker-end="url(#arr-rwwd-1)"/>
+  <text x="664" y="50" class="small">origin IP only</text>
+  <text x="664" y="66" class="small">reachable from</text>
+  <text x="664" y="82" class="small">the edge</text>
+  <rect class="box muted" x="20" y="128" width="740" height="352" rx="12"/>
+  <path class="line" d="M575 96 V114 H88 V188" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="34" y="190" width="108" height="54" rx="8"/>
+  <text x="88" y="210" text-anchor="middle" class="title">MaxBytes</text>
+  <text x="88" y="228" text-anchor="middle" class="small">1 MiB body</text>
+  <text x="88" y="262" text-anchor="middle" class="small">huge bodies</text>
+  <path class="line" d="M142 217 H154" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="156" y="190" width="108" height="54" rx="8"/>
+  <text x="210" y="210" text-anchor="middle" class="title">Rate limit</text>
+  <text x="210" y="228" text-anchor="middle" class="small">per IP → 429</text>
+  <text x="210" y="262" text-anchor="middle" class="small">bursts, scrapers</text>
+  <path class="line" d="M264 217 H276" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="278" y="190" width="108" height="54" rx="8"/>
+  <text x="332" y="210" text-anchor="middle" class="title">Sec headers</text>
+  <text x="332" y="228" text-anchor="middle" class="small">CSP, HSTS</text>
+  <text x="332" y="262" text-anchor="middle" class="small">XSS blast radius</text>
+  <path class="line" d="M386 217 H398" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="400" y="190" width="108" height="54" rx="8"/>
+  <text x="454" y="210" text-anchor="middle" class="title">CORS</text>
+  <text x="454" y="228" text-anchor="middle" class="small">origin allowlist</text>
+  <text x="454" y="262" text-anchor="middle" class="small">cross-origin reads</text>
+  <path class="line" d="M508 217 H520" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="522" y="190" width="108" height="54" rx="8"/>
+  <text x="576" y="210" text-anchor="middle" class="title">CSRF</text>
+  <text x="576" y="228" text-anchor="middle" class="small">Sec-Fetch-Site</text>
+  <text x="576" y="262" text-anchor="middle" class="small">forged POSTs</text>
+  <path class="line" d="M630 217 H642" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="644" y="190" width="108" height="54" rx="8"/>
+  <text x="698" y="210" text-anchor="middle" class="title">Router</text>
+  <text x="698" y="228" text-anchor="middle" class="small">ServeMux</text>
+  <text x="104" y="150" class="small">http.Server: ReadHeaderTimeout, ReadTimeout, WriteTimeout, MaxHeaderBytes</text>
+  <text x="104" y="166" class="small">stop slowloris and oversized headers before any handler runs</text>
+  <path class="line" d="M698 244 V288" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box" x="34" y="290" width="718" height="48" rx="8"/>
+  <text x="393" y="310" text-anchor="middle" class="title">Handlers (business logic)</text>
+  <text x="393" y="328" text-anchor="middle" class="small">authz checks, validation, no side effects on GET</text>
+  <rect class="box ok" x="34" y="380" width="226" height="70" rx="8"/>
+  <text x="147" y="400" text-anchor="middle" class="title">html/template</text>
+  <text x="147" y="418" text-anchor="middle" class="small">contextual escaping</text>
+  <text x="147" y="433" text-anchor="middle" class="small">stops: XSS</text>
+  <path class="line" d="M147 338 V378" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box ok" x="280" y="380" width="226" height="70" rx="8"/>
+  <text x="393" y="400" text-anchor="middle" class="title">database/sql</text>
+  <text x="393" y="418" text-anchor="middle" class="small">? placeholders, least priv.</text>
+  <text x="393" y="433" text-anchor="middle" class="small">stops: SQL injection</text>
+  <path class="line" d="M393 338 V378" marker-end="url(#arr-rwwd-1)"/>
+  <rect class="box ok" x="526" y="380" width="226" height="70" rx="8"/>
+  <text x="639" y="400" text-anchor="middle" class="title">Safe http.Client</text>
+  <text x="639" y="418" text-anchor="middle" class="small">IP check at dial time</text>
+  <text x="639" y="433" text-anchor="middle" class="small">stops: SSRF</text>
+  <path class="line" d="M639 338 V378" marker-end="url(#arr-rwwd-1)"/>
+  <text x="390" y="472" text-anchor="middle" class="title">One Go process: middleware runs outside-in, sinks are where data leaves</text>
+</svg>
+<figcaption>Every request crosses the same layers in the same order. Edge layers (accent) are usually managed services; the Go process owns everything inside the grey box. The green sinks are where untrusted data turns into HTML, SQL or an outbound connection, so that is where the real fix for injection bugs lives.</figcaption>
+</figure>
+
+<h3>The layers, outside in</h3>
+<ol>
+  <li><strong>Edge: anycast CDN and DDoS scrubbing.</strong> Absorbs volumetric and protocol floods far from your servers. Only works if attackers can't reach the origin IP directly, so lock the origin's firewall to the edge's ranges (<a href="#ddos-protection">DDoS Protection</a>, <a href="#cdn">CDN</a>).</li>
+  <li><strong>WAF.</strong> Inspects L7 requests against rules such as the OWASP Core Rule Set. Good at noisy scanners and at buying time with a virtual patch while the real fix ships. Not a substitute for the fix (<a href="#waf">WAF</a>).</li>
+  <li><strong>Load balancer / reverse proxy.</strong> Terminates TLS, caps connections, and is often where request-size and header limits are enforced first (<a href="#load-balancing">Load Balancing</a>, <a href="#reverse-proxies">Reverse Proxies</a>).</li>
+  <li><strong>The Go server itself.</strong> <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code>, <code>WriteTimeout</code>, <code>IdleTimeout</code> and <code>MaxHeaderBytes</code>. They are all zero (no timeout) or generous by default; see the defaults table below.</li>
+  <li><strong>Middleware, outside in.</strong> Body limit and rate limit first, because they are the cheapest way to say no (<a href="#rate-limiting">Rate Limiting</a>). Security headers next, so every response gets them, including 403s and 404s. Then the CORS allowlist (answers preflights), then CSRF protection (rejects cross-site POSTs), then the router.</li>
+  <li><strong>Sinks.</strong> <code>html/template</code> escapes by context (<a href="#xss">XSS</a>); <code>database/sql</code> with <code>?</code> placeholders keeps data out of the SQL grammar (<a href="#sql-injection">SQL Injection</a>); a dedicated outbound client refuses private and link-local IPs at dial time (<a href="#ssrf">SSRF</a>).</li>
+</ol>
+<p>The order matters. A rate limiter placed after an expensive auth middleware still lets a flood burn CPU on auth. Security headers set inside one handler miss every response that never reaches it.</p>
+
+<h3>Threat → layer → control</h3>
+<table>
+  <tr><th>Threat</th><th>First layer that should stop it</th><th>Control</th><th>Backstop</th><th>Page</th></tr>
+  <tr><td>Volumetric / SYN flood</td><td>Edge</td><td>Anycast + scrubbing, SYN cookies</td><td>Origin reachable only from the edge</td><td><a href="#ddos-protection">DDoS Protection</a></td></tr>
+  <tr><td>L7 flood, scraping burst</td><td>Edge rate rules, then app</td><td>Per-IP / per-key token bucket, 429</td><td>Cheap endpoints, caches, cost alerts</td><td><a href="#rate-limiting">Rate Limiting</a></td></tr>
+  <tr><td>Slowloris, huge headers</td><td>Proxy, then <code>http.Server</code></td><td><code>ReadHeaderTimeout</code>, <code>MaxHeaderBytes</code></td><td>Connection limits at the LB</td><td><a href="#ddos-protection">DDoS Protection</a></td></tr>
+  <tr><td>Known exploit, scanner</td><td>WAF</td><td>CRS rules, virtual patch</td><td>Patched code and dependencies</td><td><a href="#waf">WAF</a></td></tr>
+  <tr><td>SQL injection</td><td>Code (sink)</td><td>Placeholders, allowlisted identifiers</td><td>WAF rules; least-privilege DB user</td><td><a href="#sql-injection">SQL Injection</a></td></tr>
+  <tr><td>XSS</td><td>Code (sink)</td><td><code>html/template</code>, sanitizer for rich text</td><td>CSP with nonces, <code>HttpOnly</code> cookies</td><td><a href="#xss">XSS</a></td></tr>
+  <tr><td>CSRF</td><td>Middleware</td><td><code>http.CrossOriginProtection</code> (Fetch Metadata)</td><td><code>SameSite=Lax</code> cookies</td><td><a href="#csrf">CSRF</a></td></tr>
+  <tr><td>Cross-origin data read</td><td>Middleware</td><td>Exact-match CORS allowlist, <code>Vary: Origin</code></td><td>Don't send credentials where not needed</td><td><a href="#cors">CORS</a></td></tr>
+  <tr><td>SSRF</td><td>Code (outbound client)</td><td>IP check in <code>net.Dialer.Control</code></td><td>Egress proxy / firewall, IMDSv2</td><td><a href="#ssrf">SSRF</a></td></tr>
+</table>
+<p>The pattern: injection bugs (SQLi, XSS, SSRF) are fixed where the data is <em>used</em>, and edge layers only reduce noise. Abuse of volume (floods, bursts, slow clients) is stopped as far out as possible, because every layer it reaches costs more.</p>
+
+<h3>Defaults to start with</h3>
+<p>These are the values in the Example (the test only shortens the header timeout). They are reasonable starting points, not standards: measure your own traffic and tune.</p>
+<table>
+  <tr><th>Setting</th><th>Start with</th><th>Go default / why</th></tr>
+  <tr><td><code>ReadHeaderTimeout</code></td><td>5 s</td><td>Zero, meaning no limit of its own (falls back to <code>ReadTimeout</code>, also zero). The slowloris fix.</td></tr>
+  <tr><td><code>ReadTimeout</code> / <code>WriteTimeout</code></td><td>10 s / 10 s</td><td>Zero. Raise <code>WriteTimeout</code> or use <code>http.ResponseController</code> for streaming routes (<a href="#timeouts">Timeouts</a>).</td></tr>
+  <tr><td><code>IdleTimeout</code></td><td>60 s</td><td>Falls back to <code>ReadTimeout</code>; idle keep-alives hold sockets.</td></tr>
+  <tr><td><code>MaxHeaderBytes</code></td><td>16 KiB</td><td><code>DefaultMaxHeaderBytes</code> is 1 MB.</td></tr>
+  <tr><td>Request body</td><td><code>http.MaxBytesHandler</code>, 1 MiB</td><td>No limit by default.</td></tr>
+  <tr><td>Rate limit</td><td>10 req/s, burst 20, per client</td><td>None. Key on authenticated user or API key when you have one.</td></tr>
+  <tr><td><code>Content-Security-Policy</code></td><td><code>script-src 'nonce-…' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'</code></td><td>Fresh nonce per response. Roll out with <code>Content-Security-Policy-Report-Only</code> first.</td></tr>
+  <tr><td><code>Strict-Transport-Security</code></td><td><code>max-age=63072000; includeSubDomains</code></td><td>Ramp up from a short <code>max-age</code>; browser preload lists need at least one year plus <code>preload</code> (<a href="https://hstspreload.org/">hstspreload.org</a>).</td></tr>
+  <tr><td>Other headers</td><td><code>X-Content-Type-Options: nosniff</code>, <code>Referrer-Policy: strict-origin-when-cross-origin</code></td><td>Cheap, and break almost nothing.</td></tr>
+  <tr><td>Session cookie</td><td><code>Secure; HttpOnly; SameSite=Lax</code></td><td>Defense in depth for CSRF and cookie theft.</td></tr>
+  <tr><td>CORS</td><td>Exact origin allowlist, <code>Vary: Origin</code>, <code>Max-Age: 600</code></td><td>No CORS headers at all unless a browser on another origin needs to read you.</td></tr>
+  <tr><td>Outbound client</td><td>5 s timeout, ≤ 3 redirects, no env proxy, dial-time IP check</td><td><code>http.DefaultClient</code> has no timeout and dials anything.</td></tr>
+  <tr><td>Database user</td><td>DML on its own tables only; no DDL, no file or admin rights</td><td>Limits the blast radius when an injection does land.</td></tr>
+</table>
+
+<h3>When one layer fails: an incident</h3>
+<p>Layers matter most on the day one of them is wrong. A <strong>hypothetical</strong> incident, with invented times and numbers:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 255" role="img" aria-label="Hypothetical incident timeline: WAF blocks a scanner, a stored XSS gets through via template.HTML, CSP refuses the inline script, CSP reports trigger an alert, then the fix and follow-up.">
+  <defs><marker id="arr-rwwd-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box ok" x="16" y="20" width="136" height="112" rx="8"/>
+  <text x="84" y="40" text-anchor="middle" class="title">Scanner blocked</text>
+  <text x="84" y="58" text-anchor="middle" class="small">SQLi probes on</text>
+  <text x="84" y="73" text-anchor="middle" class="small">/api/users: WAF</text>
+  <text x="84" y="88" text-anchor="middle" class="small">returns 403s,</text>
+  <text x="84" y="103" text-anchor="middle" class="small">nothing to do</text>
+  <path class="line" d="M84 132 V166"/>
+  <text x="84" y="190" text-anchor="middle" class="small">Day 0 10:02</text>
+  <path class="line" d="M152 76 H168" marker-end="url(#arr-rwwd-2)"/>
+  <rect class="box bad" x="170" y="20" width="136" height="112" rx="8"/>
+  <text x="238" y="40" text-anchor="middle" class="title">XSS is stored</text>
+  <text x="238" y="58" text-anchor="middle" class="small">profile bio shown</text>
+  <text x="238" y="73" text-anchor="middle" class="small">via template.HTML;</text>
+  <text x="238" y="88" text-anchor="middle" class="small">payload split so</text>
+  <text x="238" y="103" text-anchor="middle" class="small">no WAF rule fires</text>
+  <path class="line" d="M238 132 V166"/>
+  <text x="238" y="190" text-anchor="middle" class="small">Day 2 14:30</text>
+  <path class="line" d="M306 76 H322" marker-end="url(#arr-rwwd-2)"/>
+  <rect class="box ok" x="324" y="20" width="136" height="112" rx="8"/>
+  <text x="392" y="40" text-anchor="middle" class="title">CSP blocks it</text>
+  <text x="392" y="58" text-anchor="middle" class="small">inline script has</text>
+  <text x="392" y="73" text-anchor="middle" class="small">no nonce: refused;</text>
+  <text x="392" y="88" text-anchor="middle" class="small">browsers send</text>
+  <text x="392" y="103" text-anchor="middle" class="small">violation reports</text>
+  <path class="line" d="M392 132 V166"/>
+  <text x="392" y="190" text-anchor="middle" class="small">Day 2 14:31</text>
+  <path class="line" d="M460 76 H476" marker-end="url(#arr-rwwd-2)"/>
+  <rect class="box accent" x="478" y="20" width="136" height="112" rx="8"/>
+  <text x="546" y="40" text-anchor="middle" class="title">Alert fires</text>
+  <text x="546" y="58" text-anchor="middle" class="small">CSP reports jump</text>
+  <text x="546" y="73" text-anchor="middle" class="small">from ~0 to 400/h;</text>
+  <text x="546" y="88" text-anchor="middle" class="small">on-call finds the</text>
+  <text x="546" y="103" text-anchor="middle" class="small">one template</text>
+  <path class="line" d="M546 132 V166"/>
+  <text x="546" y="190" text-anchor="middle" class="small">Day 2 15:40</text>
+  <path class="line" d="M614 76 H630" marker-end="url(#arr-rwwd-2)"/>
+  <rect class="box ok" x="632" y="20" width="136" height="112" rx="8"/>
+  <text x="700" y="40" text-anchor="middle" class="title">Fix + follow-up</text>
+  <text x="700" y="58" text-anchor="middle" class="small">drop template.HTML,</text>
+  <text x="700" y="73" text-anchor="middle" class="small">sanitize, purge rows,</text>
+  <text x="700" y="88" text-anchor="middle" class="small">add a battery test,</text>
+  <text x="700" y="103" text-anchor="middle" class="small">postmortem</text>
+  <path class="line" d="M700 132 V166"/>
+  <text x="700" y="190" text-anchor="middle" class="small">Day 3</text>
+  <path class="line" d="M16 170 H764" marker-end="url(#arr-rwwd-2)"/>
+  <text x="390" y="222" text-anchor="middle" class="small">Without CSP: the script runs as every viewer. HttpOnly hides the session cookie,</text>
+  <text x="390" y="238" text-anchor="middle" class="small">but the script can still call the API with that cookie (post, change email, delete).</text>
+</svg>
+<figcaption>The WAF did its job on the noisy attack and missed the quiet one. The code had one bypass (<code>template.HTML</code> on a "trusted" field). CSP turned a breach into an alert. The follow-up fixes the sink, cleans the data and adds a regression test, instead of adding one more WAF rule.</figcaption>
+</figure>
+<p>Two lessons. First, every layer here caught or missed something, and the outcome depended on having more than one. Second, the CSP violation reports were the detection. Without reporting, the blocked attack would have been invisible, and the bug would have stayed until someone added <code>'unsafe-inline'</code> "to fix a broken widget". Send reports somewhere you <a href="#alerts">alert</a> on (<a href="#logging">Logging</a>).</p>
+
+<h2>Example</h2>
+<p>One Go app with five routes: user search (SQL), comments (stored HTML), <code>/api/me</code> (credentialed JSON), and a link preview that fetches a URL. <code>NewServer</code> builds it two ways. <code>Naked</code> is what a quick prototype looks like; <code>Hardened</code> adds every layer from the diagram that lives inside the process. The edge (CDN, scrubbing, WAF) is outside the process and covered on its own pages. Code is in <code>stack.go</code>; <code>go vet</code> is clean; deps are the standard library, <code>golang.org/x/time/rate</code> and the pure-Go <code>modernc.org/sqlite</code>.</p>
+
+<h3>1. The wiring</h3>
+<p>Read the middleware lines bottom to top: the last one wrapped is the first one to run. The naked build also reflects any <code>Origin</code> with credentials, the most common CORS mistake.</p>
+<pre><code>// NewServer wires the request path from the edge inwards. The CDN, DDoS
+// scrubbing and WAF sit in front of this process; everything below runs here.
+func NewServer(db *sql.DB, o Options) *http.Server {
+	a := &amp;app{db: db, o: o, fetch: http.DefaultClient}
+	if o.Hardened {
+		a.fetch = safeClient()
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/users", a.users)
+	mux.HandleFunc("GET /api/me", a.me)
+	mux.HandleFunc("POST /api/preview", a.preview)
+	mux.HandleFunc("GET /comments", a.listComments)
+	mux.HandleFunc("POST /comments", a.addComment)
+
+	var h http.Handler = mux
+	srv := &amp;http.Server{Handler: h}
+	if !o.Hardened {
+		h = naiveCORS(h)
+		srv.Handler = h
+		return srv // no timeouts, no limits: the defaults
+	}
+	h = http.NewCrossOriginProtection().Handler(h) // CSRF
+	h = corsAllowlist(h)                           // CORS
+	h = securityHeaders(h)                         // CSP nonce, HSTS, nosniff
+	h = perIPLimit(h, 10, 20)                      // burst control
+	h = http.MaxBytesHandler(h, 1&lt;&lt;20)             // 1 MiB bodies
+	srv.Handler = h
+	srv.ReadHeaderTimeout = o.HeaderTimeout // slowloris
+	srv.ReadTimeout = 10 * time.Second
+	srv.WriteTimeout = 10 * time.Second
+	srv.IdleTimeout = 60 * time.Second
+	srv.MaxHeaderBytes = 16 &lt;&lt; 10
+	return srv
+}</code></pre>
+<p>The handlers branch on <code>Hardened</code> at each sink: <code>fmt.Sprintf</code> vs a <code>?</code> placeholder, <code>text/template</code> vs <code>html/template</code>, <code>http.DefaultClient</code> vs the safe client.</p>
+
+<h3>2. Headers on every response</h3>
+<p>Set in middleware, so 403s from the CSRF check and 404s from the router get them too. The nonce goes into the request context for the template:</p>
+<pre><code>func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 16)
+		rand.Read(b)
+		nonce := base64.StdEncoding.EncodeToString(b)
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'nonce-"+nonce+
+			"' 'strict-dynamic'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), nonceKey{}, nonce)))
+	})
+}</code></pre>
+
+<h3>3. The outbound client</h3>
+<p>The IP is checked in <code>Control</code>, after DNS resolution, on the address actually being dialed. That covers redirects and DNS rebinding, which a check on the URL string can't:</p>
+<pre><code>// AllowedIP is the dial-time decision: public unicast only.
+func AllowedIP(ip netip.Addr) bool {
+	ip = ip.Unmap() // ::ffff:127.0.0.1 is 127.0.0.1
+	return ip.IsGlobalUnicast() &amp;&amp; !ip.IsPrivate() &amp;&amp; !ip.IsLoopback() &amp;&amp;
+		!ip.IsLinkLocalUnicast() // 169.254.0.0/16 holds cloud metadata
+}
+func safeClient() *http.Client {
+	d := &amp;net.Dialer{
+		Timeout: 3 * time.Second,
+		// Control runs after DNS, on the exact IP being dialed, for every
+		// connection, including ones made while following redirects.
+		Control: func(_, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil || !AllowedIP(ap.Addr()) {
+				return errBlocked
+			}
+			return nil
+		},
+	}
+	return &amp;http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &amp;http.Transport{
+			Proxy:       nil, // no env proxy that would dial for us
+			DialContext: d.DialContext,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) &gt;= 3 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
+	}
+}</code></pre>
+
+<h3>4. The attack battery</h3>
+<p>A test starts both builds on <code>127.0.0.1</code>, plus a fake internal admin server, and runs the same seven attacks against each. Part of it:</p>
+<pre><code>func battery(t *testing.T, base, adminURL string) map[string]string {
+	out := map[string]string{}
+
+	// 1. SQL injection: a classic tautology in a query parameter.
+	body, _ := get(t, base+"/api/users?"+url.Values{"name": {"' OR '1'='1"}}.Encode(), nil)
+	out["sqli"] = fmt.Sprintf("%d rows returned", strings.Count(body, &#96;"email"&#96;))
+
+	// 2. Stored XSS: post a script, then load the page that shows comments.
+	post(t, base+"/comments", url.Values{"body": {"&lt;script&gt;alert(1)&lt;/script&gt;"}}, nil)
+	page, h := get(t, base+"/comments", nil)
+	if strings.Contains(page, "&lt;script&gt;alert(1)") {
+		out["stored-xss"] = "raw &lt;script&gt; in page, no CSP"
+	} else if strings.Contains(page, "&amp;lt;script&amp;gt;") &amp;&amp; h.Get("Content-Security-Policy") != "" {
+		out["stored-xss"] = "escaped (&amp;lt;script&amp;gt;) + CSP nonce"
+	}
+
+	// 3. CSRF: a form on another site posting with the victim's cookies.
+	code := post(t, base+"/comments", url.Values{"body": {"spam"}}, http.Header{
+		"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://evil.example"}})
+	out["csrf"] = fmt.Sprint(code, " ", http.StatusText(code))
+	// … CORS, SSRF, slow headers and burst follow the same pattern</code></pre>
+<p>Real output from one laptop run (the slow-header test uses a 1 s <code>ReadHeaderTimeout</code> to keep the test quick):</p>
+<pre><code>$ go test -v -count=1 .
+=== RUN   TestAttackBattery
+ATTACK        NAKED                                    HARDENED
+sqli          3 rows returned                          0 rows returned
+stored-xss    raw &lt;script&gt; in page, no CSP             escaped (&amp;lt;script&amp;gt;) + CSP nonce
+csrf          201 Created                              403 Forbidden
+cors          ACAO: https://evil.example, creds: true  no ACAO header (browser hides body)
+ssrf          200 "internal admin: dele…"              403 "blocked destination"
+slow-headers  conn still held after 3s                 server closed it after 1.0s
+burst         0/50 got 429                             30/50 got 429
+dial decision for 169.254.169.254: allowed=false (decided, never requested)
+--- PASS: TestAttackBattery (4.01s)
+PASS
+ok  	example.com/rwwd	4.209s</code></pre>
+<p>How to read it, row by row:</p>
+<ul>
+  <li><strong>sqli</strong>: the tautology dumped all 3 users from the naked build; the placeholder made it a search for a user literally named <code>' OR '1'='1</code>.</li>
+  <li><strong>stored-xss</strong>: <code>text/template</code> wrote the script tag verbatim; <code>html/template</code> escaped it, and the response also carries a nonce CSP as a second line.</li>
+  <li><strong>csrf</strong>: a cross-site form post created a comment on the naked build; <code>CrossOriginProtection</code> refused it from <code>Sec-Fetch-Site: cross-site</code> alone. No tokens needed.</li>
+  <li><strong>cors</strong>: the naked build told browsers that <code>evil.example</code> may read <code>/api/me</code> with cookies. The allowlist sends nothing, so the browser keeps the response from the page's script.</li>
+  <li><strong>ssrf</strong>: the naked preview fetched the internal admin page and handed it to the attacker; the safe client refused to dial a loopback IP. The cloud metadata address is checked as a decision only; the test never sends a request to it.</li>
+  <li><strong>slow-headers</strong>: with no <code>ReadHeaderTimeout</code>, a half-sent request holds a connection (and a goroutine) for as long as the client likes. With it, the server hangs up after 1 s.</li>
+  <li><strong>burst</strong>: with burst 20 and a few tokens already spent by earlier attacks, 30 of 50 back-to-back requests got 429.</li>
+</ul>
+
+<h3>5. Replaying the incident in a real browser</h3>
+<p>To check that CSP really stops the stored payload, a tiny server renders the attacker's comment through <code>template.HTML</code> (the bug from the timeline), once without CSP and once with the stack's policy. Headless Chrome loads each page and dumps the DOM after scripts run:</p>
+<pre><code>// The attacker's stored comment, as it sits in the database.
+const stored = &#96;&lt;script&gt;document.title = "pwned: " + document.cookie&lt;/script&gt;&#96;
+
+var page = template.Must(template.New("p").Parse(
+	&#96;&lt;html&gt;&lt;head&gt;&lt;title&gt;comments&lt;/title&gt;&lt;/head&gt;&lt;body&gt;
+&lt;p&gt;{{.Comment}}&lt;/p&gt;
+&lt;script nonce="{{.Nonce}}"&gt;console.log("app script ran")&lt;/script&gt;
+&lt;/body&gt;&lt;/html&gt;&#96;))
+
+func render(w http.ResponseWriter, nonce string) {
+	page.Execute(w, map[string]any{
+		"Comment": template.HTML(stored), // BUG: "it's already sanitized"
+		"Nonce":   nonce,
+	})
+}</code></pre>
+<p>Real output, with Chrome's log prefixes shortened to <code>CONSOLE</code> and the long violation message trimmed with <code>…</code>:</p>
+<pre><code>$ chrome --headless --dump-dom http://127.0.0.1:18431/nocsp
+CONSOLE "app script ran", source: http://127.0.0.1:18431/nocsp (3)
+&lt;html&gt;&lt;head&gt;&lt;title&gt;pwned: &lt;/title&gt;&lt;/head&gt;&lt;body&gt;
+&lt;p&gt;&lt;script&gt;document.title = "pwned: " + document.cookie&lt;/script&gt;&lt;/p&gt;
+&lt;script nonce="n0nce"&gt;console.log("app script ran")&lt;/script&gt;
+$ chrome --headless --dump-dom http://127.0.0.1:18431/csp
+CONSOLE "Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-n0nce' 'strict-dynamic''. … The action has been blocked.", source: http://127.0.0.1:18431/csp (2)
+CONSOLE "app script ran", source: http://127.0.0.1:18431/csp (3)
+&lt;html&gt;&lt;head&gt;&lt;title&gt;comments&lt;/title&gt;&lt;/head&gt;&lt;body&gt;
+&lt;p&gt;&lt;script&gt;document.title = "pwned: " + document.cookie&lt;/script&gt;&lt;/p&gt;
+&lt;script nonce=""&gt;console.log("app script ran")&lt;/script&gt;</code></pre>
+<p>Without CSP the injected script ran and rewrote the title. With CSP, the injected tag is still in the DOM (the bug is still there) but Chrome refused to run it, while the app's own nonced script still ran. Chrome also hides the nonce value from the DOM (<code>nonce=""</code>) so injected markup can't read it and reuse it. That is the right mental model: CSP doesn't remove the bug, it takes away the payoff. The fix is still deleting <code>template.HTML</code>.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Relying on one layer.</strong> "We have a WAF" or "we use an ORM" each leave whole classes open. Map every threat to a first control and a backstop, like the table above, and look for empty cells.</li>
+  <li><strong>WAF rules instead of fixes.</strong> A virtual patch buys days, not a pass. Payloads can be encoded, split across fields or sent in a part of the body the WAF doesn't inspect. Open a ticket to fix the sink the same day you add the rule.</li>
+  <li><strong>Mixing up CORS and CSRF.</strong> CORS decides who may <em>read</em> a response in a browser; it does not stop the request from being sent. CSRF protection decides whether a cross-site <em>write</em> is accepted. A permissive CORS policy can even break your CSRF defense, by letting another origin read the token.</li>
+  <li><strong>Security headers on some routes only.</strong> Headers set in one handler skip error pages, static files and the route someone adds next month. Set them in the outermost middleware (or at the proxy) and assert them in a test.</li>
+  <li><strong>Middleware in the wrong order.</strong> CSRF checks after the handler ran, or rate limits after an expensive auth lookup, protect nothing. Cheap rejections go first.</li>
+  <li><strong>Forgetting the server's own defaults.</strong> Zero timeouts and a 1 MB header limit are fine for a demo and bad on the internet. They are the cheapest fix on this page.</li>
+  <li><strong>CSP that can't fail safely.</strong> <code>'unsafe-inline'</code> or wide host allowlists make the policy decorative. Use nonces or hashes, start in report-only mode, and actually read the reports.</li>
+  <li><strong>Rate limits keyed on a spoofable header.</strong> Trusting <code>X-Forwarded-For</code> from anyone lets one client be a thousand IPs. Only trust it from your own proxies, and prefer user or API-key keys when available.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Defend in layers along the request path: edge for volume, WAF for known noise, server settings and middleware for protocol abuse, and the code at each sink for injection.</li>
+  <li>Fix injection bugs where data is used (templates, SQL, outbound dials). Edge layers reduce noise; they are never the fix.</li>
+  <li>Put cross-cutting controls (headers, rate limits, CSRF, CORS) in middleware, in a deliberate order, so no route can forget them.</li>
+  <li>Keep an attack battery in your tests that runs against the real handler chain, so a regression in any layer fails CI.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#waf">WAF</a> · <a href="#ddos-protection">DDoS Protection</a> · <a href="#xss">XSS</a> · <a href="#sql-injection">SQL Injection</a> · <a href="#ssrf">SSRF</a> · <a href="#rate-limiting">Rate Limiting</a></p>
+`;
