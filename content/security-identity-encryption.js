@@ -954,3 +954,358 @@ other redirect_uri: 400 Bad Request</code></pre>
 
 <p><strong>Related:</strong> <a href="#jwt-rotation">JWT &amp; Key Rotation</a> · <a href="#iam">IAM</a> · <a href="#csrf">CSRF</a> · <a href="#xss">XSS</a> · <a href="#api-gateways">API Gateways</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
 `;
+CONTENT["jwt-rotation"] = `
+<p class="tldr"><strong>TL;DR</strong>: A JWT is a small signed JSON document: <code>header.payload.signature</code>. Any service with the issuer's <em>public</em> key can check it without calling anyone, which is why APIs love it. Think of a banknote: anyone can check the watermark, nobody can print one without the plate. Rotating the plate (the signing key) safely means <strong>publish the new key first, switch signing later, retire the old key last</strong>, and every verifier must pin the algorithm and check <code>exp</code>, <code>iss</code> and <code>aud</code>.</p>
+
+<h2>The problem it solves</h2>
+<p>With opaque tokens, every API call costs a lookup: "is token <code>8f3a…</code> valid, and whose is it?" against the auth server or a shared session store. A JWT carries the answer inside it, signed. The API verifies the signature with a public key it cached once and reads the claims: no network call, no shared database. The cost moves elsewhere: you cannot easily "un-issue" a JWT, every verifier has to validate it correctly, and the signing keys must be rotated without logging everybody out. This page is about doing those three things right. Where tokens come from (login, scopes, refresh) is <a href="#oauth">OAuth &amp; OIDC</a>.</p>
+
+<h2>How it works</h2>
+<p><strong>Anatomy.</strong> RFC 7519 defines the JWT claims; RFC 7515 (JWS) defines the signed form. Each of the three parts is base64url without padding. Below is the token our Go example mints, decoded:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="A JWT is three base64url parts separated by dots: header with alg, kid and typ; payload with iss, sub, aud, exp, nbf, iat; and a signature over the first two parts made with the issuer's private key.">
+  <defs><marker id="arr-jwt-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="390" y="22" text-anchor="middle" class="title">header . payload . signature</text>
+  <rect class="box accent" x="20" y="36" width="200" height="34" rx="6"/>
+  <text x="120" y="57" text-anchor="middle" class="small">eyJhbGciOiJSUzI1NiIs…</text>
+  <text x="232" y="60" text-anchor="middle" class="title">.</text>
+  <rect class="box ok" x="245" y="36" width="290" height="34" rx="6"/>
+  <text x="390" y="57" text-anchor="middle" class="small">eyJpc3MiOiJodHRwczovL2F1dGgu…</text>
+  <text x="547" y="60" text-anchor="middle" class="title">.</text>
+  <rect class="box bad" x="560" y="36" width="200" height="34" rx="6"/>
+  <text x="660" y="57" text-anchor="middle" class="small">256 bytes, base64url</text>
+  <path class="line" d="M120 70 V96" marker-end="url(#arr-jwt-1)"/>
+  <path class="line" d="M390 70 V96" marker-end="url(#arr-jwt-1)"/>
+  <path class="line" d="M660 70 V96" marker-end="url(#arr-jwt-1)"/>
+  <rect class="box accent" x="20" y="98" width="200" height="128" rx="8"/>
+  <text x="120" y="120" text-anchor="middle" class="title">header (JOSE)</text>
+  <text x="36" y="146" class="small">"alg": "RS256"</text>
+  <text x="36" y="166" class="small">"kid": "2026-01"  ← which key</text>
+  <text x="36" y="186" class="small">"typ": "JWT"</text>
+  <text x="120" y="212" text-anchor="middle" class="small">how to verify me</text>
+  <rect class="box ok" x="245" y="98" width="290" height="128" rx="8"/>
+  <text x="390" y="120" text-anchor="middle" class="title">payload (claims)</text>
+  <text x="261" y="142" class="small">"iss": "https://auth.example"</text><text x="519" y="142" text-anchor="end" class="small">issuer</text>
+  <text x="261" y="159" class="small">"sub": "alice"</text><text x="519" y="159" text-anchor="end" class="small">subject</text>
+  <text x="261" y="176" class="small">"aud": ["orders-api"]</text><text x="519" y="176" text-anchor="end" class="small">audience</text>
+  <text x="261" y="193" class="small">"exp": 1767258900</text><text x="519" y="193" text-anchor="end" class="small">09:15Z expiry</text>
+  <text x="261" y="210" class="small">"nbf", "iat": 1767258000</text><text x="519" y="210" text-anchor="end" class="small">09:00Z</text>
+  <rect class="box bad" x="560" y="98" width="200" height="128" rx="8"/>
+  <text x="660" y="120" text-anchor="middle" class="title">signature</text>
+  <text x="660" y="146" text-anchor="middle" class="small">RS256 = RSA PKCS#1 v1.5</text>
+  <text x="660" y="164" text-anchor="middle" class="small">over SHA-256 of the bytes</text>
+  <text x="660" y="182" text-anchor="middle" class="small">"header.payload"</text>
+  <text x="660" y="200" text-anchor="middle" class="small">made with the issuer's</text>
+  <text x="660" y="216" text-anchor="middle" class="small">private key</text>
+  <rect class="box muted" x="20" y="244" width="740" height="44" rx="8"/>
+  <text x="390" y="263" text-anchor="middle" class="small">base64url is an encoding, not encryption: anyone holding the token can read the header and payload.</text>
+  <text x="390" y="279" text-anchor="middle" class="small">The signature only proves who made it and that nobody changed a byte. Never put secrets or needless PII in claims.</text>
+</svg>
+<figcaption>Real header and payload from the example run. The registered claims are short on purpose: <code>iss</code>, <code>sub</code>, <code>aud</code>, <code>exp</code>, <code>nbf</code>, <code>iat</code>, <code>jti</code> (a unique token id).</figcaption>
+</figure>
+<p><strong>Shared vs asymmetric keys.</strong> HS256 is an HMAC: the same secret signs and verifies, so every API that can verify a token can also forge one. Use it only when issuer and verifier are the same service. RS256, PS256, ES256 and EdDSA use a key pair: the issuer keeps the private key, and every API gets the public key. That is what makes "many APIs, one issuer" safe.</p>
+<table>
+  <tr><th><code>alg</code></th><th>What it is</th><th>Keys</th><th>Signature size</th><th>Notes</th></tr>
+  <tr><td><strong>HS256</strong></td><td>HMAC-SHA-256</td><td>one shared secret, at least 256 bits (RFC 7518)</td><td>32 bytes</td><td>verifier can forge; a weak secret can be brute-forced offline from any token</td></tr>
+  <tr><td><strong>RS256</strong></td><td>RSA PKCS#1 v1.5 + SHA-256</td><td>RSA key pair, 2048 bits or more</td><td>256 bytes (2048-bit key)</td><td>supported everywhere; the most common choice for OIDC providers</td></tr>
+  <tr><td><strong>PS256</strong></td><td>RSA-PSS + SHA-256</td><td>RSA key pair</td><td>256 bytes</td><td>a more modern RSA padding; a bit less widely supported</td></tr>
+  <tr><td><strong>ES256</strong></td><td>ECDSA on P-256 + SHA-256</td><td>EC key pair (small)</td><td>64 bytes</td><td>short tokens; needs a good random number per signature (or deterministic RFC 6979)</td></tr>
+  <tr><td><strong>EdDSA / Ed25519</strong></td><td>Ed25519 (RFC 8037)</td><td>EC key pair (small)</td><td>64 bytes</td><td>fast, deterministic; RFC 9864 (Oct 2025) deprecates the generic <code>EdDSA</code> name in favor of <code>Ed25519</code>, so check what your libraries accept</td></tr>
+  <tr><td><strong>none</strong></td><td>no signature</td><td>none</td><td>0</td><td>never accept it; good libraries refuse it unless you opt in</td></tr>
+</table>
+
+<p><strong><code>kid</code> and JWKS.</strong> The issuer publishes its public keys as a JWK Set (RFC 7517) at a URL, usually found through OIDC discovery (<code>jwks_uri</code>). Each key has a <code>kid</code>; each token's header names the <code>kid</code> that signed it. The verifier caches the set and picks the key by <code>kid</code>. If a token arrives with an unknown <code>kid</code>, the issuer has probably just rotated, so the verifier refetches once, but with a rate limit: otherwise an attacker sends random <code>kid</code>s and turns your API into a JWKS flood.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="The issuer publishes public keys at its JWKS URL. The API reads the token's kid; if the key is cached it verifies; if not, it refetches the JWKS at most once per minute; if still unknown it rejects with 401.">
+  <defs><marker id="arr-jwt-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="20" y="20" width="200" height="70" rx="8"/>
+  <text x="120" y="44" text-anchor="middle" class="title">issuer (IdP)</text>
+  <text x="120" y="63" text-anchor="middle" class="small">private keys: 2026-01, 2026-02</text>
+  <text x="120" y="79" text-anchor="middle" class="small">signs with exactly one</text>
+  <path class="line" d="M120 90 V128" marker-end="url(#arr-jwt-2)"/>
+  <text x="128" y="114" class="small">publishes public halves</text>
+  <rect class="box" x="20" y="130" width="200" height="70" rx="8"/>
+  <text x="120" y="154" text-anchor="middle" class="title">JWKS (RFC 7517)</text>
+  <text x="120" y="172" text-anchor="middle" class="small">/.well-known/jwks.json</text>
+  <text x="120" y="188" text-anchor="middle" class="small">{"keys":[{kid, n, e, alg}…]}</text>
+  <rect class="box" x="300" y="14" width="160" height="42" rx="8"/>
+  <text x="380" y="40" text-anchor="middle">request + JWT</text>
+  <path class="line" d="M380 56 V94" marker-end="url(#arr-jwt-2)"/>
+  <rect class="box" x="290" y="96" width="180" height="44" rx="8"/>
+  <text x="380" y="116" text-anchor="middle">alg in allowlist?</text>
+  <text x="380" y="132" text-anchor="middle" class="small">read kid from header</text>
+  <path class="line" d="M470 118 H538" marker-end="url(#arr-jwt-2)"/>
+  <text x="504" y="110" text-anchor="middle" class="small">lookup</text>
+  <rect class="box" x="540" y="96" width="220" height="44" rx="8"/>
+  <text x="650" y="116" text-anchor="middle">kid in cached keys?</text>
+  <text x="650" y="132" text-anchor="middle" class="small">cache max-age 10 min</text>
+  <path class="line ok" d="M700 140 V228" marker-end="url(#arr-jwt-2)"/>
+  <text x="708" y="186" class="small">yes</text>
+  <path class="line" d="M600 140 V186 H472" marker-end="url(#arr-jwt-2)"/>
+  <text x="608" y="166" class="small">no</text>
+  <rect class="box" x="280" y="162" width="190" height="52" rx="8"/>
+  <text x="375" y="184" text-anchor="middle">refetch JWKS once</text>
+  <text x="375" y="202" text-anchor="middle" class="small">at most 1 per minute</text>
+  <path class="line dashed" d="M280 188 H222" marker-end="url(#arr-jwt-2)"/>
+  <path class="line ok" d="M470 204 H610 V228" marker-end="url(#arr-jwt-2)"/>
+  <text x="535" y="220" text-anchor="middle" class="small">found now</text>
+  <path class="line bad" d="M375 214 V260" marker-end="url(#arr-jwt-2)"/>
+  <text x="383" y="242" class="small">still unknown</text>
+  <rect class="box ok" x="560" y="230" width="200" height="88" rx="8"/>
+  <text x="660" y="250" text-anchor="middle" class="title">verify signature</text>
+  <text x="660" y="268" text-anchor="middle" class="small">then exp, nbf (with leeway),</text>
+  <text x="660" y="284" text-anchor="middle" class="small">iss, aud; then scopes</text>
+  <text x="660" y="304" text-anchor="middle" class="small">→ 200 or 401/403</text>
+  <rect class="box bad" x="280" y="262" width="190" height="54" rx="8"/>
+  <text x="375" y="285" text-anchor="middle" class="title">401</text>
+  <text x="375" y="303" text-anchor="middle" class="small">unknown kid</text>
+</svg>
+<figcaption>The verifier never trusts the token to tell it which algorithm to run: it checks <code>alg</code> against its own allowlist first and uses only keys from the issuer's JWKS.</figcaption>
+</figure>
+<p><strong>The validation checklist</strong> (RFC 8725, the JWT Best Current Practices):</p>
+<ul>
+  <li><strong>Algorithm allowlist</strong>, fixed in your config: e.g. only <code>RS256</code>. A key is used with one algorithm only.</li>
+  <li><strong>Signature</strong> with a key from the expected issuer's JWKS, chosen by <code>kid</code>.</li>
+  <li><strong><code>exp</code></strong> required and in the future; <strong><code>nbf</code></strong> in the past; allow a small leeway (30–60 s) for <a href="#clock-skew">clock skew</a>.</li>
+  <li><strong><code>iss</code></strong> equals the issuer you trust; <strong><code>aud</code></strong> contains <em>this</em> API. Without the audience check, a token for another service works on yours.</li>
+  <li>Then authorization: scopes, roles and tenant from the claims (<a href="#iam">IAM</a>).</li>
+</ul>
+
+<h3>Rotating signing keys</h3>
+<p>Rotate on a schedule (for example every 30–90 days) so the procedure is routine when you need it in a hurry after a leak. The safe order has three steps, each waiting for a cache or a token lifetime to run out:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 340" role="img" aria-label="Rotation timeline: publish key 2 while key 1 still signs; after the JWKS cache max-age, sign with key 2; after the longest key-1 token has expired, retire key 1. Retiring key 1 before that rejects valid tokens.">
+  <defs><marker id="arr-jwt-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line dashed" d="M220 28 V232"/>
+  <path class="line dashed" d="M380 28 V232"/>
+  <path class="line dashed" d="M580 28 V232"/>
+  <text x="20" y="60" class="title">key 2026-01</text>
+  <rect class="box ok" x="140" y="40" width="440" height="22" rx="4"/>
+  <text x="480" y="55" text-anchor="middle" class="small">published in JWKS</text>
+  <rect class="box accent" x="140" y="66" width="240" height="22" rx="4"/>
+  <text x="300" y="81" text-anchor="middle" class="small">signs new tokens</text>
+  <text x="20" y="130" class="title">key 2026-02</text>
+  <rect class="box ok" x="220" y="110" width="520" height="22" rx="4"/>
+  <text x="660" y="125" text-anchor="middle" class="small">published in JWKS</text>
+  <rect class="box accent" x="380" y="136" width="360" height="22" rx="4"/>
+  <text x="660" y="151" text-anchor="middle" class="small">signs new tokens</text>
+  <text x="20" y="196" class="title">token A</text>
+  <rect class="box muted" x="360" y="182" width="200" height="22" rx="4"/>
+  <text x="460" y="197" text-anchor="middle" class="small">kid 2026-01, valid 15 min</text>
+  <path class="line" d="M140 232 H750" marker-end="url(#arr-jwt-3)"/>
+  <text x="740" y="250" text-anchor="end" class="small">time</text>
+  <text x="220" y="252" text-anchor="middle">1. publish</text>
+  <text x="220" y="268" text-anchor="middle" class="small">add key 2 to JWKS</text>
+  <text x="380" y="252" text-anchor="middle">2. switch</text>
+  <text x="380" y="268" text-anchor="middle" class="small">sign with key 2</text>
+  <text x="580" y="252" text-anchor="middle">3. retire</text>
+  <text x="580" y="268" text-anchor="middle" class="small">remove key 1</text>
+  <text x="300" y="292" text-anchor="middle" class="small">wait ≥ JWKS cache max-age</text>
+  <text x="480" y="292" text-anchor="middle" class="small">wait ≥ token TTL + leeway</text>
+  <rect class="box bad" x="385" y="304" width="190" height="28" rx="6"/>
+  <text x="480" y="322" text-anchor="middle" class="small">retire here = mass logout</text>
+</svg>
+<figcaption>Step 1 before step 2 so no verifier sees a token signed with a key it has never fetched. Step 3 only after the last key-1 token has expired.</figcaption>
+</figure>
+<p>For an <em>emergency</em> rotation (the private key leaked), you skip the waits: switch and retire at once, accept that every user signs in again, and treat it as an incident. That forced logout is the price of a leak, not of routine rotation.</p>
+
+<h3>Revocation</h3>
+<p>A signed JWT stays valid until <code>exp</code>, even after logout. Your options:</p>
+<table>
+  <tr><th>Option</th><th>How</th><th>Cost</th></tr>
+  <tr><td><strong>Short TTL + refresh</strong></td><td>access tokens live 5–15 min; revoke the refresh token at the auth server</td><td>worst case, a revoked user keeps access for one TTL</td></tr>
+  <tr><td><strong>Denylist by <code>jti</code></strong></td><td>store revoked token ids until their <code>exp</code>; check on each request</td><td>a lookup per request again, but a tiny set (only revoked tokens)</td></tr>
+  <tr><td><strong>Introspection</strong> (RFC 7662)</td><td>ask the auth server for each token, or use opaque tokens</td><td>a network call per request; cache briefly</td></tr>
+  <tr><td><strong>Retire the key</strong></td><td>remove the <code>kid</code> from the JWKS</td><td>kills every token signed with it: emergency only</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>A full rotation with <code>github.com/golang-jwt/jwt/v5</code> (v5.4.0), an <code>httptest</code> JWKS endpoint, 2048-bit RSA keys made at runtime, and a fake clock so the output is stable. The issuer mints 15-minute tokens with the current <code>kid</code>:</p>
+<pre><code>// Mint issues a 15-minute access token for sub, audience "orders-api".
+func (is *Issuer) Mint(sub string) string {
+	is.mu.Lock()
+	defer is.mu.Unlock()
+	now := is.Now()
+	t := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.RegisteredClaims{
+		Issuer: is.URL, Subject: sub, Audience: jwt.ClaimStrings{"orders-api"},
+		IssuedAt: jwt.NewNumericDate(now), NotBefore: jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(15 * time.Minute)),
+	})
+	t.Header["kid"] = is.signKID
+	s, err := t.SignedString(is.keys[is.signKID])
+	if err != nil {
+		panic(err)
+	}
+	return s
+}</code></pre>
+<p>The API side: a cached key set with refetch-on-unknown-<code>kid</code> and a rate limit, and one parser call with the whole checklist. (<code>fetch</code>, not shown, downloads the JWKS and keeps only <code>RSA</code>/<code>RS256</code>/<code>sig</code> keys.)</p>
+<pre><code>// KeySet is the API's cached copy of the issuer's JWKS.
+type KeySet struct {
+	JWKSURL    string
+	Now        func() time.Time
+	MaxAge     time.Duration // refresh the cache at least this often
+	MinRefetch time.Duration // but never refetch more often than this
+	mu         sync.Mutex
+	keys       map[string]*rsa.PublicKey
+	fetchedAt  time.Time
+	Fetches    int
+}
+
+// Key is a jwt.Keyfunc: look up the token's kid, refetching the JWKS once
+// if the kid is unknown (the issuer may have just rotated).
+func (ks *KeySet) Key(t *jwt.Token) (any, error) {
+	kid, _ := t.Header["kid"].(string)
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	age := ks.Now().Sub(ks.fetchedAt)
+	if _, ok := ks.keys[kid]; (!ok &amp;&amp; age &gt;= ks.MinRefetch) || age &gt;= ks.MaxAge {
+		if err := ks.fetch(); err != nil {
+			return nil, err
+		}
+	}
+	if k, ok := ks.keys[kid]; ok {
+		return k, nil
+	}
+	return nil, fmt.Errorf("unknown kid %q", kid)
+}
+
+// Verify is the API's whole validation checklist in one parser.
+func Verify(ks *KeySet, issuer, token string) (*jwt.RegisteredClaims, error) {
+	claims := &amp;jwt.RegisteredClaims{}
+	_, err := jwt.ParseWithClaims(token, claims, ks.Key,
+		jwt.WithValidMethods([]string{"RS256"}), // alg allowlist: no none, no HS256
+		jwt.WithIssuer(issuer),
+		jwt.WithAudience("orders-api"),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(30*time.Second), // small clock skew allowance
+		jwt.WithTimeFunc(ks.Now),
+	)
+	return claims, err
+}</code></pre>
+<p>The run: normal rotation, junk <code>kid</code>s, both algorithm attacks, expiry, and a key that was stolen and used after retirement:</p>
+<pre><code>func Example_keyRotation() {
+	clock := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	now := func() time.Time { return clock }
+
+	is := &amp;Issuer{Now: now}
+	srv := httptest.NewServer(is)
+	defer srv.Close()
+	is.URL = srv.URL
+	ks := &amp;KeySet{JWKSURL: srv.URL, Now: now, MaxAge: 10 * time.Minute, MinRefetch: time.Minute}
+	check := func(label, tok string) {
+		c, err := Verify(ks, is.URL, tok)
+		if err != nil {
+			fmt.Printf("%-31s fetches=%d&#92;n    REJECTED: %v&#92;n", label, ks.Fetches, err)
+			return
+		}
+		fmt.Printf("%-31s fetches=%d&#92;n    ok, sub=%s&#92;n", label, ks.Fetches, c.Subject)
+	}
+
+	key1, key2 := newKey(), newKey()
+	is.Publish("2026-01", key1)
+	is.SignWith("2026-01")
+	tokA := is.Mint("alice")
+	check("09:00 token A (kid 2026-01)", tokA)
+
+	// Rotation step 1: publish key 2, keep signing with key 1.
+	is.Publish("2026-02", key2)
+	// Step 2 (5 minutes later): start signing with key 2.
+	clock = clock.Add(5 * time.Minute)
+	is.SignWith("2026-02")
+	tokB := is.Mint("bob")
+	check("09:05 token B (kid 2026-02)", tokB) // unknown kid -&gt; one refetch
+	check("09:05 token A, overlap", tokA)      // old key still published
+
+	// Garbage kids must not turn into a JWKS flood.
+	forged := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"sub": "mallory"})
+	forged.Header["kid"] = "no-such-kid"
+	junk, _ := forged.SignedString(newKey())
+	check("09:05 junk kid", junk)
+	check("09:05 junk kid again", junk) // last fetch &lt; MinRefetch ago: no new fetch
+
+	// Algorithm confusion: HS256, HMAC secret = the public RSA key (it is public!).
+	pub, _ := x509.MarshalPKIXPublicKey(&amp;key2.PublicKey)
+	hs := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "mallory",
+		"iss": is.URL, "aud": "orders-api", "exp": clock.Add(time.Hour).Unix()})
+	hs.Header["kid"] = "2026-02"
+	hsTok, _ := hs.SignedString(pem.EncodeToMemory(&amp;pem.Block{Type: "PUBLIC KEY", Bytes: pub}))
+	check("09:05 alg confusion (HS256)", hsTok)
+	none := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{"sub": "mallory"})
+	noneTok, _ := none.SignedString(jwt.UnsafeAllowNoneSignatureType)
+	check("09:05 alg none", noneTok)
+
+	// Token A expires at 09:15 (+30 s leeway).
+	clock = clock.Add(11 * time.Minute)
+	check("09:16 token A", tokA)
+
+	// Step 3: every key-1 token has expired, so retire key 1.
+	is.Retire("2026-01")
+	// Someone still holding key 1 mints a fresh token after retirement.
+	is.Publish("2026-01", key1)
+	is.SignWith("2026-01")
+	stale := is.Mint("alice")
+	is.Retire("2026-01")
+	is.SignWith("2026-02")
+	clock = clock.Add(10 * time.Minute) // cache MaxAge passes: JWKS refreshed
+	check("09:26 fresh token, retired key", stale)
+	check("09:26 new token B2", is.Mint("bob"))
+}</code></pre>
+<pre><code># go test: the pinned // Output: block (passes)
+09:00 token A (kid 2026-01)     fetches=1
+    ok, sub=alice
+09:05 token B (kid 2026-02)     fetches=2
+    ok, sub=bob
+09:05 token A, overlap          fetches=2
+    ok, sub=alice
+09:05 junk kid                  fetches=2
+    REJECTED: token is unverifiable: error while executing keyfunc: unknown kid "no-such-kid"
+09:05 junk kid again            fetches=2
+    REJECTED: token is unverifiable: error while executing keyfunc: unknown kid "no-such-kid"
+09:05 alg confusion (HS256)     fetches=2
+    REJECTED: token signature is invalid: signing method HS256 is invalid
+09:05 alg none                  fetches=2
+    REJECTED: token signature is invalid: signing method none is invalid
+09:16 token A                   fetches=3
+    REJECTED: token has invalid claims: token is expired by 1m0s
+09:26 fresh token, retired key  fetches=4
+    REJECTED: token is unverifiable: error while executing keyfunc: unknown kid "2026-01"
+09:26 new token B2              fetches=4
+    ok, sub=bob</code></pre>
+<p>What to read in it:</p>
+<ul>
+  <li><strong>Overlap works.</strong> At 09:05 both token A (old key) and token B (new key) verify. Token B's unknown <code>kid</code> caused exactly one JWKS refetch (fetches 1 → 2).</li>
+  <li><strong>Junk <code>kid</code>s cost nothing.</strong> The last fetch was under a minute ago, so the counter stays at 2.</li>
+  <li><strong>Algorithm confusion fails.</strong> The attacker signed an HS256 token using the RSA <em>public</em> key (which is public) as the HMAC secret. A library that picks the algorithm from the header and passes "the key" to it would accept that. <code>WithValidMethods</code> rejects it before any crypto runs; same for <code>alg: none</code>.</li>
+  <li><strong>Retirement matters.</strong> At 09:26 a token signed with the retired key is rejected once the cache refreshes (fetches = 4). If key 1 had leaked, this is what stops the attacker.</li>
+</ul>
+<p><strong>Retiring too early.</strong> The same setup, but key 1 is removed in the same step as the switch. A pod that starts at 09:05 with an empty cache rejects a token that is valid for 10 more minutes:</p>
+<pre><code>alice, 10 min before expiry: token is unverifiable: error while executing keyfunc: unknown kid "2026-01"</code></pre>
+<p>In production that is every user whose request lands on a pod that refreshed its cache: a random-looking wave of 401s right after a deploy.</p>
+<p>And the anatomy figure above is this real output (header, payload, then signature length):</p>
+<pre><code>{"alg":"RS256","kid":"2026-01","typ":"JWT"}
+{"iss":"https://auth.example","sub":"alice","aud":["orders-api"],"exp":1767258900,"nbf":1767258000,"iat":1767258000}
+signature bytes: 256</code></pre>
+<p><strong>Real-world scenario (hypothetical).</strong> An identity team rotates keys every 60 days. Access tokens live 10 minutes and APIs cache the JWKS for at most 15 minutes, so the minimum waits are 15 minutes (publish → switch) and about 11 minutes (switch → retire). They pad both to a day: publish on Monday, switch on Tuesday, retire on Wednesday, all from a scheduled job, with an alert on any rise in 401 <code>unknown kid</code>. When a key leaked, the same job ran with zero waits: a few minutes of work and one forced re-login for every user.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Trusting the header's <code>alg</code>.</strong> <code>alg: none</code> and RS256→HS256 confusion both work against verifiers that let the token choose. Always pass an allowlist (<code>jwt.WithValidMethods</code>) and bind each key to one algorithm.</li>
+  <li><strong>Skipping <code>aud</code> and <code>iss</code>.</strong> One identity provider signs tokens for many apps. Without the audience check, a token for the low-value app works on your payments API.</li>
+  <li><strong>Removing the old key too early.</strong> Mass logout, as shown. Follow the three-step order and wait for caches and TTLs.</li>
+  <li><strong>Unbounded JWKS refetch.</strong> Refetching on every unknown <code>kid</code> lets anyone hammer your identity provider through your API. Rate-limit refetches and cache with a max-age.</li>
+  <li><strong>Long-lived access tokens.</strong> A 30-day JWT cannot be revoked in practice. Keep access tokens to minutes and put the long life in a refresh token the auth server can kill.</li>
+  <li><strong>Keys in code or config files.</strong> Signing keys belong in a KMS/HSM or a secret store (<a href="#secrets-management">secrets management</a>); a key in the repo is a key everyone with read access can sign with.</li>
+  <li><strong>PII or secrets in the payload.</strong> base64url is not encryption, and tokens end up in logs and browser storage. Put an id in the token, not the user's address. If you truly need confidentiality, that is JWE, a different spec.</li>
+  <li><strong>Using JWTs as sessions for everything.</strong> If you need instant logout and every request already hits a database, a plain server-side session may be simpler.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>A JWT is signed, not encrypted: anyone can read it, only the key holder can make it. Prefer asymmetric algorithms (RS256, ES256, Ed25519) when more than one service verifies.</li>
+  <li>Verify with a fixed algorithm allowlist, a key chosen by <code>kid</code> from the issuer's JWKS, and required <code>exp</code>, <code>iss</code> and <code>aud</code>.</li>
+  <li>Rotate in three steps (publish, switch, retire), waiting at least the JWKS cache age and then the token lifetime. Rehearse it so the emergency version is boring.</li>
+  <li>Revocation is hard by design: keep access tokens short, and use a <code>jti</code> denylist or introspection where you need instant cut-off.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#oauth">OAuth &amp; OIDC</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#iam">IAM</a> · <a href="#clock-skew">Clock Skew</a> · <a href="#api-gateways">API Gateways</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
+`;
