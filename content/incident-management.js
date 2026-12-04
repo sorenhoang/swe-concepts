@@ -243,3 +243,302 @@ failed requests:  129600</code></pre>
 <p><strong>Related:</strong> <a href="#on-call">On-Call</a> · <a href="#postmortems">Postmortems</a> · <a href="#alerts">Alerts</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#feature-flags">Feature Flags</a> · <a href="#real-world-incident-response">Real-World Incident Response</a></p>
 `;
 
+CONTENT["on-call"] = `
+<p class="tldr"><strong>TL;DR</strong>: On-call means a named engineer is reachable and will respond within minutes when production needs a human, at any hour, and the duty rotates across the team. Like a hospital's on-call doctor: the system works only if pages are rare, real and actionable, and the people carrying the pager get enough sleep and enough help.</p>
+
+<h2>The problem it solves</h2>
+<p>Systems fail at 03:00 on a Sunday as often as at 11:00 on a Tuesday. Without on-call, either nobody notices until customers complain, or everybody gets alerts and nobody feels responsible ("someone else will look"). On-call fixes the <strong>who</strong>: at every minute there is exactly one person whose job is to acknowledge a page, assess it and start the response, with a backup if they don't.</p>
+<p>It also creates a feedback loop. The people who build a service feel its failures directly, so noisy alerts, missing runbooks and fragile deploys get fixed, because the alternative is being woken up by them again.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Paging flow. Alerts from metrics, SLO burn rates and synthetic checks go to a paging tool, which deduplicates by fingerprint, groups by service and routes to the schedule to find who is on call now. Urgent alerts page the primary. If the primary does not acknowledge within 5 minutes, the page escalates to the secondary; after 10 more minutes without an acknowledgement, to the engineering manager. An acknowledgement at any level stops escalation and leads to the runbook and, if needed, an incident. Non-urgent alerts go to a ticket queue for the next working day.">
+  <defs><marker id="arr-oc-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="10" y="110" width="124" height="80" rx="8"/><text x="72" y="136" text-anchor="middle" class="title">alerts</text><text x="72" y="156" text-anchor="middle" class="small">metrics, SLO burn,</text><text x="72" y="171" text-anchor="middle" class="small">synthetics</text>
+  <path class="line" d="M134 150 H158" marker-end="url(#arr-oc-1)"/>
+  <rect class="box accent" x="160" y="86" width="154" height="128" rx="8"/><text x="237" y="110" text-anchor="middle" class="title">paging tool</text><text x="237" y="132" text-anchor="middle" class="small">dedup by fingerprint</text><text x="237" y="150" text-anchor="middle" class="small">group by service</text><text x="237" y="168" text-anchor="middle" class="small">route to a schedule:</text><text x="237" y="186" text-anchor="middle" class="small">who is on call now?</text>
+  <path class="line" d="M237 214 V236" marker-end="url(#arr-oc-1)"/>
+  <rect class="box muted" x="160" y="238" width="154" height="52" rx="8"/><text x="237" y="260" text-anchor="middle" class="title">ticket queue</text><text x="237" y="278" text-anchor="middle" class="small">not urgent: next day</text>
+  <path class="line" d="M314 110 L348 66" marker-end="url(#arr-oc-1)"/><text x="322" y="80" text-anchor="end" class="small">page</text>
+  <rect class="box" x="350" y="30" width="150" height="56" rx="8"/><text x="425" y="54" text-anchor="middle" class="title">primary</text><text x="425" y="73" text-anchor="middle" class="small">phone, push, SMS</text>
+  <rect class="box" x="350" y="126" width="150" height="56" rx="8"/><text x="425" y="150" text-anchor="middle" class="title">secondary</text><text x="425" y="169" text-anchor="middle" class="small">backup engineer</text>
+  <rect class="box" x="350" y="222" width="150" height="56" rx="8"/><text x="425" y="246" text-anchor="middle" class="title">manager</text><text x="425" y="265" text-anchor="middle" class="small">last resort</text>
+  <path class="line bad dashed" d="M425 86 V124" marker-end="url(#arr-oc-1)"/><text x="433" y="110" class="small">no ack in 5 min</text>
+  <path class="line bad dashed" d="M425 182 V220" marker-end="url(#arr-oc-1)"/><text x="433" y="206" class="small">no ack in 10 min</text>
+  <rect class="box ok" x="590" y="100" width="180" height="100" rx="8"/><text x="680" y="126" text-anchor="middle" class="title">acknowledged</text><text x="680" y="148" text-anchor="middle" class="small">escalation stops</text><text x="680" y="166" text-anchor="middle" class="small">open the runbook</text><text x="680" y="184" text-anchor="middle" class="small">declare if needed</text>
+  <path class="line ok" d="M500 58 L588 118" marker-end="url(#arr-oc-1)"/>
+  <path class="line ok" d="M500 154 H588" marker-end="url(#arr-oc-1)"/>
+  <path class="line ok" d="M500 250 L588 184" marker-end="url(#arr-oc-1)"/>
+  <text x="560" y="78" text-anchor="middle" class="small">ack</text>
+</svg>
+<figcaption>From alert to a human. The paging tool turns many alerts into one page for the right person, and keeps escalating until someone owns it.</figcaption>
+</figure>
+<ol>
+  <li><strong>Alert sources</strong> (<a href="#monitoring">monitoring</a>, SLO burn-rate rules, synthetic checks) send alerts to a paging tool.</li>
+  <li>The <strong>paging tool</strong> deduplicates repeats of the same alert, groups related alerts into one incident, and looks up the <strong>schedule</strong> to find who is on call right now for that service.</li>
+  <li>It <strong>pages the primary</strong> by push notification, SMS or phone call, and waits for an <strong>acknowledgement</strong> ("I've got it").</li>
+  <li>If nobody acks within the timeout, the <strong>escalation policy</strong> pages the next level: secondary, then a manager or the whole team. An ack stops the chain.</li>
+  <li>The responder opens the <strong>runbook</strong> linked from the alert, checks the impact, and either fixes it or declares a <a href="#production-incidents">production incident</a>.</li>
+</ol>
+
+<h3>Page, ticket or log?</h3>
+<p>The most important on-call decision is made long before the night: what is allowed to wake someone. Three channels, by urgency:</p>
+<ul>
+  <li><strong>Page</strong>: users are hurt now or will be soon, and a human must act. Example: checkout error rate burning the monthly <a href="#error-budgets">error budget</a> fast.</li>
+  <li><strong>Ticket</strong>: needs a human, but next working day is fine. Example: disk 75% full and growing slowly, a certificate expiring in 20 days.</li>
+  <li><strong>Log or dashboard</strong>: useful for debugging, nobody must act. Example: one pod restarted once.</li>
+</ul>
+<p>Google's SRE book ("Being On-Call") says paging alerts should match symptoms that threaten <a href="#slos">SLOs</a>, and "All paging alerts should also be actionable". Page on <strong>symptoms</strong> users feel (errors, latency, failed checkouts), not on <strong>causes</strong> (CPU at 90%, one replica down) that may never hurt anyone. The <a href="#alerts">alerts</a> page covers burn-rate rules in detail.</p>
+
+<h3>Actionable alerts and runbooks</h3>
+<p>Every page should answer, in the notification itself: <em>what is broken, for whom, how bad, and where to start</em>. In practice that means a clear title ("checkout 5xx at 6%, SLO 99.9%"), a link to the dashboard, and a link to a <strong>runbook</strong>: a short page with the first checks and safe actions ("check the last deploy; if it started after one, roll back with ...; if the payment provider is down, enable the fallback flag"). The SRE book's introduction credits written playbooks with "roughly a 3x improvement in MTTR as compared to the strategy of 'winging it.'"</p>
+<p>A good test for any alert: if the responder's only action is "look, then go back to sleep", delete it or turn it into a ticket. If the action is always the same command, automate the command.</p>
+
+<h3>Rotations</h3>
+<table>
+  <tr><th>Design</th><th>How it works</th><th>Good for</th><th>Costs</th></tr>
+  <tr><td><strong>Weekly, single site</strong></td><td>One engineer carries the pager for 7 days, 24/7, then hands over</td><td>Small teams in one time zone; simple to run</td><td>Night pages land on the same person; a bad week is exhausting</td></tr>
+  <tr><td><strong>Follow-the-sun</strong></td><td>Two or three sites in different time zones each cover their daytime (e.g. 12-hour shifts)</td><td>Avoiding night shifts entirely</td><td>Needs people in several regions; handoffs between sites must be good</td></tr>
+  <tr><td><strong>Primary / secondary</strong></td><td>Primary takes pages; secondary is the fallback if the primary misses one (or handles non-urgent work)</td><td>Any team where a missed page is costly</td><td>Two people constrained at once; the secondary must actually be reachable</td></tr>
+  <tr><td><strong>Shadow</strong></td><td>A new engineer receives the same pages and follows along, without being responsible</td><td>Training before someone's first real shift</td><td>Extra pages for one person; needs a primary who explains</td></tr>
+  <tr><td><strong>Business hours + best effort</strong></td><td>Pages only in working hours; nights are not covered</td><td>Internal tools and services with relaxed SLOs</td><td>Night failures wait; only honest if the SLO says so</td></tr>
+</table>
+<p>The SRE book prefers multi-site rotations because they can avoid night shifts, and "night shifts have detrimental effects on people's health". It also describes primary and secondary rotations, with the secondary as "a fall-through for the pages the primary on-call misses".</p>
+
+<h3>Handoffs</h3>
+<p>At the end of a shift, the outgoing engineer writes a short handoff for the next: open incidents and their state, alerts that fired and what was done, anything flaky to watch ("the queue lag alert fired twice; ticket opened"), and changes in flight. A five-minute call or a standard note in the team channel is enough. Without it, the next person rediscovers the same problem at 02:00 from scratch.</p>
+
+<h3>Sustainable load</h3>
+<p>The SRE book's "Being On-Call" chapter gives concrete limits, written for Google's SRE teams but widely copied:</p>
+<ul>
+  <li><strong>Time:</strong> at least 50% of SRE time on engineering; of the rest, "no more than 25% can be spent on-call".</li>
+  <li><strong>Pages:</strong> "The maximum number of incidents per day is 2 per 12-hour on-call shift", because handling one incident well (root cause, fix, postmortem, follow-up) takes about six hours.</li>
+  <li><strong>Team size:</strong> "The minimum number of engineers needed for on-call duty from a single-site team is eight"; for a dual-site team, "a reasonable minimum size of each team is six".</li>
+  <li><strong>Response time:</strong> "Typical values are 5 minutes for user-facing or otherwise highly time-critical services, and 30 minutes for less time-sensitive systems", agreed with the business.</li>
+  <li><strong>Underload is a risk too:</strong> engineers who are on call too rarely lose touch with production; the book suggests each engineer be on call "at least once or twice a quarter".</li>
+</ul>
+<p>The book also groups related alerts so the alert-to-incident ratio approaches 1:1, and says overload should be measured, for example as pages per shift. That is easy to chart:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 354" role="img" aria-label="A hypothetical week of pages as a heatmap: days Monday to Sunday by four-hour bands. 25 pages in total, 13 of them outside working hours. Thursday 00 to 04 had 3 pages and 04 to 08 had 1, so one engineer was woken four times in one night. Tuesday 00 to 04 had 2. Sunday evening had 3.">
+  <text x="137" y="40" text-anchor="middle" class="small">00-04</text>
+  <text x="237" y="40" text-anchor="middle" class="small">04-08</text>
+  <text x="337" y="40" text-anchor="middle" class="small">08-12</text>
+  <text x="437" y="40" text-anchor="middle" class="small">12-16</text>
+  <text x="537" y="40" text-anchor="middle" class="small">16-20</text>
+  <text x="637" y="40" text-anchor="middle" class="small">20-24</text>
+  <text x="737" y="40" text-anchor="middle" class="small">total</text>
+  <text x="60" y="70" text-anchor="end">Mon</text>
+  <rect class="box muted" x="90" y="50" width="94" height="30" rx="4"/>
+  <rect class="box" x="190" y="50" width="94" height="30" rx="4"/><text x="237" y="70" text-anchor="middle">1</text>
+  <rect class="box" x="290" y="50" width="94" height="30" rx="4"/><text x="337" y="70" text-anchor="middle">1</text>
+  <rect class="box accent" x="390" y="50" width="94" height="30" rx="4"/><text x="437" y="70" text-anchor="middle">2</text>
+  <rect class="box muted" x="490" y="50" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="590" y="50" width="94" height="30" rx="4"/>
+  <text x="737" y="70" text-anchor="middle">4</text>
+  <text x="60" y="104" text-anchor="end">Tue</text>
+  <rect class="box accent" x="90" y="84" width="94" height="30" rx="4"/><text x="137" y="104" text-anchor="middle">2</text>
+  <rect class="box muted" x="190" y="84" width="94" height="30" rx="4"/>
+  <rect class="box" x="290" y="84" width="94" height="30" rx="4"/><text x="337" y="104" text-anchor="middle">1</text>
+  <rect class="box" x="390" y="84" width="94" height="30" rx="4"/><text x="437" y="104" text-anchor="middle">1</text>
+  <rect class="box" x="490" y="84" width="94" height="30" rx="4"/><text x="537" y="104" text-anchor="middle">1</text>
+  <rect class="box muted" x="590" y="84" width="94" height="30" rx="4"/>
+  <text x="737" y="104" text-anchor="middle">5</text>
+  <text x="60" y="138" text-anchor="end">Wed</text>
+  <rect class="box muted" x="90" y="118" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="190" y="118" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="290" y="118" width="94" height="30" rx="4"/>
+  <rect class="box" x="390" y="118" width="94" height="30" rx="4"/><text x="437" y="138" text-anchor="middle">1</text>
+  <rect class="box muted" x="490" y="118" width="94" height="30" rx="4"/>
+  <rect class="box" x="590" y="118" width="94" height="30" rx="4"/><text x="637" y="138" text-anchor="middle">1</text>
+  <text x="737" y="138" text-anchor="middle">2</text>
+  <text x="60" y="172" text-anchor="end">Thu</text>
+  <rect class="box bad" x="90" y="152" width="94" height="30" rx="4"/><text x="137" y="172" text-anchor="middle">3</text>
+  <rect class="box" x="190" y="152" width="94" height="30" rx="4"/><text x="237" y="172" text-anchor="middle">1</text>
+  <rect class="box muted" x="290" y="152" width="94" height="30" rx="4"/>
+  <rect class="box accent" x="390" y="152" width="94" height="30" rx="4"/><text x="437" y="172" text-anchor="middle">2</text>
+  <rect class="box" x="490" y="152" width="94" height="30" rx="4"/><text x="537" y="172" text-anchor="middle">1</text>
+  <rect class="box muted" x="590" y="152" width="94" height="30" rx="4"/>
+  <text x="737" y="172" text-anchor="middle">7</text>
+  <text x="60" y="206" text-anchor="end">Fri</text>
+  <rect class="box muted" x="90" y="186" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="190" y="186" width="94" height="30" rx="4"/>
+  <rect class="box" x="290" y="186" width="94" height="30" rx="4"/><text x="337" y="206" text-anchor="middle">1</text>
+  <rect class="box muted" x="390" y="186" width="94" height="30" rx="4"/>
+  <rect class="box" x="490" y="186" width="94" height="30" rx="4"/><text x="537" y="206" text-anchor="middle">1</text>
+  <rect class="box" x="590" y="186" width="94" height="30" rx="4"/><text x="637" y="206" text-anchor="middle">1</text>
+  <text x="737" y="206" text-anchor="middle">3</text>
+  <text x="60" y="250" text-anchor="end">Sat</text>
+  <rect class="box" x="90" y="230" width="94" height="30" rx="4"/><text x="137" y="250" text-anchor="middle">1</text>
+  <rect class="box muted" x="190" y="230" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="290" y="230" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="390" y="230" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="490" y="230" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="590" y="230" width="94" height="30" rx="4"/>
+  <text x="737" y="250" text-anchor="middle">1</text>
+  <text x="60" y="284" text-anchor="end">Sun</text>
+  <rect class="box muted" x="90" y="264" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="190" y="264" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="290" y="264" width="94" height="30" rx="4"/>
+  <rect class="box muted" x="390" y="264" width="94" height="30" rx="4"/>
+  <rect class="box" x="490" y="264" width="94" height="30" rx="4"/><text x="537" y="284" text-anchor="middle">1</text>
+  <rect class="box accent" x="590" y="264" width="94" height="30" rx="4"/><text x="637" y="284" text-anchor="middle">2</text>
+  <text x="737" y="284" text-anchor="middle">3</text>
+  <rect class="line accent dashed" x="286" y="46" width="302" height="174" rx="6"/>
+  <text x="390" y="18" text-anchor="middle" class="small">dashed box = working hours (Mon-Fri, 08-20): 12 pages</text>
+  <text x="390" y="318" text-anchor="middle" class="small">25 pages this week, 13 off-hours; Thursday 00-08 had 4 pages in one night</text>
+  <rect class="box muted" x="250" y="330" width="22" height="16" rx="3"/><text x="280" y="343" class="small">0</text>
+  <rect class="box" x="330" y="330" width="22" height="16" rx="3"/><text x="360" y="343" class="small">1</text>
+  <rect class="box accent" x="410" y="330" width="22" height="16" rx="3"/><text x="440" y="343" class="small">2</text>
+  <rect class="box bad" x="490" y="330" width="22" height="16" rx="3"/><text x="520" y="343" class="small">3+</text>
+</svg>
+<figcaption>Hypothetical data: one engineer's week of pages, in 4-hour bands. The dashed box is working hours. A weekly review of a chart like this shows where the load really falls: here, more than half the pages are off-hours, and Thursday night alone breaks the "2 per shift" guideline.</figcaption>
+</figure>
+<p>Track a few numbers per week and review them with the team: pages per shift, off-hours pages, pages with no action taken, and the top 3 noisiest alerts. In the week above, the top fix is probably whatever woke someone three times between 00:00 and 04:00 on Thursday.</p>
+
+<h3>Fairness and compensation</h3>
+<p>On-call is real work, often outside working hours, and should be treated that way. Common practices: spread shifts evenly (including holidays), let people swap shifts easily, give time off after a bad night, and pay for on-call time or give time in lieu. The SRE book says Google "offers time-off-in-lieu or straight cash compensation, capped at some proportion of overall salary"; the cap also limits how much on-call any one person can take. Rules on standby pay and rest time differ by country and employment contract, so check local rules with HR rather than copying another company's policy.</p>
+
+<h3>Tools</h3>
+<ul>
+  <li><strong>PagerDuty</strong>: the long-standing commercial paging, scheduling and escalation service.</li>
+  <li><strong>Opsgenie</strong> (Atlassian): Atlassian ended new sales on 4 June 2025 and ends support on 5 April 2027, moving customers to Jira Service Management or Compass. Don't start a new setup on it.</li>
+  <li><strong>Grafana OnCall OSS</strong>: entered maintenance mode on 11 March 2025 and was archived on 24 March 2026; Grafana points users to Grafana Cloud IRM.</li>
+  <li><strong>incident.io</strong>: Slack-centred incident management with an on-call add-on.</li>
+  <li><strong>FireHydrant</strong>: incident management with on-call schedules and escalation policies (its "Signals" product).</li>
+</ul>
+<p>The core features are the same everywhere: schedules, escalation policies, dedup and grouping, multiple notification channels, and reports on pages per person. Pick one that integrates with your alert source and chat tool, and test that a page really reaches a phone in silent mode.</p>
+
+<h2>Example</h2>
+<p>A small escalation-policy simulator in Go. It does what a paging tool does with a burst of alerts: <strong>deduplicates</strong> repeats (same service and alert name), <strong>groups</strong> other alerts for the same service into the open incident without paging again, and walks the <strong>escalation policy</strong>: page a level, wait for its ack or its timeout, move to the next level.</p>
+<pre><code>type Alert struct {
+	At      time.Time
+	Service string // grouping key: one incident per service at a time
+	Name    string // Service+Name is the fingerprint used for dedup
+}
+
+// Level is one step of an escalation policy.
+type Level struct {
+	Role, Person string
+	Timeout      time.Duration // escalate if no ack within this time
+}
+
+// AckDelay says how long each person takes to ack a page; missing = never (asleep, no signal).
+type AckDelay map[string]time.Duration
+
+const groupWindow = 30 * time.Minute // simplification: real tools close incidents on resolve, not on a timer
+
+// Simulate returns the paging log, one line per action, in time order.
+func Simulate(alerts []Alert, policy []Level, acks AckDelay) []string {
+	sort.SliceStable(alerts, func(i, j int) bool { return alerts[i].At.Before(alerts[j].At) })
+	type incident struct {
+		id     int
+		opened time.Time
+		seen   map[string]bool
+	}
+	open := map[string]*incident{}
+	n := 0
+	var log []logLine
+	add := func(at time.Time, f string, a ...any) { log = append(log, logLine{at, fmt.Sprintf(f, a...)}) }
+
+	for _, a := range alerts {
+		inc := open[a.Service]
+		if inc != nil &amp;&amp; a.At.Sub(inc.opened) &lt; groupWindow {
+			if inc.seen[a.Name] {
+				add(a.At, "dedup: %s/%s already in #%d", a.Service, a.Name, inc.id)
+			} else {
+				inc.seen[a.Name] = true
+				add(a.At, "group: %s/%s added to #%d (no new page)", a.Service, a.Name, inc.id)
+			}
+			continue
+		}
+		n++
+		inc = &amp;incident{id: n, opened: a.At, seen: map[string]bool{a.Name: true}}
+		open[a.Service] = inc
+		add(a.At, "open #%d: %s/%s", inc.id, a.Service, a.Name)
+
+		// Walk the policy: page a level, wait for its ack or its timeout.
+		t := a.At
+		acked := false
+		for i, lvl := range policy {
+			if i == 0 {
+				add(t, "#%d page %s (%s)", inc.id, lvl.Role, lvl.Person)
+			} else {
+				add(t, "#%d no ack in %v, escalate to %s (%s)", inc.id, policy[i-1].Timeout, lvl.Role, lvl.Person)
+			}
+			if d, ok := acks[lvl.Person]; ok &amp;&amp; d &lt; lvl.Timeout {
+				add(t.Add(d), "#%d ack by %s after %v", inc.id, lvl.Person, d)
+				acked = true
+				break
+			}
+			t = t.Add(lvl.Timeout)
+		}
+		if !acked {
+			add(t, "#%d policy exhausted, nobody acked", inc.id)
+		}
+	}
+
+	// sort log lines by time, format as "15:04 msg": not shown
+}</code></pre>
+<p>The policy and the night (hypothetical): primary Alice, 5-minute timeout; secondary Bob, 10 minutes; manager Carol, 15 minutes. At 02:14 a bad dependency makes checkout fire three different alerts, one of them twice. Alice's phone is on silent, so she never acks; Bob acks 3 minutes after he is paged. At 02:31 an unrelated search alert opens a second incident.</p>
+<pre><code>var policy = []Level{
+	{Role: "primary", Person: "alice", Timeout: 5 * time.Minute},
+	{Role: "secondary", Person: "bob", Timeout: 10 * time.Minute},
+	{Role: "manager", Person: "carol", Timeout: 15 * time.Minute},
+}
+
+// 02:14 at night: one bad dependency makes checkout fire three alerts,
+// one of them twice. Alice sleeps through the page; Bob acks in 3 minutes.
+func ExampleSimulate() {
+	alerts := []Alert{
+		{at("02:14"), "checkout", "HighErrorRate"},
+		{at("02:15"), "checkout", "HighLatency"},
+		{at("02:16"), "checkout", "HighErrorRate"},
+		{at("02:17"), "checkout", "SLOBurnRate"},
+		{at("02:31"), "search", "HighLatency"},
+	}
+	acks := AckDelay{"bob": 3 * time.Minute, "carol": 4 * time.Minute} // alice: never
+	// print Simulate(alerts, policy, acks) line by line
+}</code></pre>
+<pre><code>// Output: (pinned in ExampleSimulate, checked by go test)
+02:14 open #1: checkout/HighErrorRate
+02:14 #1 page primary (alice)
+02:15 group: checkout/HighLatency added to #1 (no new page)
+02:16 dedup: checkout/HighErrorRate already in #1
+02:17 group: checkout/SLOBurnRate added to #1 (no new page)
+02:19 #1 no ack in 5m0s, escalate to secondary (bob)
+02:22 #1 ack by bob after 3m0s
+02:31 open #2: search/HighLatency
+02:31 #2 page primary (alice)
+02:36 #2 no ack in 5m0s, escalate to secondary (bob)
+02:39 #2 ack by bob after 3m0s</code></pre>
+<p>Five alerts became two incidents and four pages. Without dedup and grouping, the four checkout alerts alone would have been four separate pages to the same sleeping person. The cost of Alice's silent phone is visible too: checkout waited 8 minutes for an owner (02:14 to 02:22), 5 of them spent on the primary timeout.</p>
+<p>A second Example test runs the same policy with both Alice and Bob unreachable:</p>
+<pre><code>// Output: (pinned in ExampleSimulate_fullChain, checked by go test)
+02:14 open #1: checkout/SLOBurnRate
+02:14 #1 page primary (alice)
+02:19 #1 no ack in 5m0s, escalate to secondary (bob)
+02:29 #1 no ack in 10m0s, escalate to manager (carol)
+02:33 #1 ack by carol after 4m0s</code></pre>
+<p>19 minutes until anyone owned it. Each level's timeout adds directly to time-to-acknowledge, which is why timeouts are short (5 minutes for user-facing services, in line with the SRE book's typical value) and why the secondary must be as reachable as the primary. The <code>simplification:</code> comment in the code marks the shortcut: real tools keep an incident open until it is resolved, not for a fixed 30-minute window.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Alert fatigue.</strong> The SRE book warns that frequent low-value alerts cause fatigue that "can also cause serious alerts to be treated with less attention than necessary". Review every page weekly; delete or demote anything that needed no action.</li>
+  <li><strong>Paging on causes, not symptoms.</strong> CPU at 90% or one replica down pages people while users are fine, and misses failures nobody predicted. Page on user-facing symptoms and SLO burn; send causes to dashboards and tickets.</li>
+  <li><strong>Single-person rotations.</strong> One engineer "always on call" for a service burns out, and the service becomes unfixable when they leave or go on holiday. Below about six people, share a rotation with a neighbouring team or limit paging to working hours.</li>
+  <li><strong>No runbooks.</strong> The responder at 03:00 is not the expert. An alert with no runbook link turns every page into an investigation and every investigation into a call to the one person who knows.</li>
+  <li><strong>On-call as punishment.</strong> Putting the newest or "least busy" people on call, or making the author of a bug carry the pager for it, teaches people to hide problems. Rotate fairly, compensate it, and give the on-call time to fix what woke them.</li>
+  <li><strong>Untested paging.</strong> A wrong phone number, a muted app or a schedule gap at a time-zone boundary is found during the incident. Send a test page at the start of each shift.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>On-call names exactly one owner at every minute, with an escalation policy (primary, secondary, manager) and short timeouts as the safety net.</li>
+  <li>Only page for user-facing symptoms that need a human now; everything else is a ticket or a log. Every page links to a runbook.</li>
+  <li>Measure load (pages per shift, off-hours pages, no-action pages) and keep it sustainable: the SRE book's guide is at most 2 incidents per 12-hour shift and at most 25% of time on call.</li>
+  <li>Rotate fairly with enough people, hand off in writing, and compensate on-call time.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#alerts">Alerts</a> · <a href="#slos">SLOs</a> · <a href="#production-incidents">Production Incidents</a> · <a href="#postmortems">Postmortems</a> · <a href="#error-budgets">Error Budgets</a> · <a href="#real-world-incident-response">Real-World Incident Response</a></p>
+`;
+
