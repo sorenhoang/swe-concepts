@@ -876,3 +876,389 @@ func (d Doc) Problems(now time.Time) []string {
 <p><strong>Related:</strong> <a href="#production-incidents">Production Incidents</a> · <a href="#on-call">On-call</a> · <a href="#real-world-incident-response">Real-World Incident Response</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#error-budgets">Error Budgets</a></p>
 `;
 
+CONTENT["real-world-incident-response"] = `
+<p class="tldr"><strong>TL;DR</strong>: Incident response is one loop: an SLO alert detects user pain, an escalation policy finds a human, the incident process gives that human a role and a team, a pre-built lever (rollback, flag off, failover) stops the pain, and a blameless postmortem turns the night into changes that make the next one shorter or impossible. Think of a hospital emergency department: triage, a clear lead, stabilise the patient first, diagnose later, then a case review that changes procedures, not just the notes.</p>
+
+<h2>The problem it solves</h2>
+<p>The three pages before this one each cover one part: <a href="#production-incidents">Production Incidents</a> (declare, roles, mitigate), <a href="#on-call">On-call</a> (who gets woken up, and how to keep that sane) and <a href="#postmortems">Postmortems</a> (learning). Each works alone. Real nights fail at the seams:</p>
+<ul>
+  <li>The alert fires, but it pages a rotation whose primary is asleep with the phone on silent, and there is no escalation.</li>
+  <li>The incident commander decides "roll back now" in 2 minutes, and the pipeline takes 25 minutes to do it.</li>
+  <li>Engineers are fixing things, but nobody updates the status page, so support learns about the outage from customers.</li>
+  <li>A good postmortem lists five action items. Three months later, none are done, and the same incident happens again.</li>
+</ul>
+<p>This page connects the pieces with the pages they depend on: <a href="#slos">SLOs</a> and <a href="#alerts">alerts</a> for detection, <a href="#rollbacks">rollbacks</a>, <a href="#feature-flags">feature flags</a> and <a href="#canary-releases">canaries</a> from the release pipeline, and <a href="#failover">failover</a> from disaster recovery. Then it replays one full night in Go.</p>
+
+<h2>How it works: the loop</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 370" role="img" aria-label="The incident response loop in six steps: detect with an SLO burn-rate alert, page the on-call through an escalation policy, declare an incident with severity and roles, mitigate with rollback, flag off, failover or load shedding, monitor and resolve, learn with a blameless postmortem. Action items from the postmortem feed back into detection, paging, roles and mitigation. A band underneath shows the levers mitigation needs: fast rollback, kill-switch flags, rehearsed failover.">
+  <defs><marker id="arr-rwir-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="24" width="200" height="72" rx="8"/>
+  <text x="120" y="48" text-anchor="middle" class="title">1 Detect</text>
+  <text x="120" y="68" text-anchor="middle" class="small">SLO burn-rate alert</text>
+  <text x="120" y="84" text-anchor="middle" class="small">symptom, not cause</text>
+  <rect class="box" x="290" y="24" width="200" height="72" rx="8"/>
+  <text x="390" y="48" text-anchor="middle" class="title">2 Page</text>
+  <text x="390" y="68" text-anchor="middle" class="small">primary → secondary → manager</text>
+  <text x="390" y="84" text-anchor="middle" class="small">ack within minutes</text>
+  <rect class="box accent" x="560" y="24" width="200" height="72" rx="8"/>
+  <text x="660" y="48" text-anchor="middle" class="title">3 Declare + roles</text>
+  <text x="660" y="68" text-anchor="middle" class="small">severity, IC, comms, scribe</text>
+  <text x="660" y="84" text-anchor="middle" class="small">channel + incident doc</text>
+  <rect class="box ok" x="20" y="190" width="200" height="72" rx="8"/>
+  <text x="120" y="214" text-anchor="middle" class="title">6 Learn</text>
+  <text x="120" y="234" text-anchor="middle" class="small">blameless postmortem</text>
+  <text x="120" y="250" text-anchor="middle" class="small">owned, dated action items</text>
+  <rect class="box" x="290" y="190" width="200" height="72" rx="8"/>
+  <text x="390" y="214" text-anchor="middle" class="title">5 Monitor + resolve</text>
+  <text x="390" y="234" text-anchor="middle" class="small">metrics back at baseline</text>
+  <text x="390" y="250" text-anchor="middle" class="small">all-clear on status page</text>
+  <rect class="box bad" x="560" y="190" width="200" height="72" rx="8"/>
+  <text x="660" y="214" text-anchor="middle" class="title">4 Mitigate</text>
+  <text x="660" y="234" text-anchor="middle" class="small">rollback, flag off, failover, shed</text>
+  <text x="660" y="250" text-anchor="middle" class="small">before the root cause</text>
+  <path class="line" d="M220 60 H288" marker-end="url(#arr-rwir-1)"/>
+  <path class="line" d="M490 60 H558" marker-end="url(#arr-rwir-1)"/>
+  <path class="line" d="M660 96 V188" marker-end="url(#arr-rwir-1)"/>
+  <path class="line" d="M560 226 H492" marker-end="url(#arr-rwir-1)"/>
+  <path class="line" d="M290 226 H222" marker-end="url(#arr-rwir-1)"/>
+  <path class="line ok dashed" d="M120 190 V98" marker-end="url(#arr-rwir-1)"/>
+  <text x="390" y="134" text-anchor="middle">users are hurt from impact start until step 4</text>
+  <text x="390" y="154" text-anchor="middle" class="small">action items flow back up and change steps 1 to 4 (dashed)</text>
+  <rect class="box muted" x="20" y="298" width="740" height="52" rx="8"/>
+  <text x="390" y="319" text-anchor="middle" class="title">Levers that must exist before the night: release pipeline + DR</text>
+  <text x="390" y="337" text-anchor="middle" class="small">one-command rollback with a fast path, kill-switch flags, canaries, rehearsed failover, tested backups</text>
+  <path class="line dashed" d="M660 298 V264" marker-end="url(#arr-rwir-1)"/>
+</svg>
+<figcaption>Steps 1 to 4 are the response; 5 and 6 are the follow-through. Speed in step 4 depends almost entirely on work done before the incident: the levers in the bottom band.</figcaption>
+</figure>
+<ol>
+  <li><strong>Detect on symptoms.</strong> Page on what users feel: the SLO error budget burning fast. Google's SRE workbook (<a href="https://sre.google/workbook/alerting-on-slos/">Alerting on SLOs</a>) recommends multiwindow, multi-burn-rate alerts. For a 99.9% SLO it suggests paging when 2% of the 30-day budget burns in 1 hour (burn rate 14.4, with a 5-minute short window) or 5% in 6 hours (burn rate 6, 30-minute short window), and a ticket for 10% in 3 days. The short window, about 1/12 of the long one, makes the alert stop quickly once the problem is fixed. See <a href="#error-budgets">Error Budgets</a>.</li>
+  <li><strong>Page a human, reliably.</strong> The alert routes to the service's rotation. If the primary doesn't acknowledge in a few minutes, the policy pages the secondary, then a manager. Each page links to a runbook.</li>
+  <li><strong>Declare and assign roles.</strong> The responder picks a severity, opens a channel and an incident doc, and becomes incident commander (IC) or hands that role off. For SEV1/SEV2, a separate comms lead owns the status page.</li>
+  <li><strong>Mitigate first.</strong> If impact started right after a change, undo the change. Root cause can wait for the postmortem.</li>
+  <li><strong>Monitor, then resolve.</strong> Wait until the metrics are back at baseline for a while, then send the all-clear.</li>
+  <li><strong>Learn and change the system.</strong> Postmortem, review, action items with owners and dates, tracked until done.</li>
+</ol>
+
+<h3>Who does what, and what it leaves behind</h3>
+<table>
+  <tr><th>Phase</th><th>Who</th><th>Artifact</th><th>Page</th></tr>
+  <tr><td>Detect</td><td>The alerting system, not a human</td><td>Burn-rate alert with a runbook link and a dashboard link</td><td><a href="#alerts">Alerts</a>, <a href="#slos">SLOs</a></td></tr>
+  <tr><td>Page and acknowledge</td><td>Primary on-call, then secondary, then manager</td><td>Page and ack times in the paging tool</td><td><a href="#on-call">On-call</a></td></tr>
+  <tr><td>Declare</td><td>First responder, who becomes or appoints the IC</td><td>Severity, incident channel, incident doc</td><td><a href="#production-incidents">Production Incidents</a></td></tr>
+  <tr><td>Communicate</td><td>Comms lead</td><td>Status page posts and stakeholder updates on a fixed cadence</td><td><a href="#production-incidents">Production Incidents</a></td></tr>
+  <tr><td>Mitigate</td><td>Ops / SMEs act, the IC decides</td><td>Rollback, flag change or failover, with times in the incident doc</td><td><a href="#rollbacks">Rollbacks</a>, <a href="#feature-flags">Feature Flags</a>, <a href="#failover">Failover</a></td></tr>
+  <tr><td>Resolve</td><td>IC</td><td>All-clear, final status update, incident closed</td><td><a href="#metrics">Metrics</a></td></tr>
+  <tr><td>Learn</td><td>Postmortem owner and responders</td><td>Postmortem, review meeting notes, action-item tickets</td><td><a href="#postmortems">Postmortems</a></td></tr>
+  <tr><td>Follow through</td><td>Service owner / engineering manager</td><td>Closed tickets, verified in staging or a game day</td><td><a href="#chaos-engineering">Chaos Engineering</a></td></tr>
+</table>
+
+<h3>One night, minute by minute</h3>
+<p>A <strong>hypothetical</strong> incident, exactly as the Go program in the Example replays it. A release of a checkout service, v2, has a bug on a code path that one request in ten takes. It goes straight to 100% at 02:10.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 420" role="img" aria-label="Swimlane timeline of the hypothetical night, 02:05 to 02:50. Service lane: v2 fails 10 percent of requests from 02:10 to 02:32, then v1 is healthy. Alert and pager lane: alert fires and pages alice at 02:18, pages bob at 02:23, alert clears at 02:36. On-call lane: bob acks at 02:25, declares SEV2 as incident commander at 02:27, orders rollback at 02:29. Comms lane: status page at 02:27, all-clear at 02:47. Pipeline lane: deploy v2 at 02:10, rollback from 02:29 to 02:32. Under the axis: time to detect 8 minutes, to mitigate 22 minutes, to resolve 37 minutes.">
+  <defs><marker id="arr-rwir-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="16" y="53" class="title">Service</text>
+  <text x="16" y="109" class="title">Alert + pager</text>
+  <path class="line dashed" d="M12 76 H768" style="stroke: var(--line)"/>
+  <text x="16" y="165" class="title">On-call / IC</text>
+  <path class="line dashed" d="M12 132 H768" style="stroke: var(--line)"/>
+  <text x="16" y="221" class="title">Comms</text>
+  <path class="line dashed" d="M12 188 H768" style="stroke: var(--line)"/>
+  <text x="16" y="277" class="title">Pipeline</text>
+  <path class="line dashed" d="M12 244 H768" style="stroke: var(--line)"/>
+  <rect class="box bad" x="205" y="42" width="286" height="16" rx="4"/>
+  <text x="348" y="37" text-anchor="middle" class="small">v2: 10% of requests fail (20 per minute)</text>
+  <rect class="box ok" x="491" y="42" width="271" height="16" rx="4"/>
+  <text x="626" y="37" text-anchor="middle" class="small">v1: healthy</text>
+  <circle class="box bad" cx="309" cy="106" r="5"/>
+  <text x="309" y="95" text-anchor="middle" class="small">02:18 alert 15x, page alice</text>
+  <circle class="box accent" cx="374" cy="106" r="5"/>
+  <text x="374" y="127" text-anchor="middle" class="small">02:23 no ack, page bob</text>
+  <circle class="box ok" cx="543" cy="106" r="5"/>
+  <text x="543" y="95" text-anchor="middle" class="small">02:36 alert clears</text>
+  <circle class="box accent" cx="400" cy="162" r="5"/>
+  <text x="400" y="151" text-anchor="end" class="small">02:25 bob acks</text>
+  <circle class="box accent" cx="426" cy="162" r="5"/>
+  <text x="426" y="183" text-anchor="middle" class="small">02:27 SEV2, bob is IC</text>
+  <circle class="box accent" cx="452" cy="162" r="5"/>
+  <text x="452" y="151" text-anchor="start" class="small">02:29 IC: roll back</text>
+  <circle class="box accent" cx="426" cy="218" r="5"/>
+  <text x="426" y="207" text-anchor="middle" class="small">02:27 status page: investigating</text>
+  <circle class="box ok" cx="686" cy="218" r="5"/>
+  <text x="686" y="207" text-anchor="end" class="small">02:47 resolved, all-clear</text>
+  <circle class="box bad" cx="205" cy="274" r="5"/>
+  <text x="205" y="263" text-anchor="middle" class="small">02:10 deploy v2 to 100%</text>
+  <rect class="box accent" x="452" y="267" width="39" height="14" rx="4"/>
+  <text x="471" y="261" text-anchor="middle" class="small">rollback, 3 min</text>
+  <path class="line" d="M140 306 H770" marker-end="url(#arr-rwir-2)"/>
+  <path class="line" d="M205 302 V310"/>
+  <text x="205" y="324" text-anchor="middle" class="small">02:10</text>
+  <path class="line" d="M270 302 V310"/>
+  <text x="270" y="324" text-anchor="middle" class="small">02:15</text>
+  <path class="line" d="M335 302 V310"/>
+  <text x="335" y="324" text-anchor="middle" class="small">02:20</text>
+  <path class="line" d="M400 302 V310"/>
+  <text x="400" y="324" text-anchor="middle" class="small">02:25</text>
+  <path class="line" d="M465 302 V310"/>
+  <text x="465" y="324" text-anchor="middle" class="small">02:30</text>
+  <path class="line" d="M530 302 V310"/>
+  <text x="530" y="324" text-anchor="middle" class="small">02:35</text>
+  <path class="line" d="M595 302 V310"/>
+  <text x="595" y="324" text-anchor="middle" class="small">02:40</text>
+  <path class="line" d="M660 302 V310"/>
+  <text x="660" y="324" text-anchor="middle" class="small">02:45</text>
+  <path class="line" d="M725 302 V310"/>
+  <text x="725" y="324" text-anchor="middle" class="small">02:50</text>
+  <path class="line bad" d="M205 340 V346 H309 V340"/>
+  <text x="317" y="350" class="small">detect 8m</text>
+  <path class="line bad" d="M205 362 V368 H491 V362"/>
+  <text x="499" y="372" class="small">mitigate 22m: users hurt</text>
+  <path class="line ok" d="M205 384 V390 H686 V384"/>
+  <text x="694" y="394" class="small">resolve 37m</text>
+</svg>
+<figcaption>Users were hurt for 22 minutes. Only 3 of them were spent on the rollback itself. The rest went to detection (8, set by the alert's windows), finding a human who was awake (7) and getting organised (4).</figcaption>
+</figure>
+<p>Read the timeline as a list of levers. Detection took 8 minutes because a 10% error rate against a 0.1% budget is a burn rate of 100x, and the 1-hour window only crosses 14.4x after 9 bad minutes. The primary's silent phone cost 5 minutes. A canary would have exposed only a few percent of users to v2 and compared it with v1 (<a href="#canary-releases">Canary Releases</a>), and a feature flag around the new code path would have made mitigation a matter of seconds.</p>
+
+<h3>Defaults to start with</h3>
+<table>
+  <tr><th>Area</th><th>Starting point</th><th>Tune when</th></tr>
+  <tr><td>Severities</td><td>3 or 4 levels. SEV1/SEV2 page on-call at any hour; lower levels are handled in working hours (Atlassian's handbook draws this line; see <a href="#production-incidents">Production Incidents</a>)</td><td>People argue about the level during incidents: add examples, not levels</td></tr>
+  <tr><td>Paging alerts</td><td>Burn-rate pages at 14.4x/1h and 6x/6h; 1x/3 days as a ticket (SRE workbook values for 99.9%)</td><td>Pages that need no action: fix or delete the alert</td></tr>
+  <tr><td>Rotation</td><td>Primary + secondary, weekly, with a written handoff; enough people that each is on call rarely (see <a href="#on-call">On-call</a>)</td><td>Pages per shift or night-time pages keep growing</td></tr>
+  <tr><td>Escalation</td><td>Primary → secondary after 5 minutes without ack → manager (the values used in the Example)</td><td>Escalations happen often: the primary setup is broken, not the people</td></tr>
+  <tr><td>Roles</td><td>IC for every declared incident; comms lead for SEV1/SEV2; a scribe once more than a few people join</td><td>The IC keeps debugging: hand off the hands-on work</td></tr>
+  <tr><td>Mitigation</td><td>A rollback that the on-call can run in one command and that finishes in minutes; kill-switch flags on risky features</td><td>Any incident where mitigation waited for the pipeline</td></tr>
+  <tr><td>Postmortems</td><td>Every SEV1/SEV2, data loss and human-detected outage; drafted within days; reviewed in a meeting</td><td>Repeat incidents: look at the action-item backlog first</td></tr>
+  <tr><td>Action items</td><td>Owner, due date, ticket; overdue ones reviewed every week or two</td><td>Items keep slipping: reserve roadmap time</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>The whole night, reproduced in one Go package. The service is a real <code>net/http</code> handler behind an <code>httptest</code> server, and every request in the simulation is a real HTTP call. Only the clock is simulated: one loop step is one minute with 200 requests. That makes the run deterministic, so its output is pinned in an <code>Example</code> test and the numbers in the diagram above come straight from it.</p>
+<p>The service, with the bug that v2 ships:</p>
+<pre><code>// Service is the system under test. v2 has a bug on a code path that
+// one request in ten takes.
+type Service struct {
+	version atomic.Value // "v1" or "v2"
+	n       atomic.Int64
+}
+
+// NewService starts on v1; Deploy(v) swaps the version atomically.
+
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.version.Load() == "v2" &amp;&amp; s.n.Add(1)%10 == 0 {
+		http.Error(w, "pricing: nil map", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}</code></pre>
+<p>The burn-rate alert, a direct translation of the SRE workbook rule (both windows must burn faster than 14.4x):</p>
+<pre><code>// Minute is what the metrics pipeline stores per minute.
+type Minute struct{ Total, Errors int }
+
+// BurnAlert is one multiwindow burn-rate rule: it fires only when both the
+// long and the short window burn the error budget faster than Threshold.
+type BurnAlert struct {
+	SLO         float64 // 0.999
+	Long, Short int     // window sizes in minutes: 60 and 5
+	Threshold   float64 // 14.4 = 2% of a 30-day budget in 1 hour
+	hist        []Minute
+}
+
+func (b *BurnAlert) Add(m Minute) { b.hist = append(b.hist, m) }
+
+// burn = observed error ratio / allowed error ratio over the last n minutes.
+func (b *BurnAlert) burn(n int) float64 {
+	var total, errs int
+	for _, m := range b.hist[max(0, len(b.hist)-n):] {
+		total, errs = total+m.Total, errs+m.Errors
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(errs) / float64(total) / (1 - b.SLO)
+}
+
+func (b *BurnAlert) Firing() (bool, string) {
+	l, s := b.burn(b.Long), b.burn(b.Short)
+	return l &gt;= b.Threshold &amp;&amp; s &gt;= b.Threshold, fmt.Sprintf("burn %dm=%.1fx %dm=%.1fx", b.Long, l, b.Short, s)
+}</code></pre>
+<p>The escalation policy from the <a href="#on-call">On-call</a> page, reduced to its core: page step 0, move to the next step when the timeout passes without an ack:</p>
+<pre><code>// Step is one level of an escalation policy: page Who, and move on to the
+// next step if nobody has acknowledged within Timeout.
+type Step struct {
+	Who     string
+	Timeout time.Duration
+}
+
+// Pager walks the policy. AckAfter says how long each person takes to
+// acknowledge once paged; a missing entry means they never do.
+type Pager struct {
+	Policy   []Step
+	AckAfter map[string]time.Duration
+	step     int
+	pagedAt  time.Time
+	acked    string
+}
+
+// Tick returns what happened at time now: a page, an escalation or an ack.
+func (p *Pager) Tick(now time.Time, alerting bool) []string {
+	if p.acked != "" {
+		return nil
+	}
+	if p.pagedAt.IsZero() {
+		if !alerting {
+			return nil
+		}
+		p.pagedAt = now
+		return []string{"page " + p.Policy[0].Who}
+	}
+	who := p.Policy[p.step]
+	if d, ok := p.AckAfter[who.Who]; ok &amp;&amp; now.Sub(p.pagedAt) &gt;= d {
+		p.acked = who.Who
+		return []string{who.Who + " acks"}
+	}
+	if now.Sub(p.pagedAt) &gt;= who.Timeout &amp;&amp; p.step+1 &lt; len(p.Policy) {
+		p.step++
+		p.pagedAt = now
+		return []string{fmt.Sprintf("no ack in %dm, page %s", int(who.Timeout.Minutes()), p.Policy[p.step].Who)}
+	}
+	return nil
+}</code></pre>
+<p>The night itself. The humans and the pipeline are the <code>switch</code>: two minutes from ack to declaring, two more to the rollback decision, and <code>rollbackTook</code> for the pipeline:</p>
+<pre><code>// Run replays the night minute by minute and prints the timeline and the
+// durations. rollbackTook is how long the deploy pipeline needs to roll back.
+func Run(start time.Time, rollbackTook time.Duration) {
+	svc := NewService()
+	srv := httptest.NewServer(svc)
+	defer srv.Close()
+
+	alert := &amp;BurnAlert{SLO: 0.999, Long: 60, Short: 5, Threshold: 14.4}
+	pager := &amp;Pager{
+		Policy: []Step{
+			{"alice (primary)", 5 * time.Minute},
+			{"bob (secondary)", 5 * time.Minute},
+			{"eng manager", 0},
+		},
+		AckAfter: map[string]time.Duration{"bob (secondary)": 2 * time.Minute}, // alice's phone is on silent
+	}
+	const perMinute = 200
+	var log []Event
+	var deployAt, alertAt, clearedAt, ackAt, declareAt, rollbackAt, fixedAt, resolvedAt time.Time
+	totalErrors, healthy := 0, 0
+	note := func(t time.Time, f string, a ...any) { log = append(log, Event{t, fmt.Sprintf(f, a...)}) }
+
+	for t := start; resolvedAt.IsZero(); t = t.Add(time.Minute) {
+		switch { // the humans and the pipeline
+		case t.Equal(start.Add(70 * time.Minute)):
+			svc.Deploy("v2")
+			deployAt = t
+			note(t, "deploy v2 (bad) to 100%%")
+		case !ackAt.IsZero() &amp;&amp; declareAt.IsZero() &amp;&amp; t.Sub(ackAt) &gt;= 2*time.Minute:
+			declareAt = t
+			note(t, "SEV2 declared: IC bob, comms carol; status page updated")
+		case !declareAt.IsZero() &amp;&amp; rollbackAt.IsZero() &amp;&amp; t.Sub(declareAt) &gt;= 2*time.Minute:
+			rollbackAt = t
+			note(t, "IC: roll back to v1 (mitigate first, debug later)")
+		case !rollbackAt.IsZero() &amp;&amp; fixedAt.IsZero() &amp;&amp; t.Sub(rollbackAt) &gt;= rollbackTook:
+			svc.Deploy("v1")
+			fixedAt = t
+			note(t, "rollback done, v1 serving")
+		}
+
+		m := Minute{Total: perMinute}
+		for range perMinute { // one minute of real HTTP traffic
+			resp, err := http.Get(srv.URL)
+			if err != nil || resp.StatusCode &gt;= 500 {
+				m.Errors++
+			}
+			if err == nil {
+				resp.Body.Close()
+			}
+		}
+		alert.Add(m)
+		totalErrors += m.Errors
+
+		firing, burn := alert.Firing()
+		if firing &amp;&amp; alertAt.IsZero() {
+			alertAt = t
+			note(t, "alert fires: %s", burn)
+		} else if !firing &amp;&amp; !alertAt.IsZero() &amp;&amp; clearedAt.IsZero() {
+			clearedAt = t
+			note(t, "alert clears: %s", burn)
+		}
+		for _, e := range pager.Tick(t, firing) {
+			if e == "bob (secondary) acks" {
+				ackAt = t
+			}
+			note(t, "%s", e)
+		}
+		if !fixedAt.IsZero() &amp;&amp; t.After(fixedAt) {
+			if m.Errors == 0 {
+				healthy++
+			}
+			if healthy == 15 {
+				resolvedAt = t
+				note(t, "resolved: 15 healthy minutes since the rollback")
+			}
+		}
+	}
+	// … print the log, the durations and the share of the error budget
+}</code></pre>
+<p>Real output from <code>go test</code> (<code>ExampleRun</code>, with a 3-minute rollback):</p>
+<pre><code>02:10  deploy v2 (bad) to 100%
+02:18  alert fires: burn 60m=15.0x 5m=100.0x
+02:18  page alice (primary)
+02:23  no ack in 5m, page bob (secondary)
+02:25  bob (secondary) acks
+02:27  SEV2 declared: IC bob, comms carol; status page updated
+02:29  IC: roll back to v1 (mitigate first, debug later)
+02:32  rollback done, v1 serving
+02:36  alert clears: burn 60m=36.7x 5m=0.0x
+02:47  resolved: 15 healthy minutes since the rollback
+detect 8m | ack 7m after first page | mitigate 22m | resolve 37m
+failed requests 440 = 5.1% of the 30-day error budget</code></pre>
+<p>Check the numbers by hand. The alert fires at 02:18 with 9 bad minutes in the window: 9 × 20 = 180 errors out of 60 × 200 = 12,000 requests is 1.5%, which is 15x a 0.1% budget. The 5-minute window is at 100x. After the rollback, the 5-minute window drops to 0 and the alert clears at 02:36, even though the 1-hour window is still at 36.7x: that is the point of the short window. The 30-day budget at 200 requests a minute is 8,640 failed requests, so this one night used 5.1% of it.</p>
+<p>Now the same night with a slow pipeline: the rollback needs a full 25-minute build and deploy instead of a 3-minute fast path (<code>ExampleRun_slowPipeline</code>, same program, last lines):</p>
+<pre><code>…
+02:29  IC: roll back to v1 (mitigate first, debug later)
+02:54  rollback done, v1 serving
+02:58  alert clears: burn 60m=73.3x 5m=0.0x
+03:09  resolved: 15 healthy minutes since the rollback
+detect 8m | ack 7m after first page | mitigate 44m | resolve 59m
+failed requests 880 = 10.2% of the 30-day error budget</code></pre>
+<p>Everything the humans did was identical, and the impact doubled. The pipeline is part of incident response.</p>
+
+<h3>The postmortem's action items</h3>
+<p>A blameless review of this night (<a href="#postmortems">Postmortems</a>) would not end at "the bug in v2". Each lever on the timeline becomes an item with an owner and a date, for example:</p>
+<ul>
+  <li><strong>Prevent:</strong> a test for the pricing code path; v2 reached 100% at once, so deploys go through a canary that compares error rates with v1.</li>
+  <li><strong>Detect and respond:</strong> the paging app must override do-not-disturb, checked at every handoff; the escalation worked, but cost 5 minutes.</li>
+  <li><strong>Mitigate:</strong> a rollback fast path that skips the build (the image of v1 already exists), with a target of under 5 minutes; new code paths behind a flag.</li>
+</ul>
+<p>Then the loop closes: rerun the scenario (here, the Go test with the new values; in production, a game day) to prove each change actually shortens the next night.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Mitigation blocked by a slow pipeline.</strong> The Example's slow run doubled the impact with the same humans. Keep a rollback path that redeploys an existing image, practise it, and make it something the on-call can run alone.</li>
+  <li><strong>No comms.</strong> Engineers fixing in silence leave support, customers and executives guessing, and they start interrupting the responders. Name a comms lead early and update on a fixed cadence, even when the update is "no change".</li>
+  <li><strong>Action items not tracked.</strong> Items in a document, not in the tracker with an owner and a date, don't get done. The cost shows up later as a repeat incident.</li>
+  <li><strong>Repeat incidents.</strong> If the same cause shows up twice, the first postmortem's items either didn't happen or didn't work. Search past postmortems at declare time, and treat a repeat as a reason to escalate the follow-up, not to blame the team.</li>
+  <li><strong>Alerting on causes.</strong> CPU, memory or a single failed pod page people for things users never feel, and the real burn-rate alert drowns in the noise. Page on SLO symptoms; send causes to dashboards or tickets.</li>
+  <li><strong>Escalation that is never tested.</strong> A secondary who isn't reachable, or a policy that ends at "page the primary again", fails exactly when it is needed. Test the whole chain with a test page now and then.</li>
+  <li><strong>Debugging before mitigating.</strong> If impact started after a change, undo the change first. The diff, logs and traces will still be there after users are safe (<a href="#distributed-tracing">Distributed Tracing</a>).</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Incident response is one loop: detect on SLO symptoms, page with escalation, declare with roles, mitigate first, resolve, then learn.</li>
+  <li>Time to mitigate is mostly decided before the incident: burn-rate windows, a reachable on-call, and a fast rollback or kill switch.</li>
+  <li>Measure every night (detect, ack, mitigate, resolve, budget used), and use the numbers to choose action items.</li>
+  <li>A postmortem only counts when its action items, owned and tracked, have changed the system.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#production-incidents">Production Incidents</a> · <a href="#on-call">On-call</a> · <a href="#postmortems">Postmortems</a> · <a href="#slos">SLOs</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#real-world-release-pipeline">Real-World Release Pipeline</a></p>
+`;
+
