@@ -665,3 +665,292 @@ steps:
 <p><strong>Related:</strong> <a href="#secrets-management">Secrets Management</a> · <a href="#oauth">OAuth</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#terraform">Terraform</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
 `;
 
+CONTENT["oauth"] = `
+<p class="tldr"><strong>TL;DR</strong>: OAuth 2.0 is <strong>delegated authorization</strong>: a user lets an app call an API on their behalf without giving the app their password. Think of a hotel key card: the front desk (authorization server) checks who you are and hands out a card that opens certain doors (scopes) until it expires; the doors (APIs) only check the card. <strong>OpenID Connect (OIDC)</strong> adds the missing "who is this user?" part with an ID token. Today almost every user-facing app should use the <strong>authorization code flow with PKCE</strong>.</p>
+
+<h2>The problem it solves</h2>
+<p>Before OAuth, a photo-printing site that wanted your pictures asked for your email password. It then had full access to everything, forever, and the only way to revoke it was to change your password everywhere. OAuth replaces the password with a <strong>token</strong> that is limited in scope (<code>photos:read</code>), audience (one API), and time, issued by the only party that ever sees the password. Inside a company, the same machinery lets you put login in one place (an identity provider such as Keycloak, Okta, Auth0, Entra ID or Google) and lets each API check tokens instead of passwords.</p>
+<p>Two things OAuth is <em>not</em>. It is not login by itself: an access token says "the bearer may read orders", not "this is Alice". OIDC adds that. And it is not a token format: access tokens can be opaque strings or JWTs (see <a href="#jwt-rotation">JWT &amp; key rotation</a>).</p>
+
+<h2>How it works</h2>
+<p><strong>Four roles</strong> (RFC 6749): the <strong>resource owner</strong> (the user), the <strong>client</strong> (the app that wants access), the <strong>authorization server</strong> (logs the user in and issues tokens) and the <strong>resource server</strong> (the API that accepts tokens). A client is <strong>confidential</strong> if it can keep a secret (code running on your server) and <strong>public</strong> if it cannot (a mobile app or browser JavaScript: anyone can unpack it).</p>
+<p><strong>Authorization code + PKCE.</strong> The browser only ever carries a short-lived, single-use <em>code</em> through redirects (the <strong>front channel</strong>). The client trades that code for tokens in a direct HTTPS call to the token endpoint (the <strong>back channel</strong>). PKCE (RFC 7636, "pixy") binds the two halves: the client makes a random <code>code_verifier</code>, sends only its hash <code>code_challenge = BASE64URL(SHA256(verifier))</code> at the start, and must show the verifier at the end. A stolen code is useless without it.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 560" role="img" aria-label="Authorization code flow with PKCE: the client makes a verifier and challenge, the browser carries the challenge to the authorization server and the code back, the client exchanges code plus verifier for tokens on the back channel, then calls the API with the access token.">
+<defs><marker id="arr-oa-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+<rect class="box" x="15" y="10" width="150" height="46" rx="8"/>
+<text x="90" y="30" text-anchor="middle" class="title">client app</text>
+<text x="90" y="47" text-anchor="middle" class="small">(your backend)</text>
+<path d="M90 56 V555" style="stroke: var(--line)" class="line dashed"/>
+<rect class="box" x="215" y="10" width="150" height="46" rx="8"/>
+<text x="290" y="30" text-anchor="middle" class="title">user + browser</text>
+<text x="290" y="47" text-anchor="middle" class="small">(user agent)</text>
+<path d="M290 56 V555" style="stroke: var(--line)" class="line dashed"/>
+<rect class="box accent" x="415" y="10" width="150" height="46" rx="8"/>
+<text x="490" y="30" text-anchor="middle" class="title">authorization</text>
+<text x="490" y="47" text-anchor="middle" class="small">server (IdP)</text>
+<path d="M490 56 V555" style="stroke: var(--line)" class="line dashed"/>
+<rect class="box" x="615" y="10" width="150" height="46" rx="8"/>
+<text x="690" y="30" text-anchor="middle" class="title">resource server</text>
+<text x="690" y="47" text-anchor="middle" class="small">(your API)</text>
+<path d="M690 56 V555" style="stroke: var(--line)" class="line dashed"/>
+<rect class="box muted" x="15" y="64" width="160" height="42" rx="6"/>
+<text x="95" y="83" text-anchor="middle" class="small">1. new state + code_verifier</text>
+<text x="95" y="98" text-anchor="middle" class="small">challenge = S256(verifier)</text>
+<path class="line" d="M93 128 H287" marker-end="url(#arr-oa-1)"/>
+<text x="190" y="121" text-anchor="middle" class="small">2. 302 to /authorize</text>
+<path class="line" d="M293 174 H487" marker-end="url(#arr-oa-1)"/>
+<text x="390" y="167" text-anchor="middle" class="small">code_challenge, S256</text>
+<text x="390" y="153" text-anchor="middle" class="small">3. GET /authorize + state,</text>
+<rect class="box muted" x="420" y="182" width="160" height="27" rx="6"/>
+<text x="500" y="201" text-anchor="middle" class="small">4. user logs in, consents</text>
+<path class="line" d="M487 244 H293" marker-end="url(#arr-oa-1)"/>
+<text x="390" y="237" text-anchor="middle" class="small">?code=…&amp;state=…</text>
+<text x="390" y="223" text-anchor="middle" class="small">5. 302 redirect_uri</text>
+<path class="line" d="M287 278 H93" marker-end="url(#arr-oa-1)"/>
+<text x="190" y="271" text-anchor="middle" class="small">6. GET /callback?code&amp;state</text>
+<rect class="box muted" x="15" y="286" width="160" height="27" rx="6"/>
+<text x="95" y="305" text-anchor="middle" class="small">7. state matches session?</text>
+<path class="line accent" d="M93 350 H487" marker-end="url(#arr-oa-1)"/>
+<text x="190" y="343" text-anchor="middle" class="small">code_verifier, redirect_uri</text>
+<text x="190" y="329" text-anchor="middle" class="small">8. POST /token: code,</text>
+<rect class="box muted" x="425" y="358" width="150" height="42" rx="6"/>
+<text x="500" y="377" text-anchor="middle" class="small">9. S256(verifier) ==</text>
+<text x="500" y="392" text-anchor="middle" class="small">stored challenge?</text>
+<path class="line accent" d="M487 440 H93" marker-end="url(#arr-oa-1)"/>
+<text x="390" y="433" text-anchor="middle" class="small">refresh_token, id_token</text>
+<text x="390" y="419" text-anchor="middle" class="small">10. access_token,</text>
+<path class="line accent" d="M93 476 H687" marker-end="url(#arr-oa-1)"/>
+<text x="190" y="469" text-anchor="middle" class="small">11. Authorization: Bearer</text>
+<rect class="box muted" x="610" y="484" width="150" height="42" rx="6"/>
+<text x="685" y="503" text-anchor="middle" class="small">12. check sig, exp,</text>
+<text x="685" y="518" text-anchor="middle" class="small">iss, aud, scope</text>
+<path class="line accent" d="M687 548 H93" marker-end="url(#arr-oa-1)"/>
+<text x="590" y="541" text-anchor="middle" class="small">200 OK: data</text>
+</svg>
+<figcaption>Black arrows travel through the browser (visible to extensions, history and logs); colored arrows are direct server-to-server calls. The code is one-time and short-lived; the verifier never crosses the front channel.</figcaption>
+</figure>
+<p>What each check stops:</p>
+<ul>
+  <li><strong><code>state</code></strong> (step 7): a random value tied to the user's session. Without it, an attacker can complete <em>their</em> login in <em>your</em> browser (login CSRF, see <a href="#csrf">CSRF</a>), so you upload files into their account.</li>
+  <li><strong>Exact <code>redirect_uri</code> match</strong> (step 3 and 8): the server only sends codes to a URI registered byte for byte. Prefix or wildcard matching has leaked codes to attacker pages via open redirects and lookalike paths.</li>
+  <li><strong>PKCE</strong> (step 9): a malicious app or a log that captures the code cannot redeem it. RFC 9700 (the OAuth 2.0 Security Best Current Practice, January 2025) says public clients MUST use PKCE and recommends it for confidential clients too, with the <code>S256</code> method. Servers must also refuse a <code>code_verifier</code> when no challenge was sent, so attackers cannot downgrade the flow.</li>
+  <li><strong><code>nonce</code></strong> (OIDC): the client puts a random value in the request; the server copies it into the ID token. The client checks it, so a captured ID token cannot be replayed into another login.</li>
+</ul>
+
+<h3>Picking a grant</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 360" role="img" aria-label="Choosing a grant: no user means client credentials; with a user, server web apps, SPAs via a BFF and native apps use authorization code with PKCE, input-limited devices use the device grant; implicit and password grants are deprecated.">
+  <defs><marker id="arr-oa-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="280" y="12" width="220" height="40" rx="8"/>
+  <text x="390" y="37" text-anchor="middle" class="title">Is a user involved?</text>
+  <path class="line" d="M280 32 H120 V88" marker-end="url(#arr-oa-2)"/>
+  <text x="200" y="24" text-anchor="middle" class="small">no</text>
+  <path class="line" d="M500 32 H520 V88" marker-end="url(#arr-oa-2)"/>
+  <text x="540" y="24" text-anchor="middle" class="small">yes</text>
+  <rect class="box ok" x="20" y="90" width="200" height="50" rx="8"/>
+  <text x="120" y="111" text-anchor="middle" class="title">client credentials</text>
+  <text x="120" y="129" text-anchor="middle" class="small">service-to-service, cron jobs</text>
+  <rect class="box accent" x="400" y="90" width="240" height="50" rx="8"/>
+  <text x="520" y="120" text-anchor="middle" class="title">Where does the app run?</text>
+  <path class="line" d="M520 140 V165 M105 165 H675"/>
+  <path class="line" d="M105 165 V188" marker-end="url(#arr-oa-2)"/>
+  <path class="line" d="M295 165 V188" marker-end="url(#arr-oa-2)"/>
+  <path class="line" d="M485 165 V188" marker-end="url(#arr-oa-2)"/>
+  <path class="line" d="M675 165 V188" marker-end="url(#arr-oa-2)"/>
+  <rect class="box ok" x="20" y="190" width="170" height="66" rx="8"/>
+  <text x="105" y="211" text-anchor="middle" class="title">web app + server</text>
+  <text x="105" y="229" text-anchor="middle" class="small">code + PKCE</text>
+  <text x="105" y="244" text-anchor="middle" class="small">confidential client</text>
+  <rect class="box ok" x="210" y="190" width="170" height="66" rx="8"/>
+  <text x="295" y="211" text-anchor="middle" class="title">SPA (browser JS)</text>
+  <text x="295" y="229" text-anchor="middle" class="small">a BFF does code + PKCE</text>
+  <text x="295" y="244" text-anchor="middle" class="small">tokens stay server-side</text>
+  <rect class="box ok" x="400" y="190" width="170" height="66" rx="8"/>
+  <text x="485" y="211" text-anchor="middle" class="title">mobile / desktop</text>
+  <text x="485" y="229" text-anchor="middle" class="small">code + PKCE, public client</text>
+  <text x="485" y="244" text-anchor="middle" class="small">in the system browser</text>
+  <rect class="box ok" x="590" y="190" width="170" height="66" rx="8"/>
+  <text x="675" y="211" text-anchor="middle" class="title">TV / CLI</text>
+  <text x="675" y="229" text-anchor="middle" class="small">device grant (RFC 8628)</text>
+  <text x="675" y="244" text-anchor="middle" class="small">user approves on a phone</text>
+  <text x="390" y="282" text-anchor="middle" class="small">any of the user flows may get a refresh token; the refresh_token grant renews the access token</text>
+  <rect class="box bad" x="20" y="296" width="360" height="52" rx="8"/>
+  <text x="200" y="317" text-anchor="middle" class="title">implicit grant: avoid</text>
+  <text x="200" y="335" text-anchor="middle" class="small">access token in the URL fragment, no PKCE, no sender binding</text>
+  <rect class="box bad" x="400" y="296" width="360" height="52" rx="8"/>
+  <text x="580" y="317" text-anchor="middle" class="title">password grant: MUST NOT</text>
+  <text x="580" y="335" text-anchor="middle" class="small">the app sees the password; breaks MFA and passkeys</text>
+</svg>
+<figcaption>Most decisions end at "authorization code + PKCE". The two red boxes are from RFC 6749 but RFC 9700 retires them.</figcaption>
+</figure>
+<table>
+  <tr><th>Grant</th><th>Who is involved</th><th>Use it for</th><th>Watch out for</th></tr>
+  <tr><td><strong>Authorization code + PKCE</strong></td><td>user, browser, client, auth server</td><td>every app where a user signs in: web, SPA via BFF, mobile, desktop</td><td>exact redirect URIs, <code>state</code>/<code>nonce</code>, one fresh verifier per login</td></tr>
+  <tr><td><strong>Client credentials</strong></td><td>client and auth server only</td><td>service-to-service calls, batch jobs: the client acts as itself</td><td>it is a password for a service: store the secret like one (<a href="#secrets-management">secrets management</a>) or use private-key JWT / mTLS client auth; narrow scopes</td></tr>
+  <tr><td><strong>Device authorization</strong> (RFC 8628)</td><td>device with no browser or keyboard, user on a phone</td><td>smart TVs, CLIs (<code>gh auth login</code>-style), IoT</td><td>polling interval; phishing by sending users a code you started</td></tr>
+  <tr><td><strong>Refresh token</strong></td><td>client and auth server</td><td>getting a new short-lived access token without the user</td><td>public clients must use rotation or sender-constrained tokens (RFC 9700)</td></tr>
+  <tr><td><strong>Implicit</strong> (deprecated)</td><td>browser only</td><td>nothing new: SPAs once used it to avoid CORS on the token endpoint</td><td>token in the URL fragment leaks via history, referrers and scripts; no PKCE possible</td></tr>
+  <tr><td><strong>Password / ROPC</strong> (deprecated)</td><td>app collects the user's password</td><td>nothing: migration only</td><td>RFC 9700: "MUST NOT be used"; trains users to type passwords into apps; no MFA</td></tr>
+</table>
+<p><strong>OAuth 2.1</strong> folds these rules (PKCE for all code flows, no implicit, no password grant, exact redirect matching) into one document. As of late 2026 it is still an IETF Internet-Draft, not an RFC; RFC 9700 is the published rulebook.</p>
+
+<h3>Three tokens, three audiences</h3>
+<table>
+  <tr><th>Token</th><th>Who reads it</th><th>Says</th><th>Typical lifetime</th><th>Format</th></tr>
+  <tr><td><strong>Access token</strong></td><td>the API (resource server)</td><td>"the bearer may do <em>scope</em> on <em>audience</em>"</td><td>minutes (5–60)</td><td>opaque (API asks the server, RFC 7662 introspection) or a JWT the API verifies itself</td></tr>
+  <tr><td><strong>Refresh token</strong></td><td>only the authorization server</td><td>"this client may get new access tokens for this grant"</td><td>hours to weeks, idle and absolute limits</td><td>usually opaque; never sent to APIs</td></tr>
+  <tr><td><strong>ID token</strong> (OIDC)</td><td>only the client</td><td>"Alice (<code>sub</code>) signed in at <code>auth_time</code>, for client <code>aud</code>"</td><td>minutes; checked once at login</td><td>always a signed JWT</td></tr>
+</table>
+<p><strong>Scopes</strong> are what the user consented to (<code>orders:read</code>); <strong>audience</strong> is which API the token is for. An API must check both, and must reject a token minted for another API even if the signature is valid. An ID token's <code>aud</code> is the client's id, so an API that accepts ID tokens accepts tokens that were never meant for it.</p>
+<p><strong>SPAs and token storage.</strong> Anything in <code>localStorage</code> or JavaScript memory can be read by one <a href="#xss">XSS</a> bug or a compromised npm package. RFC 10017 (OAuth 2.0 for Browser-Based Applications, August 2026) puts the <strong>Backend-for-Frontend (BFF)</strong> pattern first: a small server-side component is a confidential client, does the code + PKCE flow, keeps the tokens, and gives the browser only a <code>Secure; HttpOnly; SameSite</code> session cookie. API calls go through the BFF, which attaches the access token. You then need <a href="#csrf">CSRF</a> protection on the cookie, which is a much smaller problem than token theft. Native apps keep refresh tokens in the OS keychain/keystore and run the login in the system browser, not an embedded web view.</p>
+
+<h2>Example</h2>
+<p>First, PKCE itself. This reproduces the test vector in RFC 7636 Appendix B and checks it against <code>golang.org/x/oauth2</code> (v0.38.0):</p>
+<pre><code>// S256 derives the PKCE code_challenge from a code_verifier (RFC 7636 section 4.2):
+// BASE64URL-ENCODE(SHA256(ASCII(code_verifier))), no padding.
+func S256(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func ExampleS256() {
+	// Test vector from RFC 7636 Appendix B.
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	fmt.Println("challenge:", S256(verifier))
+	fmt.Println("matches x/oauth2:", S256(verifier) == oauth2.S256ChallengeFromVerifier(verifier))
+
+	// A real client generates a fresh verifier per login: 32 random bytes, 43 chars.
+	fmt.Println("generated verifier length:", len(oauth2.GenerateVerifier()))
+}</code></pre>
+<pre><code>challenge: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+matches x/oauth2: true
+generated verifier length: 43</code></pre>
+<p>Next, a toy authorization server in about 80 lines, run inside <code>httptest</code>. It auto-approves user <code>alice</code> (a real one shows a login and consent page) and enforces exact redirect URIs, S256 PKCE and single-use codes. These are the two endpoints:</p>
+<pre><code>func (s *AuthServer) authorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	c, ok := s.Clients[q.Get("client_id")]
+	// Exact string match. Never redirect to an unverified URI: show an error instead.
+	if !ok || q.Get("redirect_uri") != c.RedirectURI {
+		http.Error(w, "unknown client or redirect_uri mismatch", http.StatusBadRequest)
+		return
+	}
+	back, _ := url.Parse(c.RedirectURI)
+	v := url.Values{"state": {q.Get("state")}}
+	pkceOK := q.Get("code_challenge_method") == "S256" &amp;&amp; q.Get("code_challenge") != ""
+	if q.Get("response_type") != "code" || !pkceOK {
+		v.Set("error", "invalid_request") // PKCE with S256 is required
+	} else {
+		code := rand.Text()
+		s.mu.Lock()
+		s.codes[code] = grant{c.ID, c.RedirectURI, q.Get("code_challenge"), "alice",
+			q.Get("scope"), time.Now().Add(time.Minute)}
+		s.mu.Unlock()
+		v.Set("code", code)
+	}
+	back.RawQuery = v.Encode()
+	http.Redirect(w, r, back.String(), http.StatusFound)
+}
+
+func (s *AuthServer) token(w http.ResponseWriter, r *http.Request) {
+	code := r.PostFormValue("code")
+	s.mu.Lock()
+	g, ok := s.codes[code]
+	delete(s.codes, code) // a code works once, even if this exchange fails
+	s.mu.Unlock()
+
+	switch {
+	case r.PostFormValue("grant_type") != "authorization_code":
+		oauthError(w, "unsupported_grant_type", "")
+	case !ok || time.Now().After(g.expires):
+		oauthError(w, "invalid_grant", "unknown, used or expired code")
+	case r.PostFormValue("client_id") != g.clientID || r.PostFormValue("redirect_uri") != g.redirectURI:
+		oauthError(w, "invalid_grant", "client or redirect_uri does not match the code")
+	case S256(r.PostFormValue("code_verifier")) != g.challenge:
+		oauthError(w, "invalid_grant", "PKCE verification failed")
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token": rand.Text(), "token_type": "Bearer",
+			"expires_in": 600, "scope": g.scope,
+		})
+	}
+}</code></pre>
+<p>The client side uses the real <code>x/oauth2</code> package. <code>login</code> plays the browser: it fetches the authorization URL and stops at the 302 so we can read the code and <code>state</code>. Then it tries the attacks from the list above:</p>
+<pre><code>func Example_authorizationCodeWithPKCE() {
+	const redirect = "https://app.example/callback"
+	as := httptest.NewServer(NewAuthServer(Client{ID: "web-app", RedirectURI: redirect}).Handler())
+	defer as.Close()
+
+	conf := &amp;oauth2.Config{
+		ClientID:    "web-app", // public client: no secret, so PKCE does the work
+		RedirectURL: redirect,
+		Scopes:      []string{"orders:read"},
+		Endpoint: oauth2.Endpoint{AuthURL: as.URL + "/authorize", TokenURL: as.URL + "/token",
+			AuthStyle: oauth2.AuthStyleInParams},
+	}
+	ctx := context.Background()
+
+	// 1. Client: fresh state (CSRF) and verifier per login, kept in the user's session.
+	state, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
+	cb := login(conf.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)))
+	fmt.Println("callback state matches:", cb.Get("state") == state)
+
+	// 2. Back channel: code + verifier for a token.
+	tok, err := conf.Exchange(ctx, cb.Get("code"), oauth2.VerifierOption(verifier))
+	fmt.Println("exchange error:", err)
+	fmt.Println("token:", tok.TokenType, "scope:", tok.Extra("scope"), "expires_in:", tok.ExpiresIn)
+
+	// 3. Replaying the same code fails: codes are single use.
+	_, err = conf.Exchange(ctx, cb.Get("code"), oauth2.VerifierOption(verifier))
+	fmt.Println("replay:", describe(err))
+
+	// 4. An attacker who stole a code but not the verifier.
+	cb = login(conf.AuthCodeURL(oauth2.GenerateVerifier(), oauth2.S256ChallengeOption(verifier)))
+	_, err = conf.Exchange(ctx, cb.Get("code"), oauth2.VerifierOption(oauth2.GenerateVerifier()))
+	fmt.Println("wrong verifier:", describe(err))
+
+	// 5. No PKCE at all: refused at the authorize step.
+	cb = login(conf.AuthCodeURL("s1"))
+	fmt.Println("no PKCE:", cb.Get("error"))
+
+	// 6. A redirect_uri that is not an exact match: no redirect at all.
+	evil := *conf
+	evil.RedirectURL = "https://app.example/callback/../evil"
+	cb = login(evil.AuthCodeURL("s2", oauth2.S256ChallengeOption(verifier)))
+	fmt.Println("other redirect_uri:", cb.Get("http_status"))
+}</code></pre>
+<pre><code># go test: the pinned // Output: block of this Example (passes)
+callback state matches: true
+exchange error: &lt;nil&gt;
+token: Bearer scope: orders:read expires_in: 600
+replay: invalid_grant (unknown, used or expired code)
+wrong verifier: invalid_grant (PKCE verification failed)
+no PKCE: invalid_request
+other redirect_uri: 400 Bad Request</code></pre>
+<p>Notice the replay line: the server deletes the code <em>before</em> checking it, so even a failed exchange burns it. RFC 6749 also says that if a code is used twice, the server should revoke the tokens already issued for it, since one of the two callers is an attacker.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> A React SPA used the implicit flow and stored a 30-day refresh token in <code>localStorage</code>. One XSS in a markdown preview read the storage of 4,000 sessions before it was fixed; each stolen refresh token kept working for weeks and had to be revoked user by user. After moving to a BFF, the browser holds only an HttpOnly cookie, access tokens live 10 minutes on the server, and refresh tokens rotate on every use. A new XSS could still make requests while the victim's tab is open, but it can no longer carry tokens away, and logging the user out on the server ends the session.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>"Sign in with OAuth" without OIDC.</strong> Treating "I got an access token and <code>/me</code> worked" as login lets any app that got a token for <em>its own</em> users log in as them on your site (the token was issued to a different client). Use OIDC: validate the ID token's signature, <code>iss</code>, <code>aud</code> = your client id, <code>exp</code> and <code>nonce</code>, then use <code>iss</code> + <code>sub</code> as the user key (not the email).</li>
+  <li><strong>Using the ID token as an API token.</strong> Its audience is the client, not your API, and it carries no scopes. Send access tokens to APIs.</li>
+  <li><strong>Wildcard or prefix redirect URIs.</strong> <code>https://*.example.com</code> or "starts with <code>/callback</code>" plus any open redirect or user-controlled subdomain sends codes to an attacker. Register full URIs and match exactly (only loopback ports for native apps may vary).</li>
+  <li><strong>Missing PKCE or a reused verifier.</strong> A constant verifier is no verifier. Generate one per login with 32 random bytes and keep it in the server-side session.</li>
+  <li><strong>Long-lived refresh tokens with no rotation.</strong> With rotation, every refresh returns a new refresh token and invalidates the old; if an old one is ever presented again, the server kills the whole token family. Add idle and absolute lifetimes, and revoke on logout and password change.</li>
+  <li><strong>Over-broad scopes and audiences.</strong> One token valid for every API turns one leaky service into a breach of all of them. Request the smallest scope for the one API you are calling.</li>
+  <li><strong>Logging tokens and codes.</strong> Access logs record full URLs (codes, implicit tokens) and debug logs record <code>Authorization</code> headers. Redact them (<a href="#logging">logging</a>).</li>
+</ul>
+<div class="callout warn"><strong>A bearer token is cash.</strong> Whoever holds it can spend it until it expires: TLS everywhere, short lifetimes, no tokens in URLs or logs. Sender-constrained tokens (DPoP, RFC 9449, or mTLS-bound tokens, RFC 8705) tie a token to a key the client holds, so a stolen copy alone is not enough.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>OAuth = delegated authorization with scoped, expiring tokens; OIDC adds authentication (the ID token). Don't build login on bare OAuth.</li>
+  <li>Use authorization code + PKCE (S256) for every user-facing app, client credentials for services, the device grant for TVs and CLIs. Implicit and password grants are retired.</li>
+  <li>The server must match redirect URIs exactly, make codes single-use and verify PKCE; the client must check <code>state</code> and <code>nonce</code>.</li>
+  <li>Access tokens go to APIs (check audience and scope), ID tokens stay with the client, refresh tokens only go to the auth server and rotate. For SPAs, keep tokens in a BFF.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#jwt-rotation">JWT &amp; Key Rotation</a> · <a href="#iam">IAM</a> · <a href="#csrf">CSRF</a> · <a href="#xss">XSS</a> · <a href="#api-gateways">API Gateways</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
+`;
