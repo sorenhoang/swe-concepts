@@ -2309,3 +2309,401 @@ canary req   naive: false alarm  caught   z-test: false alarm  caught
 <p><strong>Related:</strong> <a href="#rolling-deployments">Rolling Deployments</a> · <a href="#blue-green-deployment">Blue-Green Deployment</a> · <a href="#feature-flags">Feature Flags</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#slos">SLOs</a> · <a href="#error-budgets">Error Budgets</a></p>
 `;
 
+CONTENT["rolling-deployments"] = `
+<p class="tldr"><strong>TL;DR</strong>: A rolling deployment replaces the instances of a service a few at a time: start some new ones, wait until they are ready, move traffic to them, stop some old ones, repeat. Like changing the tyres of a bus one at a time while it keeps driving. It is the Kubernetes default and needs no extra infrastructure, but for a few seconds or minutes <strong>old and new versions serve traffic side by side</strong>, and it only works without errors if readiness probes and graceful shutdown are right.</p>
+
+<h2>The problem it solves</h2>
+<p>The simplest deploy is <em>recreate</em>: stop every old instance, start the new ones. That is downtime on every release. The opposite extreme is to start a full second copy and switch (<a href="#blue-green-deployment">blue-green</a>), which costs double capacity. A rolling update sits in between: it keeps most of the service up while it swaps instances in small batches, and it needs at most a little spare capacity. It also stops on its own when new instances never become healthy, so a bad build doesn't take the whole fleet down.</p>
+
+<h2>How it works</h2>
+<p>In Kubernetes a Deployment owns ReplicaSets. Changing the pod template (a new image, a new env var) creates a new ReplicaSet. The controller then scales the new ReplicaSet up and the old one down, inside two limits (<a href="#kubernetes">Kubernetes</a> covers the objects):</p>
+<ul>
+  <li><strong><code>maxSurge</code></strong>: how many pods may exist <em>above</em> the desired count. Default 25%, rounded <strong>up</strong>: 4 replicas → 1 extra, at most 5 pods.</li>
+  <li><strong><code>maxUnavailable</code></strong>: how many of the desired pods may be <em>not available</em>. Default 25%, rounded <strong>down</strong>: 4 replicas → 1, at least 3 available.</li>
+  <li>Both can't be 0. "Available" means Ready for at least <code>minReadySeconds</code> (default 0).</li>
+</ul>
+<p>With the defaults and 4 replicas, the first step creates 2 new pods (1 surge + 1 replacing the pod that may be unavailable) and stops 1 old pod. The diagram is sampled from a real rollout on a kind cluster (<code>kubectl get pods</code> every 0.4 s; the pods need 3 s to warm up, and old pods drain for 5 s):</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Rolling update of 4 replicas with maxSurge 25% and maxUnavailable 25%: ready pods never drop below 3 while v1 pods drain and v2 pods start, until 4 v2 pods are ready after about 8 seconds.">
+  <defs><marker id="arr-roll-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="28" class="title">time</text>
+  <text x="120" y="28" class="title">pods of Deployment web (replicas: 4)</text>
+  <text x="760" y="28" text-anchor="end" class="title">serving</text>
+  <text x="20" y="72" class="small">before</text>
+  <rect class="box" x="120" y="50" width="66" height="32" rx="6"/>
+  <text x="153" y="71" text-anchor="middle" class="small">v1</text>
+  <rect class="box" x="192" y="50" width="66" height="32" rx="6"/>
+  <text x="225" y="71" text-anchor="middle" class="small">v1</text>
+  <rect class="box" x="264" y="50" width="66" height="32" rx="6"/>
+  <text x="297" y="71" text-anchor="middle" class="small">v1</text>
+  <rect class="box" x="336" y="50" width="66" height="32" rx="6"/>
+  <text x="369" y="71" text-anchor="middle" class="small">v1</text>
+  <text x="760" y="71" text-anchor="end">4 ready</text>
+  <text x="20" y="118" class="small">t = 0–4 s</text>
+  <rect class="box" x="120" y="96" width="66" height="32" rx="6"/>
+  <text x="153" y="117" text-anchor="middle" class="small">v1</text>
+  <rect class="box" x="192" y="96" width="66" height="32" rx="6"/>
+  <text x="225" y="117" text-anchor="middle" class="small">v1</text>
+  <rect class="box" x="264" y="96" width="66" height="32" rx="6"/>
+  <text x="297" y="117" text-anchor="middle" class="small">v1</text>
+  <rect class="box bad" x="336" y="96" width="66" height="32" rx="6"/>
+  <text x="369" y="117" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box muted" x="408" y="96" width="66" height="32" rx="6" style="stroke-dasharray: 4 3"/>
+  <text x="441" y="117" text-anchor="middle" class="small">v2 start</text>
+  <rect class="box muted" x="480" y="96" width="66" height="32" rx="6" style="stroke-dasharray: 4 3"/>
+  <text x="513" y="117" text-anchor="middle" class="small">v2 start</text>
+  <text x="760" y="117" text-anchor="end">3 ready</text>
+  <text x="20" y="164" class="small">t = 4–8 s</text>
+  <rect class="box" x="120" y="142" width="66" height="32" rx="6"/>
+  <text x="153" y="163" text-anchor="middle" class="small">v1</text>
+  <rect class="box bad" x="192" y="142" width="66" height="32" rx="6"/>
+  <text x="225" y="163" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box bad" x="264" y="142" width="66" height="32" rx="6"/>
+  <text x="297" y="163" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box bad" x="336" y="142" width="66" height="32" rx="6"/>
+  <text x="369" y="163" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box ok" x="408" y="142" width="66" height="32" rx="6"/>
+  <text x="441" y="163" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="480" y="142" width="66" height="32" rx="6"/>
+  <text x="513" y="163" text-anchor="middle" class="small">v2</text>
+  <rect class="box muted" x="552" y="142" width="66" height="32" rx="6" style="stroke-dasharray: 4 3"/>
+  <text x="585" y="163" text-anchor="middle" class="small">v2 start</text>
+  <rect class="box muted" x="624" y="142" width="66" height="32" rx="6" style="stroke-dasharray: 4 3"/>
+  <text x="657" y="163" text-anchor="middle" class="small">v2 start</text>
+  <text x="760" y="163" text-anchor="end">3 ready</text>
+  <text x="20" y="210" class="small">t = 8–10 s</text>
+  <rect class="box bad" x="120" y="188" width="66" height="32" rx="6"/>
+  <text x="153" y="209" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box bad" x="192" y="188" width="66" height="32" rx="6"/>
+  <text x="225" y="209" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box bad" x="264" y="188" width="66" height="32" rx="6"/>
+  <text x="297" y="209" text-anchor="middle" class="small">v1 drain</text>
+  <rect class="box ok" x="336" y="188" width="66" height="32" rx="6"/>
+  <text x="369" y="209" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="408" y="188" width="66" height="32" rx="6"/>
+  <text x="441" y="209" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="480" y="188" width="66" height="32" rx="6"/>
+  <text x="513" y="209" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="552" y="188" width="66" height="32" rx="6"/>
+  <text x="585" y="209" text-anchor="middle" class="small">v2</text>
+  <text x="760" y="209" text-anchor="end">4 ready</text>
+  <text x="20" y="256" class="small">t ≥ 10 s</text>
+  <rect class="box ok" x="120" y="234" width="66" height="32" rx="6"/>
+  <text x="153" y="255" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="192" y="234" width="66" height="32" rx="6"/>
+  <text x="225" y="255" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="264" y="234" width="66" height="32" rx="6"/>
+  <text x="297" y="255" text-anchor="middle" class="small">v2</text>
+  <rect class="box ok" x="336" y="234" width="66" height="32" rx="6"/>
+  <text x="369" y="255" text-anchor="middle" class="small">v2</text>
+  <text x="760" y="255" text-anchor="end">4 ready</text>
+  <path class="line" d="M100 52 V268" marker-end="url(#arr-roll-1)"/>
+  <rect class="box" x="120" y="280" width="14" height="12" rx="2"/><text x="140" y="291" class="small">v1 ready</text>
+  <rect class="box ok" x="210" y="280" width="14" height="12" rx="2"/><text x="230" y="291" class="small">v2 ready</text>
+  <rect class="box muted" x="300" y="280" width="14" height="12" rx="2" style="stroke-dasharray: 4 3"/><text x="320" y="291" class="small">v2 starting (not Ready: no traffic)</text>
+  <rect class="box bad" x="520" y="280" width="14" height="12" rx="2"/><text x="540" y="291" class="small">v1 terminating (draining)</text>
+</svg>
+<figcaption>maxSurge 25% / maxUnavailable 25% on 4 replicas: up to 8 pod objects exist at once, but no more than 5 are counted (terminating pods are not), and at least 3 are always Ready.</figcaption>
+</figure>
+
+<p><strong>Readiness is the gate.</strong> The controller only continues when new pods become <em>available</em>, and the Service only sends traffic to pods that are <em>Ready</em>. Without a readiness probe a pod is Ready as soon as its container starts, so the rollout races ahead and traffic hits a process that is still loading its config or caches (<a href="#liveness-readiness-probes">liveness &amp; readiness probes</a>).</p>
+
+<p><strong>Stopping an old pod is a race.</strong> When the controller deletes a pod, two things start at the same time: the endpoint controller removes the pod from the Service's EndpointSlice (and kube-proxy on every node must then update its rules), and the kubelet starts shutting the container down. If the app exits at once, connections that kube-proxy still routes to it fail. The fix is two-part: a <code>preStop</code> hook that waits a few seconds (the hook must finish before SIGTERM is sent), then an app that handles SIGTERM by finishing in-flight requests. Both count against <code>terminationGracePeriodSeconds</code> (30 s by default), after which the kubelet sends SIGKILL.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Pod termination: endpoint removal runs in parallel with the preStop sleep; SIGTERM comes after preStop, the app drains in-flight requests and exits, all inside the 30 second grace period.">
+  <defs><marker id="arr-roll-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="20" y="20" width="150" height="50" rx="8"/>
+  <text x="95" y="41" text-anchor="middle" class="title">pod deleted</text>
+  <text x="95" y="59" text-anchor="middle" class="small">by the rollout</text>
+  <path class="line" d="M170 45 H200 V95 H218" marker-end="url(#arr-roll-2)"/>
+  <path class="line" d="M170 45 H200 V170 H218" marker-end="url(#arr-roll-2)"/>
+  <text x="20" y="100" class="small">network path</text>
+  <rect class="box" x="220" y="75" width="250" height="40" rx="6"/>
+  <text x="345" y="92" text-anchor="middle" class="small">EndpointSlice drops the pod, then</text>
+  <text x="345" y="107" text-anchor="middle" class="small">kube-proxy on each node updates rules</text>
+  <rect class="box ok" x="480" y="75" width="280" height="40" rx="6"/>
+  <text x="620" y="99" text-anchor="middle" class="small">no new connections reach the pod</text>
+  <text x="20" y="175" class="small">kubelet path</text>
+  <rect class="box muted" x="220" y="150" width="170" height="40" rx="6"/>
+  <text x="305" y="167" text-anchor="middle" class="small">preStop: sleep 5 s</text>
+  <text x="305" y="182" text-anchor="middle" class="small">(app still serving)</text>
+  <path class="line" d="M390 170 H448" marker-end="url(#arr-roll-2)"/>
+  <text x="418" y="163" text-anchor="middle" class="small">TERM</text>
+  <rect class="box ok" x="450" y="150" width="200" height="40" rx="6"/>
+  <text x="550" y="167" text-anchor="middle" class="small">Shutdown(): finish in-flight</text>
+  <text x="550" y="182" text-anchor="middle" class="small">requests, then exit 0</text>
+  <path class="line dashed" d="M220 215 H740" marker-end="url(#arr-roll-2)"/>
+  <text x="480" y="235" text-anchor="middle" class="small">terminationGracePeriodSeconds (30 s): SIGKILL when it runs out</text>
+  <path class="line bad dashed" d="M222 122 V148"/>
+  <text x="230" y="138" class="small">no preStop: TERM is sent here, while traffic still arrives</text>
+</svg>
+<figcaption>The preStop sleep covers the time it takes endpoint changes to reach every node; the SIGTERM handler covers requests that were already in flight.</figcaption>
+</figure>
+
+<p><strong>Two versions at once.</strong> For the length of the rollout, a client's consecutive requests can hit v1, then v2, then v1. Both versions read the same database and the same queues. So every release must be compatible with the one before it: new fields optional, old endpoints kept, schema changes done expand-then-contract (<a href="#database-migrations">database migrations</a>, <a href="#api-versioning">API versioning</a>). The same rule makes <a href="#rollbacks">rollbacks</a> safe, because a rollback is just another rolling update in the other direction.</p>
+
+<p><strong>Stalled rollouts.</strong> If new pods never become available, the rollout stops making progress. After <code>progressDeadlineSeconds</code> (default 600) the Deployment gets the condition <code>Progressing=False</code> with reason <code>ProgressDeadlineExceeded</code>. Kubernetes <em>only reports</em> this; it does not roll back by itself. Your pipeline (or a tool like Argo Rollouts) must watch <code>kubectl rollout status</code>, which exits non-zero, and run <code>kubectl rollout undo</code>. Undo works because old ReplicaSets are kept, scaled to 0 (<code>revisionHistoryLimit</code>, default 10).</p>
+
+<p><strong>Outside Kubernetes.</strong> The same idea exists for VMs. An EC2 Auto Scaling <em>instance refresh</em> replaces instances in batches while keeping a <em>minimum healthy percentage</em> in service (90% by default when no instance maintenance policy is set), waits an <em>instance warmup</em> before counting a new instance as ready, and can pause at checkpoints or roll back automatically (both off by default). Load balancer health checks play the role of the readiness probe, and connection draining (deregistration delay) plays the role of preStop.</p>
+
+<h3>Choosing the knobs</h3>
+<table>
+  <tr><th>Setting (4 replicas)</th><th>Pods at most / ready at least</th><th>Speed</th><th>Capacity during rollout</th><th>Risk / when to use</th></tr>
+  <tr><td><strong>Defaults</strong>: surge 25%, unavailable 25%</td><td>5 / 3</td><td>2 pods per wave</td><td>drops to 75%</td><td>fine when you run with headroom; our demo used this</td></tr>
+  <tr><td><strong>surge 1, unavailable 0</strong></td><td>5 / 4</td><td>1 pod per wave, slowest</td><td>never below 100%</td><td>services that run hot; needs room for 1 extra pod</td></tr>
+  <tr><td><strong>surge 0, unavailable 1</strong></td><td>4 / 3</td><td>1 pod per wave</td><td>drops by 1 pod</td><td>tight quota or licences; no spare capacity needed</td></tr>
+  <tr><td><strong>surge 100%, unavailable 0</strong></td><td>8 / 4</td><td>one wave, fastest</td><td>never below 100%, 2× pods briefly</td><td>close to blue-green in cost, but traffic still shifts pod by pod</td></tr>
+  <tr><td><strong><code>minReadySeconds: 10–30</code></strong></td><td>same</td><td>slower per wave</td><td>same</td><td>catches pods that crash shortly after their first Ready</td></tr>
+  <tr><td><strong><code>progressDeadlineSeconds</code></strong></td><td>—</td><td>—</td><td>—</td><td>only detection: lower it so CI fails in minutes, not 10</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>A tiny Go service on a kind cluster (Kubernetes 1.37 in Docker). Each build answers <code>GET /</code> with its version. It takes 3 s to warm up (standing in for loading config and caches), reports readiness on <code>/readyz</code>, and drains on SIGTERM unless <code>GRACEFUL=false</code>:</p>
+<pre><code>// Set at build time: go build -ldflags "-X main.version=v2 -X main.depOK=false"
+var (
+	version = "dev"
+	depOK   = "true" // "false" simulates a broken release: a dependency it can't reach
+)
+
+func main() {
+	graceful := os.Getenv("GRACEFUL") != "false"
+	warmup, _ := time.ParseDuration(os.Getenv("WARMUP")) // e.g. "3s"
+	var draining atomic.Bool
+
+	mux := http.NewServeMux()
+	// GET / sleeps 50 ms and writes the version; GET /healthz always 200
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() || depOK != "true" {
+			w.WriteHeader(http.StatusServiceUnavailable) // readiness: don't send me traffic
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Warm-up before listening: load config, fill caches, open DB pools.
+	time.Sleep(warmup)
+	srv := &amp;http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Printf("%s listening (graceful=%v)", version, graceful)
+
+	if !graceful {
+		// No signal handler: Go's default action for SIGTERM ends the process at
+		// once, dropping every request in flight.
+		log.Fatal(srv.ListenAndServe())
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc &lt;- srv.ListenAndServe() }()
+	select {
+	case err := &lt;-errc:
+		log.Fatal(err)
+	case &lt;-ctx.Done():
+	}
+	// SIGTERM arrives after the preStop sleep, when endpoints have already moved.
+	draining.Store(true)
+	sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil { // finish in-flight requests
+		log.Printf("drain: %v", err)
+	}
+	if err := &lt;-errc; !errors.Is(err, http.ErrServerClosed) {
+		log.Print(err)
+	}
+	log.Printf("%s drained, exiting", version)
+}</code></pre>
+<p>The Deployment (the Service, <code>web</code>, just selects <code>app: web</code>). <code>preStop: sleep</code> is the built-in sleep action (beta and on by default since Kubernetes 1.30), so a distroless image without a shell can still use it:</p>
+<pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 4
+  progressDeadlineSeconds: 60 # default 600; short so the demo stalls quickly
+  revisionHistoryLimit: 10 # default; old ReplicaSets kept for rollout undo
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25% # default: 4 replicas -&gt; at most 5 pods
+      maxUnavailable: 25% # default: 4 replicas -&gt; at least 3 available
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: web
+          image: swe-cicd-d/app:v1
+          imagePullPolicy: Never
+          env:
+            - {name: WARMUP, value: 3s}
+          ports:
+            - containerPort: 8080
+          readinessProbe: # gate: no traffic until /readyz says yes
+            httpGet: {path: /readyz, port: 8080}
+            periodSeconds: 1
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          lifecycle:
+            preStop: # runs before SIGTERM; endpoints are removed meanwhile
+              sleep: {seconds: 5}</code></pre>
+<p>A Go load client runs <em>inside</em> the cluster as a pod and sends 50 requests per second to <code>http://web/</code>. Each request opens a new connection, so kube-proxy spreads them over all Ready pods; the client counts answers per version and errors, per second:</p>
+<pre><code>client := &amp;http.Client{
+	Timeout:   2 * time.Second,
+	Transport: &amp;http.Transport{DisableKeepAlives: !*keepAlive, MaxIdleConnsPerHost: 100},
+}
+// … then, in one goroutine per tick (50 per second):
+resp, err := client.Get(*url)
+if err != nil {
+	t.add(sec, "err", kind(err.Error()))
+	return
+}
+body, _ := io.ReadAll(resp.Body)
+resp.Body.Close()
+if resp.StatusCode != http.StatusOK {
+	t.add(sec, "err", fmt.Sprintf("HTTP %d", resp.StatusCode))
+	return
+}
+t.add(sec, strings.TrimSpace(string(body)), "")</code></pre>
+
+<p><strong>Run 1: no readiness probe, no preStop, no SIGTERM handler.</strong></p>
+<pre><code># naive.yaml differs from good.yaml in exactly three places
+          env:
+            - {name: WARMUP, value: 3s}
++           - {name: GRACEFUL, value: "false"} # no SIGTERM handler
+-         readinessProbe: # gate: no traffic until /readyz says yes
+-           httpGet: {path: /readyz, port: 8080}
+-           periodSeconds: 1
+-           failureThreshold: 1
+-         lifecycle:
+-           preStop: # runs before SIGTERM; endpoints are removed meanwhile
+-             sleep: {seconds: 5}</code></pre>
+<pre><code># laptop run: 4 replicas, kind cluster, Go load client at 50 req/s inside the cluster
+$ kubectl set image deploy/web web=swe-cicd-d/app:v2     # at t=05s
+$ time kubectl rollout status deploy/web
+deployment "web" successfully rolled out
+real	0m0.840s
+$ kubectl logs pod/load
+…
+t=03s v1=50
+t=04s v1=50
+t=05s err=22 v1=28
+t=06s err=50
+t=07s err=50
+t=08s err=31 v2=19
+t=09s v2=50
+t=10s v2=50
+…
+total: err=153 v1=277 v2=2068
+errors: EOF=2 Timeout=25 connection_refused=126</code></pre>
+<p>The rollout "succeeded" in 0.8 s, and that is the problem. Every new pod was Ready the moment its container started, so the controller replaced all four in two quick waves, and the old pods died on SIGTERM instantly. For about 3 seconds nothing was listening: 153 of about 2,500 requests failed (126 <code>connection refused</code>, 25 timeouts, 2 dropped mid-response).</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 220" role="img" aria-label="Errors per second during the two real rollouts: the naive rollout fails 22, 50, 50 and 31 requests in seconds 5 to 8; the rollout with probes and draining fails none.">
+  <defs><marker id="arr-roll-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M80 170 H740" marker-end="url(#arr-roll-3)"/>
+  <path class="line" d="M80 170 V30" marker-end="url(#arr-roll-3)"/>
+  <text x="70" y="174" text-anchor="end" class="small">0</text>
+  <text x="70" y="74" text-anchor="end" class="small">50</text>
+  <path class="line dashed" d="M80 70 H730"/>
+  <text x="40" y="24" class="small">failed requests per second (of 50)</text>
+  <text x="300" y="44" class="small">naive: 153 errors</text>
+  <rect class="box bad" x="230" y="126" width="30" height="44"/>
+  <rect class="box bad" x="270" y="70" width="30" height="100"/>
+  <rect class="box bad" x="310" y="70" width="30" height="100"/>
+  <rect class="box bad" x="350" y="108" width="30" height="62"/>
+  <text x="245" y="190" text-anchor="middle" class="small">5</text>
+  <text x="285" y="190" text-anchor="middle" class="small">6</text>
+  <text x="325" y="190" text-anchor="middle" class="small">7</text>
+  <text x="365" y="190" text-anchor="middle" class="small">8</text>
+  <text x="410" y="210" text-anchor="middle" class="small">seconds since the load started (set image at t = 5 s)</text>
+  <path class="line ok" d="M440 168 H720"/>
+  <text x="580" y="155" text-anchor="middle" class="small">with readiness + preStop + drain: 0 errors</text>
+</svg>
+<figcaption>Real counts from the two runs on this page; same cluster, same images, same 25%/25% strategy.</figcaption>
+</figure>
+
+<p><strong>Run 2: <code>good.yaml</code></strong> (readiness probe, preStop sleep, SIGTERM drain), same strategy:</p>
+<pre><code>$ kubectl set image deploy/web web=swe-cicd-d/app:v2     # at t=05s
+$ time kubectl rollout status deploy/web
+deployment "web" successfully rolled out
+real	0m7.533s
+$ kubectl logs pod/load
+…
+t=06s v1=50
+t=07s v1=50
+t=08s v1=46 v2=4
+t=09s v1=34 v2=16
+t=10s v1=21 v2=29
+t=11s v1=18 v2=32
+t=12s v1=16 v2=34
+t=13s v1=9 v2=41
+t=14s v2=50
+t=15s v2=50
+…
+total: v1=543 v2=1956</code></pre>
+<p>Zero errors out of about 2,500. The rollout took 7.5 s instead of 0.8 s because the controller waited for each new pod to pass <code>/readyz</code>, and for about 6 seconds v1 and v2 answered side by side. That is the mixed-version window your API and schema must survive.</p>
+
+<p><strong>Run 3: a release that never becomes ready.</strong> v3 is built with a readiness check that always fails (think: it can't reach a dependency). <code>progressDeadlineSeconds</code> is 60 here to keep the demo short:</p>
+<pre><code># v3 is built so that its readiness check never passes (a dependency it can't reach)
+$ kubectl set image deploy/web web=swe-cicd-d/app:v3
+$ time kubectl rollout status deploy/web
+Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+…
+error: deployment "web" exceeded its progress deadline
+real	1m0.234s
+
+$ kubectl get pods -l app=web
+NAME                   READY   STATUS    RESTARTS   AGE
+web-554b68bdfc-ltpcb   1/1     Running   0          96s
+web-554b68bdfc-st8hp   1/1     Running   0          100s
+web-554b68bdfc-wxz9n   1/1     Running   0          99s
+web-6457c4cd54-2xd75   0/1     Running   0          61s
+web-6457c4cd54-hzqvc   0/1     Running   0          61s
+
+$ kubectl get deploy web -o jsonpath='{.status.conditions[?(@.type=="Progressing")]...}'
+False ProgressDeadlineExceeded: ReplicaSet "web-6457c4cd54" has timed out progressing.
+
+$ kubectl rollout undo deploy/web
+deployment.apps/web rolled back
+$ time kubectl rollout status deploy/web
+deployment "web" successfully rolled out
+real	0m3.818s
+
+$ kubectl get rs                # some columns removed
+NAME             DESIRED   CURRENT   READY   IMAGES
+web-554b68bdfc   4         4         4       swe-cicd-d/app:v2
+web-6457c4cd54   0         0         0       swe-cicd-d/app:v3
+web-6d78698cb8   0         0         0       swe-cicd-d/app:v1
+
+# the load client ran through all of it: 100 s at 50 req/s
+total: v2=4982</code></pre>
+<p>The rollout stopped after the first wave: 2 v3 pods not Ready, 3 v2 pods still serving (capacity down to 75%, as <code>maxUnavailable</code> allows). Users saw no errors, because unready pods get no traffic. <code>rollout status</code> failed only after the deadline, and nothing rolled back until we ran <code>undo</code>, which brought back the v2 ReplicaSet in under 4 s. (<code>kubectl</code> also printed a warning that <code>undo</code> does not update the <code>last-applied-configuration</code> annotation: in a GitOps setup, revert in Git instead.)</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A service runs 40 pods at 70% CPU. With the defaults, a rollout removes 10 pods at once, so the remaining 30 run at about 93%, and p99 latency climbs on every deploy. Switching to <code>maxSurge: 25%</code>, <code>maxUnavailable: 0</code> keeps 40 serving pods throughout, at the cost of 10 extra pods during the rollout. Lowering <code>progressDeadlineSeconds</code> to 180 and running <code>kubectl rollout status</code> (or the Argo CD health check) in the pipeline turns a stuck rollout into a failed deploy job within 3 minutes, which triggers <code>rollout undo</code>.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>No readiness probe.</strong> The rollout finishes instantly and sends traffic to pods that can't serve yet: our run lost 6% of requests in 4 seconds. A probe that only checks "process is up" is barely better: check what the pod needs to serve.</li>
+  <li><strong>No preStop / no SIGTERM handling.</strong> Endpoint removal and SIGTERM happen at the same time, so an app that exits at once drops connections still being routed to it. Add a short preStop sleep and call <code>http.Server.Shutdown</code>.</li>
+  <li><strong><code>maxUnavailable</code> too high for the load.</strong> The pods that remain take the whole load. If the service runs hot, use <code>maxUnavailable: 0</code> and pay for surge capacity instead.</li>
+  <li><strong>Incompatible versions mixing.</strong> v2 writes a field v1 can't parse, or v2 calls an endpoint v1 doesn't have. During the rollout (and after a rollback) both run. Keep N and N-1 compatible; use <a href="#feature-flags">feature flags</a> to turn on behaviour after the code is everywhere.</li>
+  <li><strong>Drains longer than the grace period.</strong> preStop sleep + drain must fit inside <code>terminationGracePeriodSeconds</code>, or SIGKILL cuts the drain. Long-lived connections (<a href="#websockets">WebSockets</a>, streams) need a longer grace period or a client that reconnects.</li>
+  <li><strong>Trusting "successfully rolled out".</strong> It means pods are Ready, not that the release works. Watch error rate and latency after the rollout, or use <a href="#canary-releases">canary releases</a> to check with a small slice first.</li>
+</ul>
+<div class="callout warn"><strong>Kubernetes does not roll back a failed rollout.</strong> <code>ProgressDeadlineExceeded</code> is only a status condition. If nothing in your pipeline reacts to it, the Deployment stays half-rolled, at reduced capacity, until someone notices.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Rolling = replace pods in waves bounded by <code>maxSurge</code> (rounded up) and <code>maxUnavailable</code> (rounded down); both default to 25%.</li>
+  <li>Readiness probes gate every wave; preStop + a SIGTERM drain make old pods leave cleanly. Without them our rollout lost 153 requests; with them, 0.</li>
+  <li>Old and new versions serve together during the rollout, so every release must be backward compatible with the previous one.</li>
+  <li>A stuck rollout ends in <code>ProgressDeadlineExceeded</code>, nothing more: automate <code>rollout status</code> + <code>rollout undo</code>.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#kubernetes">Kubernetes</a> · <a href="#liveness-readiness-probes">Liveness &amp; Readiness Probes</a> · <a href="#blue-green-deployment">Blue-Green Deployment</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#database-migrations">Database Migrations</a></p>
+`;
