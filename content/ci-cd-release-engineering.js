@@ -629,3 +629,334 @@ jobs:
 
 <p><strong>Related:</strong> <a href="#ci-cd">CI/CD</a> · <a href="#docker">Docker</a> · <a href="#dependency-hell">Dependency Hell</a> · <a href="#real-world-release-pipeline">Real-World Release Pipeline</a> · <a href="#caching">Caching</a></p>
 `;
+CONTENT["dependency-hell"] = `
+<p class="tldr"><strong>TL;DR</strong>: Your service depends on a few libraries, and they depend on dozens more. <strong>Dependency hell</strong> is what happens when those <em>transitive</em> dependencies disagree (A wants C v1.2, B wants C v1.4), break each other, or quietly ship bad code. It is like a shared kitchen: every cook brings their own ingredients, and someone has to decide which jar of salt the whole team uses. Each ecosystem picks differently; Go picks the <em>highest minimum</em> anyone asked for, records hashes in <code>go.sum</code>, and gives a new major version a new import path.</p>
+
+<h2>The problem it solves</h2>
+<p>You write <code>require</code> for five modules; <code>go list -m all</code> shows forty. Every one of them is code you ship, run and are responsible for. Three things go wrong:</p>
+<ul>
+  <li><strong>Conflicts.</strong> Two of your dependencies need different versions of the same third one (the <em>diamond</em>). Some tool must pick one version, or keep two copies, or give up.</li>
+  <li><strong>Drift.</strong> A build that worked yesterday picks up a new release today and breaks, or two machines resolve different versions. Builds must be repeatable.</li>
+  <li><strong>Supply chain.</strong> A dependency is unpublished, hijacked or backdoored. You need to notice that the bytes changed, and know whether a known vulnerability is in code you actually call.</li>
+</ul>
+<p><a href="#semantic-versioning">Semantic versioning</a> says what a version <em>promises</em>; dependency management resolves, pins, verifies and updates the graph.</p>
+
+<h2>How it works</h2>
+<p><strong>The diamond.</strong> Your app requires A and B. A was tested with C v1.2.0, B needs a function added in C v1.4.0. The resolver must answer: which C goes into the binary?</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 400" role="img" aria-label="Diamond dependency: app requires A and B; A requires C v1.2.0 and B requires C v1.4.0. Go MVS picks one copy of C v1.4.0; npm can install two copies in nested node_modules; pip installs one version that must satisfy every range or fails.">
+  <defs><marker id="arr-dep-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="330" y="16" width="120" height="34" rx="8"/><text x="390" y="38" text-anchor="middle" class="title">your app</text>
+  <rect class="box" x="200" y="80" width="120" height="34" rx="8"/><text x="260" y="102" text-anchor="middle">lib A</text>
+  <rect class="box" x="460" y="80" width="120" height="34" rx="8"/><text x="520" y="102" text-anchor="middle">lib B</text>
+  <rect class="box accent" x="330" y="140" width="120" height="34" rx="8"/><text x="390" y="162" text-anchor="middle" class="title">lib C: which?</text>
+  <path class="line" d="M370 50 L285 79" marker-end="url(#arr-dep-1)"/>
+  <path class="line" d="M410 50 L495 79" marker-end="url(#arr-dep-1)"/>
+  <path class="line" d="M280 114 L350 139" marker-end="url(#arr-dep-1)"/>
+  <path class="line" d="M500 114 L430 139" marker-end="url(#arr-dep-1)"/>
+  <text x="305" y="160" text-anchor="end" class="small">A requires C v1.2.0</text>
+  <text x="475" y="160" class="small">B requires C v1.4.0</text>
+  <text x="390" y="196" text-anchor="middle" class="small">three ecosystems, three answers</text>
+
+  <rect class="box ok" x="20" y="210" width="236" height="176" rx="10"/>
+  <text x="138" y="234" text-anchor="middle" class="title">Go: minimal version selection</text>
+  <text x="138" y="256" text-anchor="middle" class="small">each require is a minimum (≥)</text>
+  <text x="138" y="274" text-anchor="middle" class="small">pick the highest minimum: v1.4.0</text>
+  <rect class="box" x="58" y="286" width="160" height="30" rx="6"/><text x="138" y="306" text-anchor="middle">C v1.4.0 (1 copy)</text>
+  <text x="138" y="336" text-anchor="middle" class="small">A also runs on v1.4.0, which is OK</text>
+  <text x="138" y="352" text-anchor="middle" class="small">because v1.x must stay compatible</text>
+  <text x="138" y="372" text-anchor="middle" class="small">never "latest": no surprise upgrades</text>
+
+  <rect class="box accent" x="272" y="210" width="236" height="176" rx="10"/>
+  <text x="390" y="234" text-anchor="middle" class="title">npm: nested copies</text>
+  <text x="390" y="256" text-anchor="middle" class="small">ranges like ^1.2.0 float to newest match</text>
+  <text x="300" y="282" class="small">node_modules/</text>
+  <text x="300" y="300" class="small">├ C@1.4.0   (hoisted, B uses it)</text>
+  <text x="300" y="318" class="small">├ B@1.0.0</text>
+  <text x="300" y="336" class="small">└ A/node_modules/C@1.2.0</text>
+  <text x="390" y="356" text-anchor="middle" class="small">conflicts become duplicate copies;</text>
+  <text x="390" y="372" text-anchor="middle" class="small">peer deps must share one: ERESOLVE</text>
+
+  <rect class="box" x="524" y="210" width="236" height="176" rx="10"/>
+  <text x="642" y="234" text-anchor="middle" class="title">pip: one version per env</text>
+  <text x="642" y="256" text-anchor="middle" class="small">one site-packages, one C</text>
+  <rect class="box ok" x="552" y="268" width="180" height="40" rx="6"/>
+  <text x="642" y="285" text-anchor="middle" class="small">C&gt;=1.2 and C&gt;=1.4</text>
+  <text x="642" y="300" text-anchor="middle" class="small">→ installs C 1.4.x</text>
+  <rect class="box bad" x="552" y="318" width="180" height="40" rx="6"/>
+  <text x="642" y="335" text-anchor="middle" class="small">C==1.2.0 and C&gt;=1.4</text>
+  <text x="642" y="350" text-anchor="middle" class="small">→ ResolutionImpossible</text>
+  <text x="642" y="376" text-anchor="middle" class="small">fix: loosen a pin, or a venv per app</text>
+</svg>
+<figcaption>Same diamond, three policies. Go never holds two copies of the same major version; npm may; pip cannot.</figcaption>
+</figure>
+
+<p><strong>Go's rules in one place.</strong></p>
+<ul>
+  <li><strong><code>go.mod</code></strong> lists <em>minimum</em> versions. <strong>Minimal version selection (MVS)</strong> walks the requirement graph and keeps, for each module, the highest version anyone requires. Not the newest published: the newest <em>required</em>. The result (the <em>build list</em>) is deterministic from the <code>go.mod</code> files alone, so Go needs no separate lockfile.</li>
+  <li><strong><code>go.sum</code></strong> stores a SHA-256 (<code>h1:</code>) hash for each module zip and each <code>go.mod</code> file. A downloaded module whose hash doesn't match fails the build.</li>
+  <li><strong><code>GOPROXY</code></strong> (default <code>https://proxy.golang.org,direct</code>) serves module zips. The proxy caches what it serves and does not accept requests to remove it, so an author deleting a tag does not break your build (the left-pad failure mode).</li>
+  <li><strong>The checksum database</strong> <code>sum.golang.org</code> is a public, append-only (transparency) log of <code>go.sum</code> lines. The first time anyone fetches a version, its hash is recorded; everyone afterwards gets the same hash, so a proxy or origin cannot serve you different bytes than everyone else.</li>
+  <li><strong><code>GOPRIVATE</code></strong> (e.g. <code>*.corp.example.com</code>) is the default for <code>GONOPROXY</code> and <code>GONOSUMDB</code>: matching modules are fetched directly from your VCS and never sent to the public checksum DB.</li>
+  <li><strong>Semantic import versioning.</strong> v2+ of a module has a different path (<code>example.com/c/v2</code>). To Go it is a different module, so v1 and v2 can both be in one build, and a breaking release never sneaks into someone's diamond.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 24 780 276" role="img" aria-label="Go download and verify flow: go build asks GOPROXY for the module zip, hashes it, checks go.sum; if the line is missing it asks sum.golang.org and appends to go.sum; mismatch stops the build. GOPRIVATE modules go directly to the VCS and skip the checksum database.">
+  <defs><marker id="arr-dep-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="40" width="130" height="50" rx="8"/>
+  <text x="85" y="61" text-anchor="middle" class="title">go build</text>
+  <text x="85" y="78" text-anchor="middle" class="small">needs x/text v0.3.7</text>
+  <path class="line" d="M150 65 H188" marker-end="url(#arr-dep-2)"/>
+  <rect class="box accent" x="190" y="40" width="160" height="50" rx="8"/>
+  <text x="270" y="61" text-anchor="middle" class="title">GOPROXY</text>
+  <text x="270" y="78" text-anchor="middle" class="small">proxy.golang.org (cache)</text>
+  <path class="line" d="M350 65 H388" marker-end="url(#arr-dep-2)"/>
+  <rect class="box" x="390" y="40" width="150" height="50" rx="8"/>
+  <text x="465" y="61" text-anchor="middle">zip + go.mod</text>
+  <text x="465" y="78" text-anchor="middle" class="small">hash → h1:olpwvP2K…</text>
+  <path class="line" d="M540 65 H578" marker-end="url(#arr-dep-2)"/>
+  <rect class="box" x="580" y="40" width="180" height="50" rx="8"/>
+  <text x="670" y="61" text-anchor="middle" class="title">line in go.sum?</text>
+  <text x="670" y="78" text-anchor="middle" class="small">compare hashes</text>
+
+  <path class="line" d="M720 90 V138" marker-end="url(#arr-dep-2)"/>
+  <text x="728" y="118" class="small">yes</text>
+  <rect class="box ok" x="620" y="140" width="140" height="44" rx="8"/>
+  <text x="690" y="158" text-anchor="middle" class="small">match → build</text>
+  <text x="690" y="174" text-anchor="middle" class="small">mismatch → STOP</text>
+
+  <path class="line" d="M620 90 L520 138" marker-end="url(#arr-dep-2)"/>
+  <text x="555" y="114" text-anchor="end" class="small">no (first use)</text>
+  <rect class="box" x="330" y="140" width="240" height="44" rx="8"/>
+  <text x="450" y="158" text-anchor="middle">ask sum.golang.org</text>
+  <text x="450" y="174" text-anchor="middle" class="small">append-only log, same answer for all</text>
+  <path class="line" d="M330 162 H262" marker-end="url(#arr-dep-2)"/>
+  <rect class="box ok" x="80" y="140" width="180" height="44" rx="8"/>
+  <text x="170" y="158" text-anchor="middle" class="small">verified → append to</text>
+  <text x="170" y="174" text-anchor="middle" class="small">go.sum, commit it</text>
+
+  <path class="line dashed" d="M20 210 H760"/>
+  <rect class="box muted" x="20" y="228" width="200" height="50" rx="8"/>
+  <text x="120" y="249" text-anchor="middle" class="title">GOPRIVATE match</text>
+  <text x="120" y="266" text-anchor="middle" class="small">git.corp.example.com/…</text>
+  <path class="line" d="M220 253 H298" marker-end="url(#arr-dep-2)"/>
+  <rect class="box muted" x="300" y="228" width="200" height="50" rx="8"/>
+  <text x="400" y="249" text-anchor="middle">direct from your VCS</text>
+  <text x="400" y="266" text-anchor="middle" class="small">no public proxy, no sum DB</text>
+  <text x="520" y="249" class="small">go.sum still pins the hash after</text>
+  <text x="520" y="266" class="small">the first download</text>
+</svg>
+<figcaption>go.sum makes every later build byte-identical; the checksum DB makes the <em>first</em> download match what everyone else got.</figcaption>
+</figure>
+
+<p><strong>Your escape hatches</strong>, all in the <em>main</em> module's <code>go.mod</code> (they are ignored in dependencies):</p>
+<ul>
+  <li><code>replace old =&gt; new</code>: use a fork or a local directory. Meant for development and urgent patches.</li>
+  <li><code>exclude mod v1.3.0</code>: never use that version.</li>
+  <li><code>retract v1.3.0 // bug</code>: the opposite direction. The <em>author</em> marks their own bad release; <code>@latest</code> and upgrades skip it, existing users keep building and see a warning.</li>
+  <li><code>go mod vendor</code>: copy every needed package into <code>vendor/</code> and build from it (the default when <code>vendor/</code> exists and <code>go.mod</code> says go 1.14+). Useful for air-gapped builds and reviews; costs repo size.</li>
+  <li><code>go mod tidy</code> adds what imports need and removes what they don't; <code>go mod graph</code> shows edges; <code>go mod why</code> answers "who pulled this in?".</li>
+</ul>
+
+<h3>Supply-chain incidents worth knowing</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 220" role="img" aria-label="Timeline: left-pad unpublished March 2016; event-stream compromised via flatmap-stream, found November 2018; xz utils backdoor CVE-2024-3094 found March 2024.">
+  <path class="line" d="M40 44 H740"/>
+  <path class="line" d="M135 38 V50"/><text x="135" y="28" text-anchor="middle" class="title">Mar 2016</text>
+  <path class="line" d="M390 38 V50"/><text x="390" y="28" text-anchor="middle" class="title">Nov 2018</text>
+  <path class="line" d="M645 38 V50"/><text x="645" y="28" text-anchor="middle" class="title">Mar 2024</text>
+  <rect class="box bad" x="20" y="62" width="230" height="146" rx="8"/>
+  <text x="135" y="84" text-anchor="middle" class="title">left-pad (npm)</text>
+  <text x="135" y="106" text-anchor="middle" class="small">author unpublished 273 packages;</text>
+  <text x="135" y="122" text-anchor="middle" class="small">a tiny one broke builds for</text>
+  <text x="135" y="138" text-anchor="middle" class="small">~2.5 h; npm restored it and made</text>
+  <text x="135" y="154" text-anchor="middle" class="small">unpublishing harder</text>
+  <text x="135" y="186" text-anchor="middle" class="small">lesson: cache/mirror what you use</text>
+  <rect class="box bad" x="275" y="62" width="230" height="146" rx="8"/>
+  <text x="390" y="84" text-anchor="middle" class="title">event-stream (npm)</text>
+  <text x="390" y="106" text-anchor="middle" class="small">a new maintainer added the dep</text>
+  <text x="390" y="122" text-anchor="middle" class="small">flatmap-stream; a later version</text>
+  <text x="390" y="138" text-anchor="middle" class="small">carried code that targeted the</text>
+  <text x="390" y="154" text-anchor="middle" class="small">Copay bitcoin wallet</text>
+  <text x="390" y="186" text-anchor="middle" class="small">lesson: who maintains it matters</text>
+  <rect class="box bad" x="530" y="62" width="230" height="146" rx="8"/>
+  <text x="645" y="84" text-anchor="middle" class="title">xz utils, CVE-2024-3094</text>
+  <text x="645" y="106" text-anchor="middle" class="small">backdoor in release tarballs of</text>
+  <text x="645" y="122" text-anchor="middle" class="small">5.6.0 and 5.6.1, aimed at sshd via</text>
+  <text x="645" y="138" text-anchor="middle" class="small">liblzma; found because ssh logins</text>
+  <text x="645" y="154" text-anchor="middle" class="small">got slower (~0.3 s → ~0.8 s)</text>
+  <text x="645" y="186" text-anchor="middle" class="small">lesson: build from verified source</text>
+</svg>
+<figcaption>Three different failures: a package vanishing, a hijacked package, and a backdoor hidden in a widely used compression library's releases.</figcaption>
+</figure>
+<p>left-pad was unpublished on 22 March 2016 and republished by npm the same afternoon (npm's post-mortem). event-stream 3.3.6 added flatmap-stream in September 2018; the malicious payload was reported on 20 November 2018 and npm removed it (npm and Snyk write-ups). The xz backdoor was reported by Andres Freund on oss-security on 29 March 2024, before most distributions had shipped those versions. Go's proxy plus checksum DB answers the first case (bytes can't vanish or change); nothing automatic answers the other two: a correctly signed, correctly hashed release can still be malicious.</p>
+
+<h3>Ecosystems compared</h3>
+<table>
+  <tr><th>Ecosystem</th><th>Resolution</th><th>Lock / pin file</th><th>On a version conflict</th></tr>
+  <tr><td><strong>Go modules</strong></td><td>MVS: highest of the required minimums</td><td><code>go.mod</code> (+ <code>go.sum</code> hashes); no lockfile needed</td><td>Can't conflict within a major version: picks the higher one. Different majors = different paths, both kept.</td></tr>
+  <tr><td><strong>npm</strong></td><td>Newest version matching each range (<code>^</code>, <code>~</code>)</td><td><code>package-lock.json</code></td><td>Installs nested duplicate copies. Peer dependencies must be shared; since npm 7 a mismatch fails with <code>ERESOLVE</code>.</td></tr>
+  <tr><td><strong>pip</strong></td><td>Backtracking resolver (since 20.3) finds one version per package</td><td>None built in; <code>requirements.txt</code> with <code>==</code>, or pip-tools / Poetry / uv locks</td><td>One version per environment; impossible ranges fail with <code>ResolutionImpossible</code>.</td></tr>
+  <tr><td><strong>Cargo (Rust)</strong></td><td>Newest compatible; semver-compatible ranges unified</td><td><code>Cargo.lock</code></td><td>Different semver-incompatible versions (1.x and 2.x) can coexist; same-major requests share one.</td></tr>
+  <tr><td><strong>Maven / Gradle</strong></td><td>Maven: nearest declaration wins. Gradle: highest version wins</td><td>Optional (Gradle lockfiles, Maven <code>dependencyManagement</code>)</td><td>One version on the classpath; a lost conflict shows up at runtime as <code>NoSuchMethodError</code>.</td></tr>
+</table>
+
+<h2>Example</h2>
+<p><strong>1. A diamond, resolved by MVS.</strong> Five tiny local modules stand in for a proxy: <code>a</code> requires <code>c v1.2.0</code>, <code>b</code> requires <code>c v1.4.0</code> (which added <code>Parse</code>), and the app also uses the breaking <code>c/v2</code>. The <code>replace</code> lines map versions to local directories.</p>
+<pre><code>// a/go.mod
+module example.com/a
+
+go 1.24
+
+require example.com/c v1.2.0
+
+// b/go.mod
+module example.com/b
+
+go 1.24
+
+require example.com/c v1.4.0</code></pre>
+<pre><code>module example.com/app
+
+go 1.24
+
+require (
+	example.com/a v1.0.0
+	example.com/b v1.0.0
+	example.com/c/v2 v2.0.0
+)
+
+require example.com/c v1.4.0 // indirect
+
+// Local stand-ins for a module proxy. Only the main module's replace
+// directives count; replaces inside a and b would be ignored.
+replace (
+	example.com/a v1.0.0 =&gt; ../a
+	example.com/b v1.0.0 =&gt; ../b
+	example.com/c v1.2.0 =&gt; ../c12
+	example.com/c v1.4.0 =&gt; ../c14
+	example.com/c/v2 v2.0.0 =&gt; ../c2
+)</code></pre>
+<p><code>go mod tidy</code> wrote the <code>// indirect</code> line by itself: the app never imports <code>c</code> v1, but MVS needs to record the selected version. <code>c/v2</code> changed <code>Version</code> to <code>Version(verbose bool)</code>, a breaking change, so its <code>go.mod</code> says <code>module example.com/c/v2</code>:</p>
+<pre><code>package main
+
+import (
+	"fmt"
+
+	"example.com/a"
+	"example.com/b"
+	c2 "example.com/c/v2"
+)
+
+func main() {
+	fmt.Println(a.Hello())
+	fmt.Println(b.Hello())
+	fmt.Println("app uses", c2.Version(true))
+}</code></pre>
+<pre><code>$ go run .
+a uses c v1.4.0
+b uses c v1.4.0, parsed x
+app uses c v2.0.0
+
+$ go mod graph                      # every edge: "who requires what"
+example.com/app example.com/a@v1.0.0
+example.com/app example.com/b@v1.0.0
+example.com/app example.com/c@v1.4.0
+example.com/app example.com/c/v2@v2.0.0
+example.com/app go@1.24
+example.com/a@v1.0.0 example.com/c@v1.2.0
+example.com/a@v1.0.0 go@1.24
+example.com/b@v1.0.0 example.com/c@v1.4.0
+…
+
+$ go list -m all                    # the build list MVS chose
+example.com/app
+example.com/a v1.0.0 =&gt; ../a
+example.com/b v1.0.0 =&gt; ../b
+example.com/c v1.4.0 =&gt; ../c14
+example.com/c/v2 v2.0.0 =&gt; ../c2
+
+$ go mod why -m example.com/c       # the shortest import path that needs it
+# example.com/c
+example.com/app
+example.com/a
+example.com/c</code></pre>
+<p>Read the output: <code>a</code> asked for v1.2.0 but runs with v1.4.0, the single copy MVS selected. <code>go mod graph</code> still shows <code>a</code>'s original request, so you can see <em>why</em>. v1 and v2 live side by side under different import paths.</p>
+
+<p><strong>2. go.sum is the pin.</strong> One real module, its two lines:</p>
+<pre><code>golang.org/x/text v0.3.7 h1:olpwvP2KacW1ZWvsR7uQhoyTYvKAupfQrRGBFM352Gk=
+golang.org/x/text v0.3.7/go.mod h1:u+2+/6zg+i71rQMx5EYifcz6MCKuco9NR6JIITiCfzQ=</code></pre>
+
+<p><strong>3. Is a known vulnerability actually reachable?</strong> <code>golang.org/x/text</code> v0.3.7 has GO-2022-1059 (CVE-2022-32149): a crafted <code>Accept-Language</code> header makes <code>ParseAcceptLanguage</code> very slow, fixed in v0.3.8. Two programs in one module, same dependency:</p>
+<pre><code>// Command calls parses an Accept-Language header with x/text v0.3.7.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"golang.org/x/text/language"
+)
+
+func main() {
+	// The header comes from the client: untrusted input.
+	tags, _, err := language.ParseAcceptLanguage(os.Getenv("ACCEPT_LANGUAGE"))
+	fmt.Println(tags, err)
+}</code></pre>
+<p>The second program (<code>./imports</code>) only uses <code>language.English</code> and <code>language.MustParse</code>. govulncheck builds a call graph from your code, not just the module list:</p>
+<pre><code>$ go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./calls
+=== Symbol Results ===
+
+Vulnerability #1: GO-2022-1059
+    Denial of service via crafted Accept-Language header in
+    golang.org/x/text/language
+  More info: https://pkg.go.dev/vuln/GO-2022-1059
+  Module: golang.org/x/text
+    Found in: golang.org/x/text@v0.3.7
+    Fixed in: golang.org/x/text@v0.3.8
+    Example traces found:
+      #1: calls/main.go:13:46: calls.main calls language.ParseAcceptLanguage
+
+Your code is affected by 1 vulnerability from 1 module.
+This scan also found 1 vulnerability in packages you import and 16
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.
+exit status 3
+
+$ go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./imports
+=== Symbol Results ===
+
+No vulnerabilities found.
+
+Your code is affected by 0 vulnerabilities.
+This scan also found 2 vulnerabilities in packages you import and 16
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.</code></pre>
+<p>Real run (laptop, Go 1.27.1, vuln DB of December 2026). The first program has a trace into the vulnerable function and exits with status 3; the second imports the same package but never calls it, so it is reported only as informational. The "16 in modules you require" were mostly standard-library advisories for the laptop's Go 1.27.1 toolchain: the fix there is a Go patch release, not a <code>go get</code>. A tool that only reads <code>go.sum</code> would flag both programs equally.</p>
+
+<p><strong>Updating without big jumps.</strong> Dependabot (GitHub) and Renovate open a pull request per update and CI tests it. Group minor/patch updates weekly; review majors one by one.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> A payments service has 12 direct and 140 transitive modules and has not updated in two years. A reachable CVE lands in its HTTP router. The fix exists only in the router's v3; v1 is unmaintained. The "one-line" fix becomes a 40-file migration, done in an emergency. The neighbouring team, merging Renovate PRs every week, ships the same fix in one small PR that afternoon.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Floating versions and no lockfile.</strong> <code>"^1.2.0"</code> without a committed <code>package-lock.json</code>, or <code>pip install requests</code> without pins, means CI and production can resolve different code. Commit the lock (or <code>go.sum</code>) and build with <code>npm ci</code>-style "install exactly the lock" commands.</li>
+  <li><strong>Never updating, then one huge jump.</strong> Updates are cheapest when small and frequent. Two years of drift turns a security patch into a migration done under pressure.</li>
+  <li><strong><code>replace</code> left in a library.</strong> It only works in the main module, so <em>your</em> tests pass with the fork while every consumer silently gets the original. Same for <code>exclude</code>. Upstream the fix, or publish a real version.</li>
+  <li><strong>Abandoned or one-person dependencies.</strong> Check who maintains it, how often it releases, and how many transitive deps it drags in. For a trivial helper, copy twenty lines instead of adding a module.</li>
+  <li><strong>Trusting install scripts.</strong> npm <code>postinstall</code> and Python <code>setup.py</code> run arbitrary code on the developer laptop and CI runner at install time, with their credentials in reach. Go does not run code at download time; <code>go generate</code> runs only when you call it. In npm, consider <code>--ignore-scripts</code> in CI.</li>
+  <li><strong>Turning off verification to "fix" an error.</strong> <code>GOSUMDB=off</code>, <code>GONOSUMDB=*</code> or deleting the <code>go.sum</code> line silence exactly the alarm that catches tampered modules. A <code>go.sum</code> mismatch is a security event until proven otherwise.</li>
+  <li><strong>Alert fatigue from "found in your modules".</strong> Scanners that ignore reachability flag everything; teams learn to ignore them. Prefer reachability (govulncheck) and fix the called ones first.</li>
+</ul>
+<div class="callout warn"><strong>A mismatched hash is not a cache problem.</strong> <code>verifying module: checksum mismatch</code> means the bytes you got differ from the bytes recorded before. Do not delete <code>go.sum</code> lines to make it go away; find out which side changed.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Your real dependency count is the transitive one: <code>go list -m all</code>, <code>go mod graph</code>, <code>go mod why</code>.</li>
+  <li>Go's MVS picks the highest <em>required</em> version, deterministically; a new major is a new import path, so v1 and v2 can coexist.</li>
+  <li><code>go.sum</code> + the proxy + <code>sum.golang.org</code> stop vanished or altered bytes, not malicious releases. Review who you depend on.</li>
+  <li>Update small and often (Dependabot / Renovate), and use reachability (govulncheck) to decide what is urgent.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#semantic-versioning">Semantic Versioning</a> · <a href="#build-caching">Build Caching</a> · <a href="#ci-cd">CI/CD</a> · <a href="#docker">Docker</a> · <a href="#api-versioning">API Versioning</a> · <a href="#secrets-management">Secrets Management</a></p>
+`;
