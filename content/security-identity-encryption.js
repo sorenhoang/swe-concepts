@@ -1588,3 +1588,338 @@ Verification error: unable to get local issuer certificate</code></pre>
 <p><strong>Related:</strong> <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#what-happens-when-you-type-google-com">What Happens When You Type google.com</a> · <a href="#http-2-http-3">HTTP/2 &amp; HTTP/3</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#jwt-rotation">JWT Rotation</a></p>
 `;
 
+CONTENT["encryption-at-rest"] = `
+<p class="tldr"><strong>TL;DR</strong>: Encryption at rest keeps stored data (disks, database files, backups, object storage) unreadable to anyone who gets the bytes but not the key. Which layer encrypts decides which attacker you stop: disk encryption stops a stolen drive, not a SQL injection. Real systems use <strong>envelope encryption</strong>: a per-record or per-tenant <em>data key</em> (DEK) encrypts the data, and a <em>key-encryption key</em> (KEK) that never leaves a KMS encrypts the DEK. Think of a hotel: each room has its own key (DEK), and the master key (KEK) sits in the front-desk safe (KMS).</p>
+
+<h2>The problem it solves</h2>
+<p>Data spends almost all its life sitting still: in database files, volume snapshots, nightly backups, analytics exports, log archives and old laptops. Each copy is a chance to leak. Drives get thrown out, a snapshot gets shared with the wrong account, a backup bucket is made public, a contractor gets read access to the database. Encryption at rest turns each of those copies into noise, <em>as long as the key is somewhere else</em> and access to the key is controlled and logged.</p>
+<p>It also gives you <strong>provable deletion</strong> (destroy a key and every copy it protected is gone) and <strong>one audited choke point</strong>: every decrypt goes through the KMS. It does <em>not</em> protect data from your own running application: whatever the app can read, an attacker who controls the app can read too.</p>
+
+<h2>How it works</h2>
+<p><strong>Three layers.</strong> You can encrypt at the storage layer (the disk or volume), inside the database engine (TDE, transparent data encryption) or in the application before the data ever reaches the database (field-level or client-side encryption). The lower the layer, the easier it is to turn on and the fewer attackers it stops, because every layer above it sees plaintext.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Three encryption layers against a stack of app, DB engine, DB files and backups, and physical disk. Disk encryption covers only the disk; TDE covers files and backups; field-level encryption covers everything below the app.">
+  <defs><marker id="arr-ear-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line dashed" d="M190 104 H770" style="stroke: var(--line)"/>
+  <path class="line dashed" d="M190 170 H770" style="stroke: var(--line)"/>
+  <path class="line dashed" d="M190 236 H770" style="stroke: var(--line)"/>
+  <text x="105" y="26" text-anchor="middle" class="title">where data lives</text>
+  <rect class="box" x="20" y="44" width="170" height="54" rx="8"/>
+  <text x="105" y="67" text-anchor="middle">app process</text>
+  <text x="105" y="85" text-anchor="middle" class="small">memory, logs, API output</text>
+  <rect class="box" x="20" y="110" width="170" height="54" rx="8"/>
+  <text x="105" y="133" text-anchor="middle">DB engine</text>
+  <text x="105" y="151" text-anchor="middle" class="small">buffer pool, query results</text>
+  <rect class="box" x="20" y="176" width="170" height="54" rx="8"/>
+  <text x="105" y="199" text-anchor="middle">DB files, backups</text>
+  <text x="105" y="217" text-anchor="middle" class="small">dumps, snapshots, WAL</text>
+  <rect class="box" x="20" y="242" width="170" height="54" rx="8"/>
+  <text x="105" y="265" text-anchor="middle">physical disk</text>
+  <text x="105" y="283" text-anchor="middle" class="small">drives, volumes</text>
+
+  <text x="310" y="26" text-anchor="middle" class="title">disk / volume</text>
+  <text x="510" y="26" text-anchor="middle" class="title">TDE</text>
+  <text x="690" y="26" text-anchor="middle" class="title">field-level (app)</text>
+
+  <rect class="box bad" x="240" y="44" width="140" height="186" rx="8"/>
+  <text x="310" y="130" text-anchor="middle">plaintext</text>
+  <text x="310" y="148" text-anchor="middle" class="small">OS decrypts on read</text>
+  <rect class="box ok" x="240" y="242" width="140" height="54" rx="8"/>
+  <text x="310" y="273" text-anchor="middle">ciphertext</text>
+
+  <rect class="box bad" x="440" y="44" width="140" height="120" rx="8"/>
+  <text x="510" y="98" text-anchor="middle">plaintext</text>
+  <text x="510" y="116" text-anchor="middle" class="small">engine decrypts pages</text>
+  <rect class="box ok" x="440" y="176" width="140" height="120" rx="8"/>
+  <text x="510" y="232" text-anchor="middle">ciphertext</text>
+  <text x="510" y="250" text-anchor="middle" class="small">if backups are file-level</text>
+
+  <rect class="box bad" x="620" y="44" width="140" height="54" rx="8"/>
+  <text x="690" y="67" text-anchor="middle">plaintext</text>
+  <text x="690" y="85" text-anchor="middle" class="small">only here, briefly</text>
+  <rect class="box ok" x="620" y="110" width="140" height="186" rx="8"/>
+  <text x="690" y="196" text-anchor="middle">ciphertext</text>
+  <text x="690" y="214" text-anchor="middle" class="small">DB never sees the key</text>
+  <text x="390" y="320" text-anchor="middle" class="small">red = an attacker at that level reads plaintext; green = they get ciphertext only</text>
+</svg>
+<figcaption>Each layer only protects the levels below the point where it decrypts. A dump taken through the DB engine (<code>pg_dump</code>) is plaintext even with TDE.</figcaption>
+</figure>
+
+<p><strong>Envelope encryption.</strong> You don't send gigabytes to a KMS, and you don't want one key for all your data. Instead: ask the KMS for a fresh <strong>data key</strong>. AWS KMS <code>GenerateDataKey</code> returns two copies of it: <code>Plaintext</code> (use it now, then erase it from memory) and <code>CiphertextBlob</code> (the same DEK encrypted under your KMS key; store it next to the data). To read, send the wrapped DEK to <code>Decrypt</code>, get the DEK back, decrypt locally. The KEK itself never leaves the KMS, which is often backed by an HSM.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Envelope encryption: the app asks the KMS for a data key, gets a plaintext DEK and a wrapped DEK, encrypts the record with AES-GCM using the record id as associated data, and stores ciphertext plus wrapped DEK. The KEK stays inside the KMS.">
+  <defs><marker id="arr-ear-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="20" y="40" width="200" height="120" rx="8"/>
+  <text x="120" y="64" text-anchor="middle" class="title">KMS (or HSM)</text>
+  <rect class="box" x="45" y="80" width="150" height="34" rx="6"/>
+  <text x="120" y="102" text-anchor="middle">KEK v2 (current)</text>
+  <text x="120" y="140" text-anchor="middle" class="small">never leaves; every use logged</text>
+  <path class="line" d="M220 80 H320" marker-end="url(#arr-ear-2)"/>
+  <text x="270" y="70" text-anchor="middle" class="small">GenerateDataKey</text>
+  <path class="line accent dashed" d="M320 130 H222" marker-end="url(#arr-ear-2)"/>
+  <text x="270" y="148" text-anchor="middle" class="small">Decrypt</text>
+  <rect class="box" x="322" y="40" width="200" height="120" rx="8"/>
+  <text x="422" y="64" text-anchor="middle" class="title">app</text>
+  <rect class="box bad" x="342" y="76" width="160" height="30" rx="6"/>
+  <text x="422" y="96" text-anchor="middle" class="small">DEK (plaintext, in RAM)</text>
+  <rect class="box ok" x="342" y="114" width="160" height="30" rx="6"/>
+  <text x="422" y="134" text-anchor="middle" class="small">wrapped DEK = KEK(DEK)</text>
+  <path class="line" d="M522 90 H600" marker-end="url(#arr-ear-2)"/>
+  <text x="561" y="80" text-anchor="middle" class="small">encrypt</text>
+  <rect class="box" x="602" y="40" width="160" height="120" rx="8"/>
+  <text x="682" y="64" text-anchor="middle" class="title">AES-256-GCM</text>
+  <text x="682" y="88" text-anchor="middle" class="small">key = DEK</text>
+  <text x="682" y="106" text-anchor="middle" class="small">plaintext = email</text>
+  <text x="682" y="124" text-anchor="middle" class="small">AAD = record id</text>
+  <text x="682" y="142" text-anchor="middle" class="small">nonce = 12 random bytes</text>
+  <path class="line" d="M682 160 V210" marker-end="url(#arr-ear-2)"/>
+  <path class="line" d="M422 160 V210" marker-end="url(#arr-ear-2)"/>
+  <rect class="box ok" x="300" y="212" width="462" height="70" rx="8"/>
+  <text x="531" y="234" text-anchor="middle" class="title">database row (all safe to leak without the KMS)</text>
+  <text x="531" y="256" text-anchor="middle" class="small">user_keys: user_id, kek_version, wrapped_dek</text>
+  <text x="531" y="272" text-anchor="middle" class="small">users: id, email_ct = nonce | ciphertext | tag, email_idx</text>
+  <text x="120" y="210" text-anchor="middle" class="small">after encrypting, the app</text>
+  <text x="120" y="226" text-anchor="middle" class="small">drops the plaintext DEK</text>
+  <text x="120" y="242" text-anchor="middle" class="small">(or caches it briefly)</text>
+</svg>
+<figcaption>The KMS only ever handles 32-byte keys, so it is cheap and fast; bulk data is encrypted locally with the DEK.</figcaption>
+</figure>
+<p>Why two keys? Big data stays out of the KMS, every tenant or user can have their own DEK, and KEK rotation re-wraps 32-byte keys instead of re-encrypting terabytes. Managed encrypted volumes, object stores and databases use the same pattern internally.</p>
+
+<p><strong>AEAD: what AES-GCM actually gives you.</strong> AES-GCM is an <em>authenticated encryption with associated data</em> (AEAD) mode. It encrypts and also adds a 16-byte tag. On decrypt, any change to the ciphertext, the nonce, the tag or the <strong>associated data</strong> (AAD) makes <code>Open</code> fail; you never get half-decrypted garbage. AAD is not encrypted; it is <em>bound</em> to the ciphertext. Put the record id (and table and column name) in it, and a ciphertext copied into another row will not decrypt there. KMS "encryption context" is the same idea for wrapped keys.</p>
+<p>The one rule GCM never forgives: <strong>never reuse a nonce with the same key</strong>. The nonce is 96 bits. Reuse it once and an attacker can XOR two ciphertexts to get the XOR of the two plaintexts, and can forge tags. With random nonces, NIST SP 800-38D limits one key to 2<sup>32</sup> messages; Go's <code>cipher.NewGCMWithRandomNonce</code> documents the same limit. Per-record or per-user DEKs keep you far below it. If one key must encrypt more, use a counter nonce or XChaCha20-Poly1305 (<code>golang.org/x/crypto</code>, 192-bit nonces).</p>
+
+<h3>Key hierarchy, rotation and crypto-shredding</h3>
+<p>Keys form a tree. Rotation and deletion are cheap at the top and expensive at the bottom, so you design for the top.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Key hierarchy: KMS holds KEK v1 and v2. Rotation re-wraps DEKs for users 1 and 2 from v1 to v2 without touching their records. Shredding user 3's DEK makes all of user 3's records, including backups, unreadable.">
+  <defs><marker id="arr-ear-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="230" y="20" width="320" height="56" rx="8"/>
+  <text x="390" y="43" text-anchor="middle" class="title">KMS root of trust</text>
+  <text x="390" y="62" text-anchor="middle" class="small">KEK versions; keys never exported</text>
+  <rect class="box muted" x="150" y="100" width="170" height="44" rx="8"/>
+  <text x="235" y="120" text-anchor="middle">KEK v1</text>
+  <text x="235" y="136" text-anchor="middle" class="small">retire after re-wrap</text>
+  <rect class="box accent" x="460" y="100" width="170" height="44" rx="8"/>
+  <text x="545" y="120" text-anchor="middle">KEK v2 (current)</text>
+  <text x="545" y="136" text-anchor="middle" class="small">wraps all new DEKs</text>
+  <path class="line" d="M320 122 H458" marker-end="url(#arr-ear-3)"/>
+  <text x="389" y="113" text-anchor="middle" class="small">rotate</text>
+
+  <rect class="box ok" x="40" y="186" width="200" height="44" rx="8"/>
+  <text x="140" y="206" text-anchor="middle">DEK user 1</text>
+  <text x="140" y="222" text-anchor="middle" class="small">wrapped by v1 → v2</text>
+  <rect class="box ok" x="290" y="186" width="200" height="44" rx="8"/>
+  <text x="390" y="206" text-anchor="middle">DEK user 2</text>
+  <text x="390" y="222" text-anchor="middle" class="small">wrapped by v1 → v2</text>
+  <rect class="box bad" x="540" y="186" width="200" height="44" rx="8"/>
+  <text x="640" y="206" text-anchor="middle">DEK user 3: deleted</text>
+  <text x="640" y="222" text-anchor="middle" class="small">crypto-shredded</text>
+  <path class="line accent dashed" d="M235 144 L150 184" marker-end="url(#arr-ear-3)"/>
+  <path class="line accent dashed" d="M260 144 L370 184" marker-end="url(#arr-ear-3)"/>
+  <path class="line" d="M545 144 L640 184" marker-end="url(#arr-ear-3)"/>
+  <text x="250" y="174" text-anchor="middle" class="small">re-wrap</text>
+
+  <rect class="box" x="40" y="262" width="95" height="34" rx="6"/><text x="87" y="284" text-anchor="middle" class="small">record a</text>
+  <rect class="box" x="145" y="262" width="95" height="34" rx="6"/><text x="192" y="284" text-anchor="middle" class="small">record b</text>
+  <rect class="box" x="290" y="262" width="200" height="34" rx="6"/><text x="390" y="284" text-anchor="middle" class="small">records c, d, e</text>
+  <rect class="box bad" x="540" y="262" width="95" height="34" rx="6"/><text x="587" y="284" text-anchor="middle" class="small">record f</text>
+  <rect class="box bad" x="645" y="262" width="95" height="34" rx="6"/><text x="692" y="284" text-anchor="middle" class="small">backup of f</text>
+  <path class="line" d="M140 230 V260"/>
+  <path class="line" d="M390 230 V260"/>
+  <path class="line bad" d="M640 230 V260"/>
+  <text x="265" y="318" text-anchor="middle" class="small">rotation: records not read or rewritten</text>
+  <text x="640" y="318" text-anchor="middle" class="small">shred: every copy is now noise</text>
+</svg>
+<figcaption>Rotating the KEK costs one KMS call per DEK. Deleting one DEK erases one user everywhere, including backups you can't edit.</figcaption>
+</figure>
+<ul>
+  <li><strong>KEK rotation</strong> limits how much data one key version protects and gives you a path off a key you no longer trust. AWS KMS automatic rotation (default every 365 days) adds new key material, keeps the old, and picks the right one on decrypt; it does <em>not</em> re-wrap your DEKs or re-encrypt data. If a KEK might be compromised, re-wrap every DEK under a new KEK, then destroy the old one.</li>
+  <li><strong>DEK rotation</strong> means re-encrypting the data. Do it when a DEK itself may have leaked, or when a key is close to its message limit. That is a background job over every row, so keep DEK scope small (per tenant, per user, per file).</li>
+  <li><strong>Crypto-shredding</strong>: to delete a user's data from every replica, backup and export, delete their DEK. Backups are often immutable for months; the key table is small and mutable. This only works if that DEK was used for nothing else and no plaintext copy exists (search indexes, logs, analytics).</li>
+</ul>
+
+<h3>Searching encrypted fields</h3>
+<p>Randomized encryption means the same email encrypts differently every time, so <code>WHERE email = ?</code> can't work. The usual fix for exact-match lookups is a <strong>blind index</strong>: store <code>HMAC(index_key, normalize(email))</code> in a separate column, and query on that. Use a separate key, and normalize first (case, whitespace). It leaks equality: anyone with the table sees which rows share a value, and low-cardinality fields (country, yes/no) are easy to guess. Range queries, <code>LIKE</code> and sorting still don't work.</p>
+
+<h3>Layers compared</h3>
+<table>
+  <tr><th>Threat</th><th>Disk / volume encryption</th><th>Database TDE</th><th>Application / field-level</th></tr>
+  <tr><td>Stolen or discarded drive</td><td>protected</td><td>protected</td><td>protected</td></tr>
+  <tr><td>Leaked volume snapshot</td><td>protected only if the snapshot stays encrypted and its key is not shared with it</td><td>protected</td><td>protected</td></tr>
+  <tr><td>Leaked logical backup (<code>pg_dump</code>, CSV export)</td><td>not protected: the dump is plaintext</td><td>not protected: made through the engine</td><td>protected: the dump holds ciphertext</td></tr>
+  <tr><td>DB admin, cloud operator, read replica given to analysts</td><td>not protected</td><td>not protected (they query through the engine)</td><td>protected, unless they can also call the KMS</td></tr>
+  <tr><td>SQL injection</td><td>not protected</td><td>not protected</td><td>mostly: injected queries return ciphertext</td></tr>
+  <tr><td>Compromised app server</td><td>not protected</td><td>not protected</td><td>not protected: the app can decrypt (but the KMS log shows it)</td></tr>
+  <tr><td>Cost to adopt</td><td>a checkbox (LUKS, BitLocker, cloud volume encryption)</td><td>config in the DB (e.g. SQL Server, Oracle TDE; MySQL InnoDB tablespace encryption)</td><td>code changes, key management, lost queries on those columns</td></tr>
+</table>
+<p>Turn on disk encryption everywhere; it is nearly free and auditors expect it. Add field-level encryption for the few columns whose leak would really hurt (national ids, health data, payment data, secrets you store for customers). TDE sits in between and mostly helps when you run the database yourself.</p>
+
+<h2>Example</h2>
+<p>A users table with an encrypted <code>email</code> column, a per-user DEK, a blind index, KEK rotation and crypto-shredding. Only Go stdlib: <code>crypto/aes</code>, <code>crypto/cipher</code>, <code>crypto/hmac</code>. The "KMS" is a <strong>toy</strong> in-process map of KEK versions so the example runs offline; in production it is AWS KMS, GCP Cloud KMS, Azure Key Vault or Vault Transit, or you let Google Tink (which has a KMS envelope AEAD) do the wiring. The AES-GCM calls are the real thing.</p>
+<pre><code>// GenerateDataKey returns a fresh 256-bit DEK in plaintext (use it, then
+// drop it) and the same DEK wrapped under the current KEK (store it).
+// encCtx is bound as associated data, like a KMS "encryption context".
+func (k *KMS) GenerateDataKey(encCtx string) ([]byte, WrappedKey, error) {
+	dek := newKey()
+	blob, err := seal(k.keks[k.current], dek, []byte(encCtx))
+	return dek, WrappedKey{KEKVersion: k.current, Blob: blob}, err
+}
+
+// ReWrap moves a wrapped DEK to the current KEK inside the KMS. The DEK
+// itself does not change, so data encrypted with it is not touched.
+func (k *KMS) ReWrap(w WrappedKey, encCtx string) (WrappedKey, error) {
+	dek, err := k.Decrypt(w, encCtx)
+	if err != nil {
+		return WrappedKey{}, err
+	}
+	blob, err := seal(k.keks[k.current], dek, []byte(encCtx))
+	return WrappedKey{KEKVersion: k.current, Blob: blob}, err
+}
+
+// seal is AES-256-GCM with a random 96-bit nonce prepended to the output.
+// Random nonces are safe for up to 2^32 messages per key.
+func seal(key, plaintext, aad []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	return aead.Seal(nil, nil, plaintext, aad), nil
+}</code></pre>
+<p><code>open</code> mirrors <code>seal</code>. The store wraps each user's DEK with context <code>"user:" + id</code> and uses the record id as AAD; <code>Get</code> (not shown) mirrors <code>Put</code> and returns <code>ErrShredded</code> when the DEK is gone.</p>
+<pre><code>// Put encrypts email with the user's DEK. The record id is the associated
+// data: the ciphertext only opens under this record id.
+func (s *Store) Put(userID, recordID, email string) error {
+	dek, err := s.dek(userID)
+	if err != nil {
+		return err
+	}
+	ct, err := seal(dek, []byte(email), []byte(recordID))
+	if err != nil {
+		return err
+	}
+	s.rows[recordID] = Row{UserID: userID, EmailCT: ct, EmailIndex: s.blindIndex(email)}
+	return nil
+}
+
+// RotateKEK re-wraps every DEK under the KMS's current KEK.
+// Rows are not read or rewritten: only the small wrapped keys change.
+func (s *Store) RotateKEK() (int, error) {
+	for userID, w := range s.dataKeys {
+		nw, err := s.kms.ReWrap(w, "user:"+userID)
+		if err != nil {
+			return 0, err
+		}
+		s.dataKeys[userID] = nw
+	}
+	return len(s.dataKeys), nil
+}
+
+// Shred deletes the user's DEK. Every copy of their ciphertext (replicas,
+// backups, exports) becomes noise without touching any of them.
+func (s *Store) Shred(userID string) { delete(s.dataKeys, userID) }</code></pre>
+<p>Three of the eight <code>Example</code> tests, with their pinned outputs. The others cover the round-trip (a 15-byte email is stored as 43 bytes: plus 12 nonce, plus 16 tag), a flipped bit on disk, retiring a KEK too early, crypto-shredding and the blind index.</p>
+<pre><code>func Example_swapRows() {
+	s := NewStore(NewKMS())
+	s.Put("u42", "rec-1", "ana@example.com")
+	s.Put("u42", "rec-2", "bob@example.com")
+
+	// An attacker with write access to the table copies ana's ciphertext
+	// into bob's row. Same user, same DEK, valid ciphertext: only the
+	// associated data (the record id) catches it.
+	r2 := s.rows["rec-2"]
+	r2.EmailCT = s.rows["rec-1"].EmailCT
+	s.rows["rec-2"] = r2
+	_, err := s.Get("rec-2")
+	fmt.Println(err)
+	// Output:
+	// open rec-2: cipher: message authentication failed
+}
+
+func Example_rotateKEK() {
+	kms := NewKMS()
+	s := NewStore(kms)
+	for i, u := range []string{"u1", "u2", "u3"} {
+		s.Put(u, fmt.Sprintf("rec-%d", i+1), u+"@example.com")
+	}
+	before := bytes.Clone(s.rows["rec-1"].EmailCT)
+
+	v := kms.Rotate()
+	n, _ := s.RotateKEK()
+	kms.Retire(1) // safe only after every DEK was re-wrapped
+	fmt.Printf("KEK v%d current; re-wrapped %d DEKs; v1 destroyed&#92;n", v, n)
+	fmt.Println("u1's DEK now wrapped by KEK v", s.dataKeys["u1"].KEKVersion)
+	fmt.Println("row ciphertext unchanged:", bytes.Equal(before, s.rows["rec-1"].EmailCT))
+	email, err := s.Get("rec-1")
+	fmt.Println(email, err)
+	// Output:
+	// KEK v2 current; re-wrapped 3 DEKs; v1 destroyed
+	// u1's DEK now wrapped by KEK v 2
+	// row ciphertext unchanged: true
+	// u1@example.com &lt;nil&gt;
+}
+
+func Example_nonceReuse() {
+	key := newKey()
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	nonce := make([]byte, gcm.NonceSize()) // BUG: same (zero) nonce every time
+
+	p1 := []byte("salary=085000")
+	p2 := []byte("salary=120000")
+	c1 := gcm.Seal(nil, nonce, p1, nil)
+	c2 := gcm.Seal(nil, nonce, p2, nil)
+
+	// Same key + nonce = same keystream, so c1 XOR c2 == p1 XOR p2.
+	// Knowing (or guessing) p1 gives p2 without the key.
+	leak := make([]byte, len(p1))
+	for i := range leak {
+		leak[i] = c1[i] ^ c2[i] ^ p1[i]
+	}
+	fmt.Printf("nonce size %d bytes, recovered: %s&#92;n", gcm.NonceSize(), leak)
+	fmt.Println("matches p2:", slices.Equal(leak, p2))
+	// Output:
+	// nonce size 12 bytes, recovered: salary=120000
+	// matches p2: true
+}</code></pre>
+<pre><code>$ go vet ./... &amp;&amp; go test -v ./...        (laptop run)
+--- PASS: Example_roundTrip (0.00s)
+--- PASS: Example_tamper (0.00s)
+--- PASS: Example_swapRows (0.00s)
+--- PASS: Example_rotateKEK (0.00s)
+--- PASS: Example_retireTooEarly (0.00s)
+--- PASS: Example_cryptoShred (0.00s)
+--- PASS: Example_blindIndex (0.00s)
+--- PASS: Example_nonceReuse (0.00s)
+ok  	example.com/encryption-at-rest	0.092s</code></pre>
+<p>What the run shows: a flipped bit and a ciphertext moved to another row both fail with <code>cipher: message authentication failed</code>, never with wrong data. Rotation re-wrapped three keys and left the row bytes identical. Retiring KEK v1 <em>before</em> re-wrapping fails with <code>kms: KEK v1 not found</code>: in production, a data-loss incident. After <code>Shred("u42")</code> the backup's 43 bytes can't be opened, and other users are unaffected. Nonce reuse recovers <code>salary=120000</code> without the key.</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A SaaS with 2 million users stores 40 GB of profile data in Postgres, with 300 GB of backups kept 35 days. With volume encryption only, a misconfigured replica opened to an analytics vendor exposes every national id in plaintext. With field-level envelope encryption on three columns: one DEK per user means 2 million wrapped keys of about 60 bytes each in this scheme (12 nonce + 32 key + 16 tag), roughly 120 MB. A KEK rotation re-wraps them with 2 million small KMS calls; the 340 GB of data is not touched. A deletion request is one <code>DELETE</code> from <code>user_keys</code>, not a rewrite of 35 days of backups. The cost: a short-lived cache of unwrapped DEKs to avoid a KMS round-trip per page view, and no more <code>LIKE</code> queries on those columns.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Keys stored next to the data.</strong> A DEK in the same table as the ciphertext, a KEK in the same config file as the DB password, a key baked into the image: whoever steals one steals both. The KEK belongs in a KMS or HSM with its own access policy (<a href="#iam">IAM</a>), and wrapped DEKs are the only key material in the database.</li>
+  <li><strong>Nonce reuse.</strong> Counters that reset on restart, a fixed nonce "for testing", many processes sharing one key with counters. Let the library pick random nonces and stay below 2<sup>32</sup> messages per key.</li>
+  <li><strong>"Encrypted at rest" as the whole security story.</strong> Disk encryption is transparent to anyone who can query the DB or log into the app. A breach through the app, an over-broad replica or a leaked admin password reads plaintext. Know which threat each layer covers.</li>
+  <li><strong>No AAD.</strong> Without associated data, an attacker with write access can swap valid ciphertexts between rows or users, and the app decrypts them happily. Bind the record id (and table/column) as AAD.</li>
+  <li><strong>No rotation plan.</strong> KEK rotation is cheap with envelopes; re-encrypting data is a migration. With one DEK for everything, a leaked key means re-encrypting everything. Rehearse both.</li>
+  <li><strong>Losing the key loses the data.</strong> Deleting a KMS key (or retiring a KEK version before every DEK is re-wrapped) is irreversible destruction of every byte it protects, including <a href="#backups">backups</a>. Use deletion waiting periods, alerts on key deletion, and a key backup plan that is part of <a href="#disaster-recovery">disaster recovery</a>.</li>
+  <li><strong>Plaintext leaking around the encryption.</strong> Decrypted values end up in <a href="#logging">logs</a>, error messages, caches, search indexes and analytics exports. Crypto-shredding is only as complete as the list of places plaintext reached.</li>
+</ul>
+<div class="callout warn"><strong>Don't build your own scheme.</strong> Use AES-GCM or ChaCha20-Poly1305 through a vetted API (Go's <code>crypto/cipher</code>, Tink, your cloud's encryption SDK). ECB, CBC or CTR without a MAC, and hand-rolled key derivation pass every test and fail under attack.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>The layer decides the threat: disk encryption stops stolen hardware; only field-level encryption keeps plaintext from DB admins, dumps and SQL injection.</li>
+  <li>Envelope encryption: a small-scope DEK encrypts data, a KEK in the KMS wraps the DEK. KEK rotation = re-wrap keys, not data.</li>
+  <li>Use an AEAD (AES-GCM), never reuse a nonce, and bind the record id as associated data.</li>
+  <li>Delete the DEK to delete the data everywhere (crypto-shredding); lose the KEK and you lose the data everywhere too.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#secrets-management">Secrets Management</a> · <a href="#iam">IAM</a> · <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#backups">Backups</a> · <a href="#sql-injection">SQL Injection</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
+`;
+
