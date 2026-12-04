@@ -243,3 +243,318 @@ GET  /products 403 rules=[942100 949110] Inbound Anomaly Score Exceeded (Total S
 
 <p><strong>Related:</strong> <a href="#sql-injection">SQL Injection</a> · <a href="#xss">XSS</a> · <a href="#ddos-protection">DDoS Protection</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#api-gateways">API Gateways</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
+CONTENT["ddos-protection"] = `
+<p class="tldr"><strong>TL;DR</strong>: A distributed denial-of-service (DDoS) attack floods you from many machines until real users can't get through: it fills your pipe, exhausts connection tables, or makes your app do expensive work. Defense is layered like flood control: a huge anycast edge absorbs the volume, the load balancer and kernel drop protocol abuse, rate limits and timeouts stop request floods, and your origin stays hidden behind it all.</p>
+
+<h2>The problem it solves</h2>
+<p>Every server has a finite budget: bandwidth on the link, packets per second, connection-table slots, file descriptors, threads or goroutines, CPU, database connections, and money. A DoS attack exhausts one of them. "Distributed" means the traffic comes from thousands of sources (botnets of hijacked devices, rented servers, or open reflectors on the internet), so blocking one IP does nothing.</p>
+<ul>
+  <li><strong>You can't out-provision it alone.</strong> In February 2018 GitHub was hit by 1.35 Tbps from a memcached amplification attack, with 126.9 million packets per second. Few companies have a 1 Tbps uplink.</li>
+  <li><strong>Small attacks work too.</strong> A few hundred slow connections or a few thousand requests per second to an expensive search endpoint can take down an app that handles normal load fine.</li>
+  <li><strong>Downtime is the goal</strong>, sometimes with a ransom note, sometimes as cover for another intrusion.</li>
+</ul>
+
+<h2>How it works</h2>
+<p>Attacks fall into three classes by which budget they target. Each is stopped at a different layer:</p>
+<table>
+  <tr><th>Class</th><th>Targets</th><th>Examples</th><th>Measured in</th><th>Stopped at</th></tr>
+  <tr><td><strong>Volumetric</strong> (L3/L4)</td><td>link bandwidth</td><td>UDP floods, DNS / NTP / memcached reflection-amplification</td><td>bits per second (Gbps, Tbps)</td><td>anycast network + scrubbing centres, upstream filtering; never at your server</td></tr>
+  <tr><td><strong>Protocol</strong> (L3/L4)</td><td>connection state in kernels, firewalls, load balancers</td><td>SYN flood, ACK/fragment floods, connection exhaustion</td><td>packets per second</td><td>edge, SYN cookies, stateless filtering, LB connection limits</td></tr>
+  <tr><td><strong>Application</strong> (L7)</td><td>CPU, memory, DB, goroutines, money</td><td>HTTP GET/POST floods, expensive search queries, slowloris, HTTP/2 Rapid Reset, login floods</td><td>requests per second</td><td>CDN cache, WAF / bot rules, <a href="#rate-limiting">rate limiting</a>, server timeouts, cheap rejection in the app</td></tr>
+</table>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 360" role="img" aria-label="Layered DDoS defense. Botnet and reflectors plus real users send traffic to an anycast edge with many points of presence, which absorbs volumetric floods and scrubs. Then the load balancer handles SYN cookies and connection limits. Then the WAF, rate limits and cache handle L7 floods. Then the app with timeouts, header limits and cheap rejection. The origin accepts traffic only from the edge; a direct path from the attacker to the origin IP is blocked.">
+  <defs><marker id="arr-ddos-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box ok" x="10" y="40" width="130" height="50" rx="8"/>
+  <text x="75" y="70" text-anchor="middle" class="title">real users</text>
+  <rect class="box bad" x="10" y="150" width="130" height="60" rx="8"/>
+  <text x="75" y="176" text-anchor="middle" class="title">botnet</text>
+  <text x="75" y="194" text-anchor="middle" class="small">+ open reflectors</text>
+  <path class="line ok" d="M140 65 L178 100" marker-end="url(#arr-ddos-1)"/>
+  <path class="line bad" d="M140 180 L178 155" marker-end="url(#arr-ddos-1)"/>
+
+  <rect class="box accent" x="180" y="40" width="150" height="180" rx="10"/>
+  <text x="255" y="64" text-anchor="middle" class="title">anycast edge</text>
+  <text x="255" y="86" text-anchor="middle" class="small">same IP in 100s of PoPs,</text>
+  <text x="255" y="102" text-anchor="middle" class="small">flood split across them</text>
+  <text x="255" y="130" text-anchor="middle" class="small">scrubbing: drop UDP</text>
+  <text x="255" y="146" text-anchor="middle" class="small">reflection, bad packets</text>
+  <text x="255" y="174" text-anchor="middle" class="small">CDN cache answers</text>
+  <text x="255" y="190" text-anchor="middle" class="small">cacheable GETs</text>
+  <text x="255" y="246" text-anchor="middle" class="small">stops: volumetric</text>
+  <path class="line" d="M330 130 H358" marker-end="url(#arr-ddos-1)"/>
+
+  <rect class="box" x="360" y="70" width="120" height="120" rx="10"/>
+  <text x="420" y="94" text-anchor="middle" class="title">load balancer</text>
+  <text x="420" y="118" text-anchor="middle" class="small">SYN cookies</text>
+  <text x="420" y="136" text-anchor="middle" class="small">conn limits</text>
+  <text x="420" y="154" text-anchor="middle" class="small">idle timeouts</text>
+  <text x="420" y="246" text-anchor="middle" class="small">stops: protocol</text>
+  <path class="line" d="M480 130 H508" marker-end="url(#arr-ddos-1)"/>
+
+  <rect class="box" x="510" y="70" width="120" height="120" rx="10"/>
+  <text x="570" y="94" text-anchor="middle" class="title">WAF + limits</text>
+  <text x="570" y="118" text-anchor="middle" class="small">bot rules</text>
+  <text x="570" y="136" text-anchor="middle" class="small">per-IP / per-key</text>
+  <text x="570" y="154" text-anchor="middle" class="small">rate limits</text>
+  <text x="570" y="246" text-anchor="middle" class="small">stops: L7 floods</text>
+  <path class="line" d="M630 130 H658" marker-end="url(#arr-ddos-1)"/>
+
+  <rect class="box ok" x="660" y="70" width="110" height="120" rx="10"/>
+  <text x="715" y="94" text-anchor="middle" class="title">app</text>
+  <text x="715" y="118" text-anchor="middle" class="small">timeouts</text>
+  <text x="715" y="136" text-anchor="middle" class="small">header limits</text>
+  <text x="715" y="154" text-anchor="middle" class="small">cheap 429s</text>
+  <text x="725" y="246" text-anchor="middle" class="small">stops: slow</text>
+  <text x="725" y="262" text-anchor="middle" class="small">+ costly</text>
+
+  <path class="line bad dashed" d="M75 210 V320 H672 V196" marker-end="url(#arr-ddos-1)"/>
+  <rect class="box bad" x="300" y="300" width="250" height="40" rx="8"/>
+  <text x="425" y="318" text-anchor="middle" class="small">direct to origin IP: bypasses every layer</text>
+  <text x="425" y="333" text-anchor="middle" class="small">→ firewall: accept only edge IP ranges</text>
+</svg>
+<figcaption>Each layer stops the attack class it is cheapest to stop there. The dashed path is why the origin IP must stay secret and firewalled.</figcaption>
+</figure>
+
+<h3>Reflection and amplification: the math</h3>
+<p>UDP has no handshake, so an attacker can send a small request to a public server (a reflector) with the <em>victim's</em> IP as the source. The reflector sends its (much bigger) reply to the victim. The <strong>amplification factor</strong> is response bytes ÷ request bytes. US-CERT's advisory TA14-017A lists DNS at 28–54× and NTP at 556.9×; GitHub's 2018 report cites up to 51,000× for memcached on UDP port 11211.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Attacker with 1 Gbps sends small spoofed requests with source IP set to the victim to many open reflectors. Reflectors send replies up to 556.9 times larger to the victim. 1 Gbps times 556.9 is about 557 Gbps in theory, for NTP.">
+  <defs><marker id="arr-ddos-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box bad" x="10" y="90" width="150" height="70" rx="8"/>
+  <text x="85" y="116" text-anchor="middle" class="title">attacker</text>
+  <text x="85" y="136" text-anchor="middle" class="small">1 Gbps of requests</text>
+  <text x="85" y="150" text-anchor="middle" class="small">src IP = victim (spoofed)</text>
+  <rect class="box" x="300" y="20" width="170" height="44" rx="8"/><text x="385" y="47" text-anchor="middle" class="small">open NTP server</text>
+  <rect class="box" x="300" y="103" width="170" height="44" rx="8"/><text x="385" y="130" text-anchor="middle" class="small">open DNS resolver</text>
+  <rect class="box" x="300" y="186" width="170" height="44" rx="8"/><text x="385" y="213" text-anchor="middle" class="small">exposed memcached</text>
+  <path class="line" d="M160 115 L298 45" marker-end="url(#arr-ddos-2)"/>
+  <path class="line" d="M160 125 H298" marker-end="url(#arr-ddos-2)"/>
+  <path class="line" d="M160 135 L298 205" marker-end="url(#arr-ddos-2)"/>
+  <text x="230" y="112" text-anchor="middle" class="small">small</text>
+  <path class="line bad" d="M470 42 L618 112" marker-end="url(#arr-ddos-2)" style="stroke-width: 3"/>
+  <path class="line bad" d="M470 125 H618" marker-end="url(#arr-ddos-2)" style="stroke-width: 2"/>
+  <path class="line bad" d="M470 208 L618 140" marker-end="url(#arr-ddos-2)" style="stroke-width: 4"/>
+  <text x="560" y="64" text-anchor="middle" class="small">×556.9</text>
+  <text x="545" y="117" text-anchor="middle" class="small">×28–54</text>
+  <text x="560" y="194" text-anchor="middle" class="small">up to ×51,000</text>
+  <rect class="box bad" x="620" y="90" width="150" height="70" rx="8"/>
+  <text x="695" y="116" text-anchor="middle" class="title">victim</text>
+  <text x="695" y="136" text-anchor="middle" class="small">NTP alone: 1 × 556.9</text>
+  <text x="695" y="150" text-anchor="middle" class="small">≈ 557 Gbps (theory)</text>
+</svg>
+<figcaption>The attacker's bandwidth is multiplied by other people's misconfigured servers, and the traffic arrives from thousands of legitimate-looking IPs.</figcaption>
+</figure>
+<p>No server-side setting helps here: the flood fills your link before any packet reaches your code. Only a network bigger than the attack (anycast CDN, cloud DDoS service) or your upstream provider can drop it. Don't run open resolvers or internet-facing memcached yourself, or you become someone else's amplifier.</p>
+
+<h3>SYN floods and SYN cookies</h3>
+<p>A TCP handshake normally stores a half-open entry (SYN received, waiting for ACK) in a backlog queue. A SYN flood sends millions of SYNs from spoofed IPs and never completes them, so the queue fills and real clients can't connect. With <strong>SYN cookies</strong> the server stores nothing: it encodes the connection details into the initial sequence number of its SYN-ACK, and rebuilds the entry only when a valid ACK comes back. Linux enables them through <code>net.ipv4.tcp_syncookies</code> and uses them when the backlog overflows. Cloud load balancers and CDNs terminate TCP for you and handle this at their scale.</p>
+
+<h3>Application-layer floods and slow attacks</h3>
+<ul>
+  <li><strong>Request floods</strong> look like real traffic: valid TLS, valid HTTP, real browsers in a botnet. Cheap requests are absorbed by the CDN cache; expensive ones (search, report export, login with bcrypt, cart pricing) need per-client limits and caching.</li>
+  <li><strong>Slowloris</strong> opens many connections and sends request headers one line at a time, never finishing. A server that waits forever runs out of connection slots with almost no bandwidth used. The defense is a deadline on reading the headers.</li>
+  <li><strong>HTTP/2 Rapid Reset</strong> (CVE-2023-44487, disclosed October 2023): the client opens a stream and immediately cancels it with <code>RST_STREAM</code>, over and over. The stream limit never fills, but the server keeps starting work for each request. Cloudflare saw a peak above 201 million requests per second from about 20,000 machines. Go's fix (Go 1.21.3 / 1.20.10 and <code>golang.org/x/net</code> v0.17.0) caps running handler goroutines per connection at the concurrent-stream limit (default 250) and closes connections whose queue grows too large. Staying on a patched Go version is part of DDoS defense (<a href="#http-2-http-3">HTTP/2 &amp; HTTP/3</a>).</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 270" role="img" aria-label="Chart of server connection slots held by 200 slowloris connections, with a cap of 100 slots, over 6 seconds. Without ReadHeaderTimeout the line stays at 100 slots, and a normal request fails. With ReadHeaderTimeout of 2 seconds, the first 100 are cut at 2 seconds, the next 100 take the slots, they are cut at 4 seconds, slots drop to 0 and the normal request at 5 seconds gets 200 OK.">
+  <defs><marker id="arr-ddos-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M80 220 H700" marker-end="url(#arr-ddos-3)"/>
+  <path class="line" d="M80 220 V30" marker-end="url(#arr-ddos-3)"/>
+  <text x="70" y="64" text-anchor="end" class="small">100</text>
+  <text x="70" y="224" text-anchor="end" class="small">0</text>
+  <text x="40" y="140" text-anchor="middle" class="small">slots</text>
+  <text x="80" y="240" text-anchor="middle" class="small">0 s</text>
+  <text x="180" y="240" text-anchor="middle" class="small">1 s</text>
+  <text x="280" y="240" text-anchor="middle" class="small">2 s</text>
+  <text x="380" y="240" text-anchor="middle" class="small">3 s</text>
+  <text x="480" y="240" text-anchor="middle" class="small">4 s</text>
+  <text x="580" y="240" text-anchor="middle" class="small">5 s</text>
+  <text x="680" y="240" text-anchor="middle" class="small">6 s</text>
+  <path class="line dashed" d="M80 60 H690" style="stroke: var(--line)"/>
+  <path class="line bad" d="M80 220 V56 H690" style="stroke-width: 2.5"/>
+  <path class="line ok" d="M80 220 V64 H480 V220 H690" style="stroke-width: 2.5"/>
+  <path class="line ok dashed" d="M280 64 V130"/>
+  <text x="600" y="48" text-anchor="middle" class="small">no timeout: full forever, user times out</text>
+  <text x="290" y="120" class="small">2 s: first 100 cut,</text>
+  <text x="290" y="136" class="small">next 100 take the slots</text>
+  <text x="490" y="120" class="small">4 s: second wave cut</text>
+  <text x="590" y="205" text-anchor="middle" class="small">ReadHeaderTimeout 2 s: 0 held</text>
+  <circle class="box ok" cx="580" cy="220" r="6"/>
+  <text x="580" y="258" text-anchor="middle" class="small">normal request: 200 OK</text>
+</svg>
+<figcaption>Measured in the Go example below (held slots sampled at 1, 3 and 5 s): 200 slow connections against a server capped at 100 connections.</figcaption>
+</figure>
+
+<h3>Hide the origin</h3>
+<p>Edge protection only works if attackers can't skip it. Origins leak through old DNS records from before the CDN, mail servers on the same IP, subdomains not behind the CDN (<code>dev.</code>, <code>origin.</code>), TLS certificate scans, and the app itself fetching attacker-supplied URLs. Firewall the origin to accept only the provider's published IP ranges (or use an outbound tunnel or authenticated origin pulls), and move to new IPs once you put a CDN in front.</p>
+
+<h3>Autoscaling is not DDoS protection</h3>
+<p><a href="#autoscaling">Autoscaling</a> turns an availability attack into a billing attack: the flood scales you to the maximum instance count, the database behind it still saturates, and the invoice arrives at the end of the month. Set maximum replicas, put limits and caches in front, and keep budget alerts (<a href="#cost-optimization">Cost Optimization</a>). Serverless and pay-per-request services have the same trap.</p>
+
+<table>
+  <tr><th>Defense</th><th>Stops</th><th>Doesn't stop</th><th>Cost / effort</th></tr>
+  <tr><td>Anycast CDN / cloud DDoS service</td><td>volumetric, protocol, cacheable L7</td><td>uncached expensive requests, direct-to-origin traffic</td><td>basic tiers are often included (e.g. AWS Shield Standard); advanced tiers cost a lot</td></tr>
+  <tr><td>SYN cookies, LB connection limits</td><td>SYN floods, connection exhaustion</td><td>completed connections, L7 floods</td><td>a kernel setting / LB default</td></tr>
+  <tr><td>WAF + bot rules</td><td>known bad clients, obvious floods</td><td>well-distributed realistic traffic</td><td>tuning, see <a href="#waf">WAF</a></td></tr>
+  <tr><td><a href="#rate-limiting">Rate limits</a> (per IP, per key, per endpoint)</td><td>single-source and expensive-endpoint floods</td><td>huge botnets with few requests per IP</td><td>low; needs shared state at scale</td></tr>
+  <tr><td>Server <a href="#timeouts">timeouts</a> + header limits</td><td>slowloris, slow bodies, idle hogs</td><td>fast floods</td><td>a few lines of config</td></tr>
+  <tr><td>Caching + graceful degradation</td><td>read-heavy floods</td><td>write endpoints</td><td>design work (<a href="#cdn">CDN</a>, <a href="#edge-caching">edge caching</a>)</td></tr>
+</table>
+
+<h2>Example</h2>
+<p><strong>1. Slowloris against a local server.</strong> 200 attacker connections send half a request and then one header line per second, forever. <code>netutil.LimitListener(ln, 100)</code> stands in for a real resource budget (file-descriptor limit, proxy worker connections). Everything targets <code>127.0.0.1</code>.</p>
+<pre><code>const (
+	slowConns = 200 // attacker connections
+	maxConns  = 100 // stands in for the server's fd / worker budget
+)
+
+func run(hardened bool) {
+	var open, cut atomic.Int64 // attackers never hang up, so every close is the server's
+	srv := &amp;http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintln(w, "hello")
+		}),
+		// ConnState: … counts open connections and server-side closes (elided)
+	}
+	if hardened {
+		srv.ReadHeaderTimeout = 2 * time.Second // whole header must arrive in 2 s
+		srv.ReadTimeout = 10 * time.Second
+		srv.WriteTimeout = 10 * time.Second
+		srv.IdleTimeout = 60 * time.Second
+		srv.MaxHeaderBytes = 16 &lt;&lt; 10
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go srv.Serve(netutil.LimitListener(ln, maxConns))
+	defer srv.Close()
+	addr := ln.Addr().String()
+
+	// The attacker: open connections, send half a request, then one
+	// header line every second so the request never completes.
+	start := time.Now()
+	stop := make(chan struct{})
+	defer close(stop)
+	for range slowConns {
+		go func() {
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprintf(c, "GET / HTTP/1.1&#92;r&#92;nHost: %s&#92;r&#92;n", addr)
+			for i := 0; ; i++ {
+				select {
+				case &lt;-stop:
+					return
+				case &lt;-time.After(time.Second):
+					if _, err := fmt.Fprintf(c, "X-Pad-%d: a&#92;r&#92;n", i); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	// … print open.Load() at t=1s, 3s, 5s and cut.Load() (elided)
+
+	// A real user with a 3 s patience budget.
+	client := &amp;http.Client{Timeout: 3 * time.Second}
+	reqStart := time.Now()
+	resp, err := client.Get("http://" + addr + "/")
+	if err != nil {
+		fmt.Printf("  normal request: FAILED after %.1fs (%v)&#92;n", time.Since(reqStart).Seconds(), err)
+		return
+	}
+	resp.Body.Close()
+	fmt.Printf("  normal request: %s in %.1fs&#92;n", resp.Status, time.Since(reqStart).Seconds())
+}</code></pre>
+<pre><code>$ go run ./cmd/slowloris
+hardened=false
+  held connections: t=1s:100 t=3s:100 t=5s:100  (closed by server: 0)
+  normal request: FAILED after 3.0s (Get "http://127.0.0.1:…/": context deadline exceeded (Client.Timeout …))
+hardened=true
+  held connections: t=1s:100 t=3s:100 t=5s:0  (closed by server: 200)
+  normal request: 200 OK in 0.0s</code></pre>
+<p>From one laptop run (only the random port is elided). Without timeouts, 100 attackers hold every slot forever and a real user's request times out, while the attack uses almost no bandwidth. With <code>ReadHeaderTimeout: 2s</code>, the server cuts each attacker once its header deadline passes: all 200 are closed by 5 s, and the real user gets <code>200 OK</code>. Without the 100-connection cap, Go itself kept serving (a goroutine per connection) but held all 200 sockets open forever; on a real box that ends at the file-descriptor limit or in your proxy's connection table. <code>ReadHeaderTimeout</code> is a total deadline for the headers, so trickling a byte at a time doesn't extend it.</p>
+<p><code>MaxHeaderBytes</code> caps header size (default 1 MB). With 16 KB set, a 64 KB header is rejected before any handler runs (an <code>Example</code> test with pinned output):</p>
+<pre><code>1 KB header -&gt; 200 OK
+64 KB header -&gt; 431 Request Header Fields Too Large</code></pre>
+
+<p><strong>2. Per-IP limits on an expensive endpoint</strong> with <code>golang.org/x/time/rate</code>. This is the minimum; the <a href="#rate-limiting">Rate Limiting</a> page covers algorithms, eviction and shared counters.</p>
+<pre><code>func (p *PerIP) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// RemoteAddr is the TCP peer. Behind a proxy or CDN use the client IP
+		// it sets, and only trust that header from your own proxy.
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			ip = r.RemoteAddr
+		}
+		p.mu.Lock()
+		l, ok := p.ips[ip]
+		if !ok {
+			l = rate.NewLimiter(p.rate, p.burst)
+			p.ips[ip] = l
+		}
+		p.mu.Unlock()
+		if !l.Allow() {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "slow down", http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}</code></pre>
+<pre><code>func Example_perIP() {
+	search := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "results") // imagine an expensive query here
+	})
+	h := NewPerIP(2, 5).Wrap(search) // 2 req/s steady, burst of 5
+
+	hit := func(ip string, n int) {
+		var codes []string
+		for range n {
+			req := httptest.NewRequest("GET", "/search?q=shoes", nil)
+			req.RemoteAddr = ip + ":40000"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes = append(codes, fmt.Sprint(rec.Code))
+		}
+		fmt.Printf("%-12s %s&#92;n", ip, strings.Join(codes, " "))
+	}
+	hit("203.0.113.7", 10) // a bot hammering search
+	hit("198.51.100.4", 3) // a normal user, same moment
+}</code></pre>
+<pre><code>203.0.113.7  200 200 200 200 200 429 429 429 429 429
+198.51.100.4 200 200 200</code></pre>
+<p>The bot gets its burst of 5, then cheap 429s that never touch the search backend; the normal user at the same moment is unaffected. A 20,000-node botnet sending 1 request per second per IP would pass this limiter untouched, which is why per-IP limits sit behind an edge that sees the aggregate.</p>
+
+<p><strong>Hypothetical scenario.</strong> A ticket shop's <code>/search</code> costs ~40 ms of database time per call; the DB handles ~2,000 searches per second. On sale day a botnet of 5,000 IPs sends 2 searches per second each: 10,000 rps of uncached, valid-looking requests. The CDN passes them (they're unique queries), autoscaling adds 30 app pods in 5 minutes, and the database melts anyway, because the bottleneck is behind the pods. What works: cache search results for 30 s at the edge keyed on normalised query, a per-IP limit of 1 search/s with burst 5, a challenge for clients without cookies, and a cap on DB concurrency so excess requests fail fast with 503 instead of queueing. The DB stays under 2,000 qps and real buyers get through.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Exposed origin IP.</strong> The most common way edge protection fails. Old DNS history, a mail server, an unproxied subdomain: the attacker hits the origin directly. Firewall the origin to edge ranges only.</li>
+  <li><strong>No server timeouts.</strong> Go's <code>http.Server</code> has no read or idle timeouts unless you set them, and <code>http.ListenAndServe</code> gives you exactly that. Always set <code>ReadHeaderTimeout</code>, <code>ReadTimeout</code> or per-handler body deadlines, <code>WriteTimeout</code> and <code>IdleTimeout</code> (<a href="#timeouts">Timeouts</a>).</li>
+  <li><strong>Expensive endpoints without limits.</strong> Login (bcrypt), search, exports, PDF rendering, GraphQL queries: 1% of the requests can be 99% of the cost. Limit and cache by cost, not by request count.</li>
+  <li><strong>Relying on autoscaling.</strong> It moves the bottleneck to the database and the bill to finance. Set max replicas and budget alerts.</li>
+  <li><strong>Per-IP limits only.</strong> Big botnets spread so thin that each IP looks normal, while NAT and mobile carriers put thousands of real users behind one IP. Combine per-IP, per-account and global limits, and let the edge judge reputation.</li>
+  <li><strong>No plan until it happens.</strong> Know in advance who to call at your provider, how to turn on stricter modes (challenge pages, "under attack" modes), which endpoints you can switch off, and what dashboards show attack traffic (<a href="#production-incidents">Production Incidents</a>).</li>
+  <li><strong>Unpatched protocol stacks.</strong> Rapid Reset affected many HTTP/2 implementations at once. Keep Go, proxies and load balancers current.</li>
+</ul>
+
+<div class="callout warn"><strong>Never test DDoS defenses against someone else's infrastructure</strong>, including your own production behind a provider, without written permission from the provider. Load tests look exactly like attacks. Test locally, as here, or through your provider's approved process.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Volumetric floods need a bigger network (anycast + scrubbing); protocol floods need stateless handling (SYN cookies); L7 floods need caches, limits and timeouts.</li>
+  <li>Amplification multiplies attacker bandwidth by 28× to tens of thousands of times; no server setting stops that.</li>
+  <li>Set <code>ReadHeaderTimeout</code> and friends: one line beat 200 slowloris connections here.</li>
+  <li>Hide and firewall the origin, cap autoscaling, and limit expensive endpoints by cost.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#rate-limiting">Rate Limiting</a> · <a href="#cdn">CDN</a> · <a href="#waf">WAF</a> · <a href="#timeouts">Timeouts</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
