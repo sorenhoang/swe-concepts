@@ -1309,3 +1309,282 @@ signature bytes: 256</code></pre>
 
 <p><strong>Related:</strong> <a href="#oauth">OAuth &amp; OIDC</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#iam">IAM</a> · <a href="#clock-skew">Clock Skew</a> · <a href="#api-gateways">API Gateways</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
 `;
+CONTENT["tls"] = `
+<p class="tldr"><strong>TL;DR</strong>: TLS wraps a TCP connection so nobody on the path can read it (confidentiality), change it unnoticed (integrity), or pretend to be the server (authentication). The server proves who it is with a <strong>certificate</strong>: a public key plus a name, signed by a CA your machine already trusts. Think of a sealed envelope that only opens for the right recipient, delivered by a courier carrying an ID card stamped by a government you recognise. Use TLS 1.3, let a robot (ACME) renew certificates, and never turn verification off.</p>
+
+<h2>The problem it solves</h2>
+<p>A request crosses Wi-Fi, a home router, an ISP, transit networks and a cloud network before it reaches your server. Any of them can read plaintext HTTP (passwords, cookies, tokens) and rewrite it (inject a script, change an account number). Encryption alone is not enough: if you encrypt to whoever answers, an attacker in the middle simply answers, decrypts, and re-encrypts to the real server. TLS solves both: an ephemeral key exchange gives a fresh shared secret per connection, and the certificate check proves the other end owns the name you dialled.</p>
+<p>TLS gives three things, and only three:</p>
+<ul>
+  <li><strong>Confidentiality</strong>: AEAD ciphers (AES-GCM, ChaCha20-Poly1305) encrypt every record.</li>
+  <li><strong>Integrity</strong>: the same AEAD tag detects any flipped bit; the connection fails rather than delivering altered data.</li>
+  <li><strong>Server authentication</strong>: a certificate chain to a trusted root, for the exact hostname. The client is anonymous unless you add client certificates (mTLS, see <a href="#encryption-in-transit">encryption in transit</a>).</li>
+</ul>
+<p>It does not hide <em>who</em> you talk to (IP addresses, and usually the server name), does not protect data after it is decrypted on the server, and says nothing about whether the server is honest.</p>
+
+<h2>How it works</h2>
+<p><strong>The TLS 1.3 handshake</strong> (RFC 8446) takes one round trip. The client guesses the key-exchange group and sends its public share in the first message. The server answers with its own share; both sides now compute the same secret, and <em>everything after ServerHello is encrypted</em>, including the server's certificate. The server then signs the whole handshake transcript with its certificate key (<code>CertificateVerify</code>): that proves it holds the private key, not just a copy of the public certificate. Both sides finish with a MAC over the transcript, so a tampered handshake fails.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 450" role="img" aria-label="TLS 1.3 handshake: ClientHello with key share; ServerHello with key share; encrypted EncryptedExtensions, Certificate, CertificateVerify, Finished; client Finished plus HTTP request; response. One round trip before the request.">
+  <defs><marker id="arr-tls-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="90" y="16" width="140" height="36" rx="8"/>
+  <text x="160" y="39" text-anchor="middle" class="title">client</text>
+  <rect class="box" x="560" y="16" width="140" height="36" rx="8"/>
+  <text x="630" y="39" text-anchor="middle" class="title">server</text>
+  <path d="M160 52 V440" style="stroke: var(--line)"/>
+  <path d="M630 52 V440" style="stroke: var(--line)"/>
+  <text x="395" y="80" text-anchor="middle">ClientHello</text>
+  <path class="line" d="M162 90 H626" marker-end="url(#arr-tls-1)"/>
+  <text x="395" y="106" text-anchor="middle" class="small">supported_versions, key_share (X25519MLKEM768), SNI, ALPN</text>
+  <text x="395" y="140" text-anchor="middle">ServerHello</text>
+  <path class="line" d="M628 150 H164" marker-end="url(#arr-tls-1)"/>
+  <text x="395" y="166" text-anchor="middle" class="small">server key_share: both sides derive the handshake keys</text>
+  <rect class="box accent" x="175" y="182" width="440" height="128" rx="8"/>
+  <text x="395" y="202" text-anchor="middle" class="small">encrypted from here on</text>
+  <text x="395" y="224" text-anchor="middle">{EncryptedExtensions} {Certificate}</text>
+  <text x="395" y="244" text-anchor="middle">{CertificateVerify} {Finished}</text>
+  <path class="line" d="M628 256 H164" marker-end="url(#arr-tls-1)"/>
+  <text x="395" y="276" text-anchor="middle" class="small">chain for the name; signature over the transcript</text>
+  <text x="395" y="294" text-anchor="middle" class="small">proves the server holds the private key</text>
+  <text x="395" y="338" text-anchor="middle">{Finished} + HTTP request</text>
+  <path class="line ok" d="M162 348 H626" marker-end="url(#arr-tls-1)"/>
+  <text x="395" y="364" text-anchor="middle" class="small">client verified chain + hostname first; app data flows now</text>
+  <text x="395" y="396" text-anchor="middle">HTTP response</text>
+  <path class="line ok" d="M628 406 H164" marker-end="url(#arr-tls-1)"/>
+  <path class="line accent" d="M125 90 H115 V348 H125"/>
+  <text x="95" y="214" text-anchor="middle" class="title">1</text>
+  <text x="95" y="232" text-anchor="middle" class="small">RTT</text>
+  <text x="712" y="245" text-anchor="middle" class="small">{ } =</text>
+  <text x="712" y="259" text-anchor="middle" class="small">encrypted</text>
+</svg>
+<figcaption>TLS 1.3 full handshake. TLS 1.2 needed two round trips and sent the certificate in clear text.</figcaption>
+</figure>
+
+<p><strong>Certificates and the chain of trust.</strong> A certificate binds a public key to names, for a time window, signed by an issuer. Your OS or language runtime ships a <em>trust store</em> of root CAs. Roots are kept offline, so a server's certificate is signed by an <em>intermediate</em>, which the root signed. The server must send its leaf <strong>and the intermediates</strong>; the client supplies the root from its store. The hostname is matched against the <strong>Subject Alternative Name</strong> (SAN) list. The Common Name is legacy: Go has ignored it for hostname checks since Go 1.15, and browsers did so earlier.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Chain of trust: leaf certificate signed by an intermediate, signed by a root that sits in the client's trust store. The server sends leaf and intermediate; the client checks signatures, dates, SAN, key usage and revocation.">
+  <defs><marker id="arr-tls-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box ok" x="30" y="30" width="210" height="130" rx="8"/>
+  <text x="135" y="54" text-anchor="middle" class="title">leaf</text>
+  <text x="135" y="76" text-anchor="middle" class="small">SAN: api.example.test</text>
+  <text x="135" y="94" text-anchor="middle" class="small">EKU: serverAuth</text>
+  <text x="135" y="112" text-anchor="middle" class="small">valid: days to weeks</text>
+  <text x="135" y="130" text-anchor="middle" class="small">key on the server</text>
+  <rect class="box" x="285" y="30" width="210" height="130" rx="8"/>
+  <text x="390" y="54" text-anchor="middle" class="title">intermediate CA</text>
+  <text x="390" y="76" text-anchor="middle" class="small">CA:true, keyCertSign</text>
+  <text x="390" y="94" text-anchor="middle" class="small">valid: years</text>
+  <text x="390" y="112" text-anchor="middle" class="small">key in the CA's HSM</text>
+  <text x="390" y="130" text-anchor="middle" class="small">signs leaf certificates</text>
+  <rect class="box accent" x="540" y="30" width="210" height="130" rx="8"/>
+  <text x="645" y="54" text-anchor="middle" class="title">root CA</text>
+  <text x="645" y="76" text-anchor="middle" class="small">self-signed</text>
+  <text x="645" y="94" text-anchor="middle" class="small">valid: decades</text>
+  <text x="645" y="112" text-anchor="middle" class="small">key offline</text>
+  <text x="645" y="130" text-anchor="middle" class="small">signs intermediates</text>
+  <path class="line" d="M240 95 H283" marker-end="url(#arr-tls-2)"/>
+  <path class="line" d="M495 95 H538" marker-end="url(#arr-tls-2)"/>
+  <text x="262" y="84" text-anchor="middle" class="small">signed</text>
+  <text x="517" y="84" text-anchor="middle" class="small">signed</text>
+  <text x="262" y="113" text-anchor="middle" class="small">by</text>
+  <text x="517" y="113" text-anchor="middle" class="small">by</text>
+  <path class="line accent dashed" d="M30 178 H495"/>
+  <text x="262" y="196" text-anchor="middle" class="small">sent by the server in the Certificate message</text>
+  <path class="line accent dashed" d="M540 178 H750"/>
+  <text x="645" y="196" text-anchor="middle" class="small">already in the client's trust store</text>
+  <rect class="box muted" x="30" y="214" width="720" height="104" rx="8"/>
+  <text x="390" y="236" text-anchor="middle" class="title">what the client checks</text>
+  <text x="50" y="260" class="small">1. every signature verifies, ending at a trusted root</text>
+  <text x="50" y="278" class="small">2. now is within NotBefore..NotAfter for each cert</text>
+  <text x="50" y="296" text-anchor="start" class="small">3. the hostname matches a SAN entry</text>
+  <text x="420" y="260" class="small">4. key usage: leaf is serverAuth, issuers are CA:true</text>
+  <text x="420" y="278" class="small">5. not revoked (CRL, or OCSP where still used)</text>
+  <text x="420" y="296" class="small">6. the server signed the transcript (CertificateVerify)</text>
+</svg>
+<figcaption>Any failed check aborts the handshake. A missing intermediate is the most common self-inflicted one: browsers may paper over it, Go and curl will not.</figcaption>
+</figure>
+
+<p><strong>Getting and renewing certificates: ACME.</strong> ACME (RFC 8555) is the protocol Let's Encrypt created and most CAs now speak. Your client (certbot, Caddy, cert-manager, Go's <code>golang.org/x/crypto/acme/autocert</code>) creates an account key, proves control of the domain with a challenge (<code>http-01</code>: serve a token on port 80; <code>dns-01</code>: publish a TXT record, needed for wildcards; <code>tls-alpn-01</code>), sends a CSR, and gets the certificate back. Renewal is the same call, so it runs on a timer and nobody touches it.</p>
+<p><strong>Lifetimes are shrinking.</strong> CA/Browser Forum ballot SC-081 (passed April 2025) cuts the maximum lifetime of publicly trusted TLS certificates in steps. Let's Encrypt, at 90 days today, plans to move to 45 days by 2028 and recommends renewing via ACME Renewal Information (ARI) or about two-thirds into the lifetime rather than on a fixed 60-day timer.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Bar chart of maximum public TLS certificate lifetime: 398 days before March 15 2026, 200 days from March 15 2026, 100 days from March 15 2027, 47 days from March 15 2029, with minimum renewals per year.">
+  <text x="390" y="22" text-anchor="middle" class="title">maximum lifetime of a public TLS certificate (SC-081)</text>
+  <path class="line" d="M190 40 V214"/>
+  <text x="180" y="66" text-anchor="end">until Mar 14, 2026</text>
+  <rect class="box muted" x="190" y="48" width="458" height="28" rx="4"/>
+  <text x="640" y="67" text-anchor="end" class="small">398 days</text>
+  <text x="180" y="106" text-anchor="end">from Mar 15, 2026</text>
+  <rect class="box accent" x="190" y="88" width="230" height="28" rx="4"/>
+  <text x="412" y="107" text-anchor="end" class="small">200 days</text>
+  <text x="430" y="107" class="small">now in force · 2+ renewals a year</text>
+  <text x="180" y="146" text-anchor="end">from Mar 15, 2027</text>
+  <rect class="box" x="190" y="128" width="115" height="28" rx="4"/>
+  <text x="297" y="147" text-anchor="end" class="small">100 days</text>
+  <text x="315" y="147" class="small">4+ renewals a year</text>
+  <text x="180" y="186" text-anchor="end">from Mar 15, 2029</text>
+  <rect class="box bad" x="190" y="168" width="54" height="28" rx="4"/>
+  <text x="254" y="187" class="small">47 days · 8+ renewals a year: manual renewal stops being an option</text>
+  <text x="390" y="238" text-anchor="middle" class="small">bar length to scale; domain-validation reuse periods shrink on the same dates</text>
+</svg>
+<figcaption>The point is crypto agility and smaller blast radius: a leaked key or mis-issued certificate is useful for weeks, not a year.</figcaption>
+</figure>
+
+<p><strong>Revocation.</strong> A CA can revoke a certificate before it expires (key leaked, mis-issued). Clients learn about it through <strong>CRLs</strong> (signed lists of revoked serials) or <strong>OCSP</strong> (ask the CA about one certificate; a server can "staple" a fresh signed answer into its handshake). OCSP leaks which sites you visit to the CA, and browsers treat failed checks as "probably fine", so it never worked well. Let's Encrypt stopped putting OCSP URLs in certificates in May 2025 and turned its OCSP responders off on August 6, 2025; it publishes CRLs instead. Browsers mostly use revocation lists the vendor pushes to them. Short lifetimes are the real answer: a certificate that expires in weeks needs revocation less.</p>
+<p><strong>SNI, ALPN and ECH.</strong> One IP often serves many names, so the client puts the name it wants in the ClientHello (SNI) and the server picks the matching certificate. ALPN negotiates <code>h2</code> vs <code>http/1.1</code> in the same message (<a href="#http-2-http-3">HTTP/2 and HTTP/3</a>). Both travel in clear text. Encrypted Client Hello (ECH, RFC 9849) encrypts the inner ClientHello, including SNI, with a key published in DNS; Go's <code>crypto/tls</code> supports it (<code>Config.EncryptedClientHelloKeys</code> on servers since Go 1.24), and deployment is still partial.</p>
+<p><strong>Resumption and 0-RTT.</strong> After a handshake the server can hand out a session ticket (a pre-shared key). Next time the client resumes with it and skips certificate work. TLS 1.3 also lets the client send <em>early data</em> in its first flight (0-RTT). RFC 8446 warns that early data can be <strong>replayed</strong> by an attacker and lacks forward secrecy, so only idempotent requests (a <code>GET</code> with no side effects) may use it. CDNs offer it as an opt-in; Go's <code>crypto/tls</code> does not implement 0-RTT at all.</p>
+
+<h3>Versions and cipher suites</h3>
+<table>
+  <tr><th>Version</th><th>Status</th><th>Handshake</th><th>Key exchange</th><th>Ciphers</th><th>Go default</th></tr>
+  <tr><td><strong>SSL 3.0, TLS 1.0, 1.1</strong></td><td>Dead. TLS 1.0/1.1 formally deprecated by RFC 8996 (2021)</td><td>2 RTT</td><td>RSA or (EC)DHE</td><td>CBC with SHA-1 MACs, RC4: attacks such as BEAST, POODLE</td><td>refused by clients and servers</td></tr>
+  <tr><td><strong>TLS 1.2</strong></td><td>Acceptable with care</td><td>2 RTT, certificate in clear text</td><td>must be ECDHE for forward secrecy</td><td>allow only AEAD: <code>ECDHE-*-AES-GCM</code>, <code>ECDHE-*-CHACHA20-POLY1305</code></td><td>minimum version; RSA key exchange off since Go 1.22</td></tr>
+  <tr><td><strong>TLS 1.3</strong></td><td>Preferred</td><td>1 RTT (0-RTT optional)</td><td>always ephemeral (EC)DHE; hybrid post-quantum X25519MLKEM768 by default in Go 1.24+</td><td>only 5 suites, all AEAD; Go uses <code>AES_128_GCM</code>, <code>AES_256_GCM</code>, <code>CHACHA20_POLY1305</code></td><td>negotiated when both sides support it; suites not configurable</td></tr>
+</table>
+<p>In Go, leave <code>CipherSuites</code> and <code>CurvePreferences</code> unset: the defaults follow current advice and improve as you upgrade Go. Go has offered TLS 1.2 as the minimum for clients since Go 1.18 and for servers since Go 1.22.</p>
+
+<h2>Example</h2>
+<p>Everything below runs in one Go test file with the standard library only: generate a root, an intermediate and a leaf with <code>crypto/x509</code>, serve with <code>crypto/tls</code>, and dial with a client that trusts only the root. The leaf puts its name in the SAN list:</p>
+<pre><code>// newLeaf creates a server certificate. Clients match the hostname
+// against the SAN list (DNSNames), not the Common Name.
+func newLeaf(parent *issued, notAfter time.Time, dnsNames ...string) *issued {
+	return issue(&amp;x509.Certificate{
+		Subject:     pkix.Name{CommonName: dnsNames[0]},
+		DNSNames:    dnsNames,
+		NotBefore:   notAfter.Add(-90 * 24 * time.Hour),
+		NotAfter:    notAfter,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, parent)
+}</code></pre>
+<p>A good handshake. The server sends leaf + intermediate; the client builds a 3-certificate path to its root:</p>
+<pre><code>func Example_ok() {
+	st, err := handshake(tlsCert(leaf, inter), &amp;tls.Config{
+		RootCAs:    trust(root), // only the root is trusted
+		ServerName: "api.example.test",
+	})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("version:", tls.VersionName(st.Version))
+	fmt.Println("cipher: ", tls.CipherSuiteName(st.CipherSuite))
+	fmt.Println("key exchange:", st.CurveID)
+	for i, chain := range st.VerifiedChains[0] {
+		fmt.Printf("chain[%d]: %s&#92;n", i, chain.Subject.CommonName)
+	}
+	// Output:
+	// version: TLS 1.3
+	// cipher:  TLS_AES_128_GCM_SHA256
+	// key exchange: X25519MLKEM768
+	// chain[0]: api.example.test
+	// chain[1]: Demo Issuing CA 1
+	// chain[2]: Demo Root CA
+}</code></pre>
+<p>Now the failures you will meet in production, each with Go's exact error. The expired case pins the client clock with <code>Config.Time</code> so the output is reproducible:</p>
+<pre><code>func Example_wrongHost() {
+	_, err := handshake(tlsCert(leaf, inter), &amp;tls.Config{
+		RootCAs:    trust(root),
+		ServerName: "evil.example.test",
+	})
+	fmt.Println(err)
+	// Output:
+	// tls: failed to verify certificate: x509: certificate is valid for api.example.test, not evil.example.test
+}
+
+func Example_missingIntermediate() {
+	// The server forgot to send the intermediate: the client cannot
+	// build a path from the leaf to the trusted root.
+	_, err := handshake(tlsCert(leaf), &amp;tls.Config{
+		RootCAs:    trust(root),
+		ServerName: "api.example.test",
+	})
+	fmt.Println(err)
+	// Output:
+	// tls: failed to verify certificate: x509: certificate signed by unknown authority
+}
+
+func Example_expired() {
+	expiry := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	old := newLeaf(inter, expiry, "api.example.test")
+	_, err := handshake(tlsCert(old, inter), &amp;tls.Config{
+		RootCAs:    trust(root),
+		ServerName: "api.example.test",
+		// Pin the client's clock so the output is reproducible.
+		Time: func() time.Time { return time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC) },
+	})
+	fmt.Println(err)
+	// Output:
+	// tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time 2026-03-02T09:00:00Z is after 2026-03-01T00:00:00Z
+}
+
+func Example_oldVersion() {
+	// A client stuck on TLS 1.1 meets a server with Go's defaults.
+	_, err := handshake(tlsCert(leaf, inter), &amp;tls.Config{
+		RootCAs:    trust(root),
+		ServerName: "api.example.test",
+		MinVersion: tls.VersionTLS10, // Go clients also refuse &lt; 1.2 by default
+		MaxVersion: tls.VersionTLS11,
+	})
+	fmt.Println(err)
+	// Output:
+	// remote error: tls: protocol version not supported
+}</code></pre>
+<p>All six <code>Example</code> tests pass with <code>go test</code> (Go 1.27.1); the outputs above are pinned, not hand-written. The same chain served by <code>go run .</code> and inspected with <code>openssl s_client</code> (OpenSSL 3.6):</p>
+<pre><code># go run . serves root -&gt; intermediate -&gt; leaf on 127.0.0.1:8443 (laptop run, trimmed)
+$ openssl s_client -connect 127.0.0.1:8443 -servername api.example.test &#92;
+    -verify_hostname api.example.test -CAfile root.pem -brief
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Ciphersuite: TLS_AES_128_GCM_SHA256
+Peer certificate: CN=api.example.test
+Signature type: ecdsa_secp256r1_sha256
+Verification: OK
+Verified peername: api.example.test
+Negotiated TLS1.3 group: X25519MLKEM768
+
+$ openssl s_client -connect 127.0.0.1:8443 -servername api.example.test -CAfile root.pem
+depth=2 CN=Demo Root CA
+depth=1 CN=Demo Issuing CA 1
+depth=0 CN=api.example.test
+Certificate chain
+ 0 s:CN=api.example.test
+   i:CN=Demo Issuing CA 1
+   v:NotBefore: Oct 22 10:40:03 2026 GMT; NotAfter: Jan 20 10:40:03 2027 GMT
+ 1 s:CN=Demo Issuing CA 1
+   i:CN=Demo Root CA
+
+# wrong name, and no trusted root: note "CONNECTION ESTABLISHED" anyway
+$ openssl s_client ... -verify_hostname evil.example.test -CAfile root.pem -brief
+verify error:num=62:hostname mismatch
+CONNECTION ESTABLISHED
+Verification error: hostname mismatch
+$ openssl s_client -connect 127.0.0.1:8443 -servername api.example.test -brief
+verify error:num=20:unable to get local issuer certificate
+CONNECTION ESTABLISHED
+Verification error: unable to get local issuer certificate</code></pre>
+<p>Note the last two runs: <code>s_client</code> reports the verification error and then <em>keeps the connection</em>, because it is a debugging tool. Add <code>-verify_return_error</code> if you script it. Your application must be the opposite: fail closed.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> A team runs 12 services, each with a certificate renewed by hand from a calendar reminder. One reminder is missed: a certificate expires on a Saturday and every caller fails with <code>certificate has expired</code>, 100% errors for 3 hours until someone with CA access wakes up. With public certificates at 47 days, the same process would mean about 12 × 8 ≈ 100 manual renewals a year. The fix is the same at any lifetime: ACME or cert-manager renewing at two-thirds of lifetime, plus an alert when any served certificate has less than 14 days left (probe the live endpoint, not the file on disk).</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong><code>InsecureSkipVerify: true</code>.</strong> It skips the chain <em>and</em> hostname checks, so you get encryption to whoever answers, which is exactly the man-in-the-middle TLS exists to stop. It is usually added "temporarily" to get past a self-signed cert and ships. Instead, add the private CA to <code>RootCAs</code>. <code>curl -k</code> is the same mistake.</li>
+  <li><strong>Expired certificates.</strong> Still a leading cause of outages, and shorter lifetimes make manual renewal untenable. Automate renewal, alert on days-left measured from the live endpoint, and reload certificates without a restart (<code>GetCertificate</code> in Go).</li>
+  <li><strong>Missing intermediates.</strong> Works in a desktop browser (which may cache or fetch the intermediate), fails in Go, curl, Java and mobile apps with "unknown authority". Always serve the full chain (<code>fullchain.pem</code>, not <code>cert.pem</code>).</li>
+  <li><strong>Name only in the CN.</strong> Modern clients match the SAN list only. Certificates for IPs need an IP SAN, and a wildcard covers one label (<code>*.example.com</code> does not cover <code>a.b.example.com</code> or <code>example.com</code>).</li>
+  <li><strong>Pinning gone wrong.</strong> Pinning a leaf certificate or key in an app breaks it at the next rotation, and with 47-day certificates that is often. Browsers dropped HTTP public key pinning (HPKP) for this reason. If you must pin, pin a CA or keep backup pins, and ship an update path first.</li>
+  <li><strong>Old versions kept "for compatibility".</strong> Enabling TLS 1.0/1.1 or RSA key exchange for one legacy client weakens every connection that can be downgraded. Put legacy clients on a separate endpoint and measure who still needs it.</li>
+  <li><strong>0-RTT on non-idempotent endpoints.</strong> A replayed early-data <code>POST /transfer</code> runs twice. Keep 0-RTT off, or limit it to safe methods and make handlers <a href="#idempotency">idempotent</a>.</li>
+</ul>
+<div class="callout warn"><strong>Encrypted is not authenticated.</strong> A connection with verification off still shows TLS 1.3 and a strong cipher in every tool. The only thing that makes it safe is the chain + hostname check. Grep your code for <code>InsecureSkipVerify</code>.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>TLS gives confidentiality, integrity and server authentication; the last one comes only from verifying the chain to a trusted root and the hostname against the SAN.</li>
+  <li>TLS 1.3 is one round trip, encrypts the certificate and allows only AEAD ciphers with ephemeral keys; in Go, the defaults are the right configuration.</li>
+  <li>Serve the full chain, and treat certificates as short-lived: ACME automation plus days-left alerts on the live endpoint, because lifetimes drop to 47 days by 2029.</li>
+  <li>Revocation is weak in practice; short lifetimes and fast rotation are what limit the damage of a leaked key.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#what-happens-when-you-type-google-com">What Happens When You Type google.com</a> · <a href="#http-2-http-3">HTTP/2 &amp; HTTP/3</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#jwt-rotation">JWT Rotation</a></p>
+`;
+
