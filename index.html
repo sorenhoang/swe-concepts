@@ -148,7 +148,12 @@
 <script src="content/concurrency-memory.js"></script>
 <script src="content/scalability-performance.js"></script>
 <script src="content/containers-infrastructure-as-code.js"></script>
+<script src="content/ci-cd-release-engineering.js"></script>
 <script src="content/observability-reliability-targets.js"></script>
+<script src="content/security-identity-encryption.js"></script>
+<script src="content/security-web-threats-defense.js"></script>
+<script src="content/disaster-recovery-high-availability.js"></script>
+<script src="content/incident-management.js"></script>
 
 <script>
   const GROUPS = [
@@ -175,17 +180,17 @@
     { name: "Containers & Infrastructure as Code", desc: "Packaging apps and describing infrastructure in versioned code.",
       items: ["Docker", "Kubernetes", "Helm Charts", "Infrastructure as Code", "Terraform", "Real-World Infrastructure Stack"] },
     { name: "CI/CD & Release Engineering", desc: "Building, versioning and shipping code to production without drama.",
-      items: ["CI/CD", "Build Caching", "Dependency Hell", "Semantic Versioning", "Feature Flags", "Blue-Green Deployment", "Canary Releases", "Rolling Deployments", "Rollbacks"] },
+      items: ["CI/CD", "Build Caching", "Dependency Hell", "Semantic Versioning", "Feature Flags", "Blue-Green Deployment", "Canary Releases", "Rolling Deployments", "Rollbacks", "Real-World Release Pipeline"] },
     { name: "Observability & Reliability Targets", desc: "Knowing what production is doing, and defining how reliable is reliable enough.",
       items: ["Health Checks", "Liveness & Readiness Probes", "Monitoring", "Logging", "Metrics", "Distributed Tracing", "Observability", "Alerts", "SLIs", "SLOs", "Error Budgets", "Real-World Observability Stack"] },
     { name: "Security: Identity & Encryption", desc: "Who can access what, and keeping data and secrets protected.",
-      items: ["Secrets Management", "IAM", "OAuth", "JWT Rotation", "TLS", "Encryption at Rest", "Encryption in Transit"] },
+      items: ["Secrets Management", "IAM", "OAuth", "JWT Rotation", "TLS", "Encryption at Rest", "Encryption in Transit", "Real-World Auth & Encryption Stack"] },
     { name: "Security: Web Threats & Defense", desc: "Common attacks against web apps and the controls that stop them.",
-      items: ["WAF", "DDoS Protection", "CORS", "CSRF", "SQL Injection", "XSS", "SSRF"] },
+      items: ["WAF", "DDoS Protection", "CORS", "CSRF", "SQL Injection", "XSS", "SSRF", "Real-World Web Defense Stack"] },
     { name: "Disaster Recovery & High Availability", desc: "Surviving the loss of a server, a database, or a whole region.",
-      items: ["Backups", "Failover", "Disaster Recovery", "Multi-Region Deployment", "Chaos Engineering"] },
+      items: ["Backups", "Failover", "Disaster Recovery", "Multi-Region Deployment", "Chaos Engineering", "Real-World DR Playbook"] },
     { name: "Incident Management", desc: "What happens when production breaks, and how teams learn from it.",
-      items: ["Production Incidents", "On-Call", "Postmortems"] },
+      items: ["Production Incidents", "On-Call", "Postmortems", "Real-World Incident Response"] },
   ];
 
   // Numbers follow display order; templates are keyed by slug so reordering never detaches content.

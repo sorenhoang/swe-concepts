@@ -1,6 +1,6 @@
 # swe-concepts
 
-**Software Engineer Concept** is a single-page tracker for 123 software engineering concepts, grouped into 17 topics. The original 111 come from [@nataindata](https://www.instagram.com/nataindata/)'s "Who's gonna tell vibe coders about…".
+**Software Engineer Concept** is a single-page tracker for 128 software engineering concepts, grouped into 17 topics. The original 111 come from [@nataindata](https://www.instagram.com/nataindata/)'s "Who's gonna tell vibe coders about…".
 
 **Live:** https://sorenhoang.github.io/swe-concepts/
 
@@ -42,9 +42,9 @@ Load the file in `index.html` with `<script src="content/<group-slug>.js"></scri
 | Concurrency & Memory | 8 |
 | Scalability & Performance | 11 |
 | Containers & Infrastructure as Code | 6 |
-| CI/CD & Release Engineering | 9 |
+| CI/CD & Release Engineering | 10 |
 | Observability & Reliability Targets | 12 |
-| Security: Identity & Encryption | 7 |
-| Security: Web Threats & Defense | 7 |
-| Disaster Recovery & High Availability | 5 |
-| Incident Management | 3 |
+| Security: Identity & Encryption | 8 |
+| Security: Web Threats & Defense | 8 |
+| Disaster Recovery & High Availability | 6 |
+| Incident Management | 4 |
