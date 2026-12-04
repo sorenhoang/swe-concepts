@@ -1923,3 +1923,285 @@ ok  	example.com/encryption-at-rest	0.092s</code></pre>
 <p><strong>Related:</strong> <a href="#secrets-management">Secrets Management</a> · <a href="#iam">IAM</a> · <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#backups">Backups</a> · <a href="#sql-injection">SQL Injection</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
 `;
 
+CONTENT["encryption-in-transit"] = `
+<p class="tldr"><strong>TL;DR</strong>: Encryption in transit means <em>every</em> network hop a request takes is encrypted and authenticated, not just the one from the browser to your load balancer. It is a chain of separate TLS connections, and each link is only as good as its certificate check. Treat your internal network like the public internet: TLS with verification to the database and cache, and mutual TLS (both sides show a certificate) between services, with certificates issued and rotated by machines.</p>
+
+<h2>The problem it solves</h2>
+<p>The old model was a castle: HTTPS at the edge, then plain HTTP inside the "trusted" network. That trust breaks constantly. A single compromised pod or laptop on the VPN can sniff or spoof internal traffic; cloud networks are shared infrastructure; a misconfigured mirror port or packet capture copies passwords into a file; traffic between regions or to a managed database crosses links you do not own. Once the edge TLS ends, every token, password and customer record crosses the inside in clear text.</p>
+<p><strong>Zero trust</strong> (NIST SP 800-207) drops the idea that location equals trust: every connection is authenticated, authorized and encrypted on its own merits. For traffic, that means two jobs: encrypt each hop (<a href="#tls">TLS</a>), and know <em>which workload</em> is on the other end, so policy can say "checkout may call payments" instead of "anything in 10.0.0.0/8 may".</p>
+
+<h2>How it works</h2>
+<p><strong>Every hop is its own connection.</strong> TLS protects one TCP connection between two endpoints. A typical request crosses five or more, and at each proxy the traffic is decrypted, inspected, and (hopefully) encrypted again. Whoever terminates TLS holds a private key and sees plaintext.</p>
+<figure class="diagram">
+<svg viewBox="0 35 780 360" role="img" aria-label="Request path: browser to CDN to load balancer to checkout service to payments service, then to Postgres, Redis and Kafka. Each hop is a separate TLS connection; the CDN and load balancer decrypt and see plaintext.">
+  <defs><marker id="arr-eit-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="10" y="50" width="110" height="60" rx="8"/>
+  <text x="65" y="85" text-anchor="middle" class="title">browser</text>
+  <rect class="box accent" x="170" y="50" width="110" height="60" rx="8"/>
+  <text x="225" y="77" text-anchor="middle" class="title">CDN</text>
+  <text x="225" y="96" text-anchor="middle" class="small">sees plaintext</text>
+  <rect class="box accent" x="330" y="50" width="110" height="60" rx="8"/>
+  <text x="385" y="77" text-anchor="middle" class="title">load balancer</text>
+  <text x="385" y="96" text-anchor="middle" class="small">sees plaintext</text>
+  <rect class="box ok" x="490" y="50" width="120" height="60" rx="8"/>
+  <text x="550" y="77" text-anchor="middle" class="title">checkout</text>
+  <text x="550" y="96" text-anchor="middle" class="small">+ mesh sidecar</text>
+  <rect class="box ok" x="650" y="50" width="120" height="60" rx="8"/>
+  <text x="710" y="77" text-anchor="middle" class="title">payments</text>
+  <text x="710" y="96" text-anchor="middle" class="small">+ mesh sidecar</text>
+  <path class="line ok" d="M120 80 H168" marker-end="url(#arr-eit-1)"/>
+  <path class="line ok" d="M280 80 H328" marker-end="url(#arr-eit-1)"/>
+  <path class="line ok" d="M440 80 H488" marker-end="url(#arr-eit-1)"/>
+  <path class="line ok" d="M610 80 H648" marker-end="url(#arr-eit-1)"/>
+  <text x="145" y="134" text-anchor="middle" class="small">1. TLS 1.3</text>
+  <text x="145" y="148" text-anchor="middle" class="small">public cert</text>
+  <text x="305" y="134" text-anchor="middle" class="small">2. TLS to</text>
+  <text x="305" y="148" text-anchor="middle" class="small">origin</text>
+  <text x="465" y="134" text-anchor="middle" class="small">3. TLS</text>
+  <text x="465" y="148" text-anchor="middle" class="small">re-encrypt</text>
+  <text x="630" y="134" text-anchor="middle" class="small">4. mTLS</text>
+  <text x="630" y="148" text-anchor="middle" class="small">both certs</text>
+  <rect class="box" x="400" y="250" width="120" height="60" rx="8"/>
+  <text x="460" y="277" text-anchor="middle" class="title">Postgres</text>
+  <text x="460" y="296" text-anchor="middle" class="small">verify-full</text>
+  <rect class="box" x="560" y="250" width="100" height="60" rx="8"/>
+  <text x="610" y="277" text-anchor="middle" class="title">Redis</text>
+  <text x="610" y="296" text-anchor="middle" class="small">rediss://</text>
+  <rect class="box" x="680" y="250" width="90" height="60" rx="8"/>
+  <text x="725" y="277" text-anchor="middle" class="title">Kafka</text>
+  <text x="725" y="296" text-anchor="middle" class="small">SSL</text>
+  <path class="line ok" d="M725 110 V200 H460"/>
+  <path class="line ok" d="M460 200 V248" marker-end="url(#arr-eit-1)"/>
+  <path class="line ok" d="M610 200 V248" marker-end="url(#arr-eit-1)"/>
+  <path class="line ok" d="M725 200 V248" marker-end="url(#arr-eit-1)"/>
+  <text x="590" y="190" text-anchor="middle" class="small">5. client TLS to every data store</text>
+  <rect class="box bad" x="10" y="200" width="330" height="120" rx="8"/>
+  <text x="175" y="224" text-anchor="middle" class="title">common gaps</text>
+  <text x="30" y="248" class="small">hop 3: LB to service in plain HTTP ("it's the VPC")</text>
+  <text x="30" y="268" class="small">hop 4: mesh left in permissive mode</text>
+  <text x="30" y="288" class="small">hop 5: sslmode=require or prefer: encrypted,</text>
+  <text x="30" y="306" class="small">but the server is never verified</text>
+  <text x="390" y="360" text-anchor="middle" class="small">each arrow is a separate TLS session with its own certificate check;</text>
+  <text x="390" y="378" text-anchor="middle" class="small">every box that terminates TLS holds a private key and sees plaintext</text>
+</svg>
+<figcaption>The green arrows are the goal. The red box lists what is usually missing in practice.</figcaption>
+</figure>
+
+<p><strong>Termination, passthrough, re-encryption.</strong> A load balancer or reverse proxy (<a href="#load-balancing">load balancing</a>, <a href="#reverse-proxies">reverse proxies</a>) has three choices for TLS:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 290" role="img" aria-label="Three load balancer TLS modes: termination decrypts and forwards plain HTTP; passthrough forwards encrypted bytes at layer 4 to the backend; re-encryption decrypts then opens a new TLS connection to the backend.">
+  <defs><marker id="arr-eit-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="48" class="title">termination</text>
+  <rect class="box" x="150" y="25" width="90" height="40" rx="6"/><text x="195" y="50" text-anchor="middle">client</text>
+  <path class="line ok" d="M240 45 H338" marker-end="url(#arr-eit-2)"/><text x="289" y="36" text-anchor="middle" class="small">TLS</text>
+  <rect class="box accent" x="340" y="25" width="120" height="40" rx="6"/><text x="400" y="42" text-anchor="middle" class="small">LB decrypts</text><text x="400" y="57" text-anchor="middle" class="small">holds the cert key</text>
+  <path class="line bad dashed" d="M460 45 H558" marker-end="url(#arr-eit-2)"/><text x="509" y="36" text-anchor="middle" class="small">plain HTTP</text>
+  <rect class="box" x="560" y="25" width="90" height="40" rx="6"/><text x="605" y="50" text-anchor="middle">backend</text>
+  <text x="665" y="42" class="small">simple, L7 routing;</text><text x="665" y="57" class="small">inside is exposed</text>
+  <text x="20" y="138" class="title">passthrough</text>
+  <rect class="box" x="150" y="115" width="90" height="40" rx="6"/><text x="195" y="140" text-anchor="middle">client</text>
+  <path class="line ok" d="M240 135 H558" marker-end="url(#arr-eit-2)"/><text x="400" y="126" text-anchor="middle" class="small">one TLS session, end to end</text>
+  <rect class="box muted" x="340" y="142" width="120" height="30" rx="6"/><text x="400" y="162" text-anchor="middle" class="small">LB: TCP only (L4)</text>
+  <rect class="box" x="560" y="115" width="90" height="40" rx="6"/><text x="605" y="140" text-anchor="middle">backend</text>
+  <text x="665" y="132" class="small">backend holds key;</text><text x="665" y="147" class="small">no L7 rules, no WAF</text>
+  <text x="20" y="228" class="title">re-encryption</text>
+  <rect class="box" x="150" y="205" width="90" height="40" rx="6"/><text x="195" y="230" text-anchor="middle">client</text>
+  <path class="line ok" d="M240 225 H338" marker-end="url(#arr-eit-2)"/><text x="289" y="216" text-anchor="middle" class="small">TLS #1</text>
+  <rect class="box accent" x="340" y="205" width="120" height="40" rx="6"/><text x="400" y="222" text-anchor="middle" class="small">LB decrypts,</text><text x="400" y="237" text-anchor="middle" class="small">routes, re-encrypts</text>
+  <path class="line ok" d="M460 225 H558" marker-end="url(#arr-eit-2)"/><text x="509" y="216" text-anchor="middle" class="small">TLS #2</text>
+  <rect class="box" x="560" y="205" width="90" height="40" rx="6"/><text x="605" y="230" text-anchor="middle">backend</text>
+  <text x="665" y="222" class="small">L7 features and</text><text x="665" y="237" class="small">encrypted inside</text>
+  <text x="390" y="280" text-anchor="middle" class="small">re-encryption only helps if the LB verifies the backend's certificate on TLS #2</text>
+</svg>
+<figcaption>Re-encryption is the usual default for zero trust; passthrough when the backend must own the key or see the client certificate.</figcaption>
+</figure>
+
+<p><strong>Mutual TLS and workload identity.</strong> In normal TLS only the server proves who it is. In <strong>mTLS</strong> the server also sends a <code>CertificateRequest</code>, and the client must present a certificate chaining to a CA the server trusts. Now both ends know each other's identity, and the server can authorize by it. The hard part is not the handshake but the certificates: every workload needs its own, short-lived, rotated automatically. <strong>SPIFFE</strong> standardizes that identity: a URI like <code>spiffe://example.test/ns/shop/sa/checkout</code>, delivered as an X.509 certificate with that URI in the SAN (an X.509-SVID). <strong>SPIRE</strong> is the reference implementation that attests workloads (which pod, which service account) before issuing SVIDs; both are CNCF graduated projects (2022). Service meshes do the same job with a sidecar or node proxy: Istio issues SPIFFE-format identities, and Linkerd turns on mTLS for all meshed TCP traffic by default with proxy certificates that expire after 24 hours.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 350" role="img" aria-label="Workload identity: a mesh CA or SPIRE server attests workloads and issues short-lived certificates with a SPIFFE ID. Sidecars of checkout and payments do mTLS; the app talks to its sidecar over localhost; a policy allows checkout to call payments.">
+  <defs><marker id="arr-eit-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="260" y="15" width="260" height="62" rx="8"/>
+  <text x="390" y="40" text-anchor="middle" class="title">mesh CA / SPIRE server</text>
+  <text x="390" y="60" text-anchor="middle" class="small">attests the workload, then signs</text>
+  <path class="line accent" d="M300 77 L170 140" marker-end="url(#arr-eit-3)"/>
+  <path class="line accent" d="M480 77 L610 140" marker-end="url(#arr-eit-3)"/>
+  <text x="182" y="100" text-anchor="middle" class="small">SVID, ~24 h,</text>
+  <text x="182" y="114" text-anchor="middle" class="small">auto-rotated</text>
+  <text x="598" y="100" text-anchor="middle" class="small">SVID, ~24 h,</text>
+  <text x="598" y="114" text-anchor="middle" class="small">auto-rotated</text>
+  <rect class="box" x="20" y="142" width="280" height="150" rx="10"/>
+  <text x="160" y="164" text-anchor="middle" class="title">pod: checkout</text>
+  <rect class="box" x="40" y="178" width="90" height="56" rx="6"/>
+  <text x="85" y="210" text-anchor="middle">app</text>
+  <rect class="box ok" x="170" y="178" width="110" height="56" rx="6"/>
+  <text x="225" y="202" text-anchor="middle">sidecar</text>
+  <text x="225" y="220" text-anchor="middle" class="small">cert + key</text>
+  <path class="line dashed" d="M130 206 H168" marker-end="url(#arr-eit-3)"/>
+  <text x="149" y="252" text-anchor="middle" class="small">localhost, plain</text>
+  <text x="160" y="278" text-anchor="middle" class="small">spiffe://example.test/ns/shop/sa/checkout</text>
+  <rect class="box" x="480" y="142" width="280" height="150" rx="10"/>
+  <text x="620" y="164" text-anchor="middle" class="title">pod: payments</text>
+  <rect class="box ok" x="500" y="178" width="110" height="56" rx="6"/>
+  <text x="555" y="202" text-anchor="middle">sidecar</text>
+  <text x="555" y="220" text-anchor="middle" class="small">checks policy</text>
+  <rect class="box" x="650" y="178" width="90" height="56" rx="6"/>
+  <text x="695" y="210" text-anchor="middle">app</text>
+  <path class="line dashed" d="M610 206 H648" marker-end="url(#arr-eit-3)"/>
+  <text x="620" y="278" text-anchor="middle" class="small">spiffe://example.test/ns/shop/sa/payments</text>
+  <path class="line ok" d="M280 206 H498" marker-end="url(#arr-eit-3)"/>
+  <text x="390" y="196" text-anchor="middle">mTLS</text>
+  <text x="390" y="224" text-anchor="middle" class="small">both present certs</text>
+  <rect class="box muted" x="200" y="306" width="380" height="36" rx="6"/>
+  <text x="390" y="329" text-anchor="middle" class="small">policy: allow .../sa/checkout to call payments; deny the rest</text>
+</svg>
+<figcaption>Identity comes from attestation, not from an IP address. The app code stays plain HTTP to localhost; the mesh does the handshakes and rotation.</figcaption>
+</figure>
+
+<p><strong>HSTS: never start in plain HTTP.</strong> If a user types <code>example.com</code>, the first request is <code>http://</code>, and an attacker on that Wi-Fi can answer it and keep the user on HTTP forever ("SSL stripping"). The response header below (RFC 6797) tells browsers to use HTTPS only for this host for a year. It still leaves the very first visit exposed, so the <strong>preload list</strong> built into browsers closes that gap; hstspreload.org requires <code>max-age</code> of at least 31536000, <code>includeSubDomains</code> and <code>preload</code>. Preloading is hard to undo: every subdomain must serve HTTPS.</p>
+<pre><code>Strict-Transport-Security: max-age=31536000; includeSubDomains; preload</code></pre>
+
+<p><strong>Data stores.</strong> Database and cache clients are where verification is most often off. Postgres's <code>sslmode</code> decides what libpq checks (rows from the PostgreSQL docs, "Table 32.1"):</p>
+<table>
+  <tr><th><code>sslmode</code></th><th>Encrypted?</th><th>Checks the CA?</th><th>Checks the hostname?</th><th>Stops a man in the middle?</th></tr>
+  <tr><td><code>disable</code></td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
+  <tr><td><code>allow</code></td><td>only if the server insists</td><td>no</td><td>no</td><td>no</td></tr>
+  <tr><td><code>prefer</code> (libpq default)</td><td>if the server supports it; silently falls back</td><td>no</td><td>no</td><td>no</td></tr>
+  <tr><td><code>require</code></td><td>yes</td><td>no*</td><td>no</td><td>no: any certificate is accepted</td></tr>
+  <tr><td><code>verify-ca</code></td><td>yes</td><td>yes</td><td>no</td><td>only if your CA issues certs to nobody else</td></tr>
+  <tr><td><code>verify-full</code></td><td>yes</td><td>yes</td><td>yes</td><td><strong>yes</strong>: use this</td></tr>
+</table>
+<p>* For backward compatibility, <code>require</code> behaves like <code>verify-ca</code> if a root CA file is present; the docs advise not to rely on that. Other stores have the same knobs: Redis (TLS since Redis 6) uses the <code>rediss://</code> scheme and a Go client with a <code>tls.Config</code> whose <code>RootCAs</code> holds your CA; Kafka clients use <code>security.protocol=SSL</code> or <code>SASL_SSL</code>, and hostname checking (<code>ssl.endpoint.identification.algorithm=https</code>) has been the default since Kafka 2.0 (KIP-294). Never set it to empty.</p>
+
+<p><strong>Rotating certificates.</strong> Internal certificates should be short-lived and renewed by a controller, never by a person. In Kubernetes, <strong>cert-manager</strong> (CNCF graduated, 2024) turns a <code>Certificate</code> resource into a Secret holding cert and key, from ACME, Vault or a private CA issuer, and renews it by default two-thirds through its lifetime (default duration 90 days). Applications must pick up the new files without a restart: in Go, load them in <code>tls.Config.GetCertificate</code> (server) or <code>GetClientCertificate</code> (client), and trust both old and new CA during a CA rotation.</p>
+
+<h2>Example</h2>
+<p>An mTLS service in Go, standard library only. Each workload's certificate carries its SPIFFE ID in a URI SAN, like an X.509-SVID:</p>
+<pre><code>// workloadCert issues a short-lived client certificate whose identity is a
+// SPIFFE ID in the URI SAN, the way a mesh or SPIRE would.
+func workloadCert(ca *issued, spiffeID string) tls.Certificate {
+	id, _ := url.Parse(spiffeID)
+	c := issue(&amp;x509.Certificate{
+		URIs:        []*url.URL{id},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca)
+	return tls.Certificate{Certificate: [][]byte{c.der}, PrivateKey: c.key}
+}</code></pre>
+<p>The server requires a client certificate from the mesh CA, then authorizes by the identity in it. Authentication (who) and authorization (may it?) stay separate steps:</p>
+<pre><code>// newServerTLS requires every client to present a certificate signed by meshCA.
+func newServerTLS(serverCert tls.Certificate, meshCA *x509.Certificate) *tls.Config {
+	pool := x509.NewCertPool()
+	pool.AddCert(meshCA)
+	return &amp;tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert, // no cert, no connection
+		ClientCAs:    pool,
+		MinVersion:   tls.VersionTLS13,
+	}
+}
+
+// authorize: authentication (mTLS) says WHO the caller is;
+// this allowlist decides WHAT it may do.
+func authorize(allowed map[string]bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// The handshake already verified the chain, so PeerCertificates[0] is trusted.
+		id := r.TLS.PeerCertificates[0].URIs[0].String()
+		if !allowed[id] {
+			http.Error(w, "forbidden: "+id, http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}</code></pre>
+<p>Five callers against the same <code>httptest</code> TLS server: no certificate, a certificate from a rogue CA (twice), the allowed workload, and a valid but unauthorized one. The output is pinned by <code>go test</code>:</p>
+<pre><code>func Example_mTLS() {
+	meshCA := newCA("mesh CA")
+	srv := httptest.NewUnstartedServer(authorize(map[string]bool{
+		"spiffe://example.test/ns/shop/sa/checkout": true,
+	}, charge))
+	srv.TLS = newServerTLS(serverCert(meshCA), meshCA.cert)
+	srv.Config.ErrorLog = discard // handshake failures are shown client-side
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(meshCA.cert)
+	call := func(name string, cfg *tls.Config) {
+		cfg.RootCAs = roots
+		c := &amp;http.Client{Transport: &amp;http.Transport{TLSClientConfig: cfg}}
+		resp, err := c.Post(srv.URL+"/charge", "text/plain", nil)
+		if err != nil {
+			var ue *url.Error
+			errors.As(err, &amp;ue) // drop "Post https://127.0.0.1:&lt;port&gt;/charge:"
+			fmt.Printf("%-16s error: %v&#92;n", name, ue.Err)
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Printf("%-16s %d %s&#92;n", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	rogueCA := newCA("rogue CA")
+	with := func(c tls.Certificate) *tls.Config { return &amp;tls.Config{Certificates: []tls.Certificate{c}} }
+	rogue := workloadCert(rogueCA, "spiffe://example.test/ns/shop/sa/checkout")
+
+	call("no cert", &amp;tls.Config{})
+	// Go's client only sends a cert issued by a CA the server asked for...
+	call("rogue cert", with(rogue))
+	// ...so force it, as an attacker would.
+	call("rogue, forced", &amp;tls.Config{
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &amp;rogue, nil },
+	})
+	call("checkout", with(workloadCert(meshCA, "spiffe://example.test/ns/shop/sa/checkout")))
+	call("reports", with(workloadCert(meshCA, "spiffe://example.test/ns/data/sa/reports")))
+	// Output:
+	// no cert          error: remote error: tls: certificate required
+	// rogue cert       error: remote error: tls: certificate required
+	// rogue, forced    error: remote error: tls: unknown certificate authority
+	// checkout         200 charged, caller=spiffe://example.test/ns/shop/sa/checkout
+	// reports          403 forbidden: spiffe://example.test/ns/data/sa/reports
+}</code></pre>
+<p>Two details worth knowing. In TLS 1.3 the client finishes its side of the handshake before the server checks the client certificate, so the rejection arrives as an alert on the first read (<code>remote error: tls: certificate required</code>), not from <code>Dial</code>. And Go's client silently withholds a certificate whose issuer is not in the server's list of acceptable CAs: misconfigured clients see "certificate required", not "unknown authority", which is a useful hint when debugging.</p>
+<p><strong>Postgres <code>sslmode</code>, for real.</strong> A Postgres 17 container with <code>ssl=on</code> and a certificate for <code>db.internal.test</code>, plus an impostor container that presents a certificate for the same name from a different CA. The client resolves <code>db.internal.test</code> to the impostor (as a poisoned DNS entry would):</p>
+<pre><code># Postgres 17 with ssl=on and a cert for db.internal.test, signed by "db CA".
+# An impostor on the same network has a cert for the same name from "rogue CA".
+# psql run in a container on a Docker network (laptop run; the docker wrapper omitted).
+$ psql "host=db.internal.test sslmode=disable"   # real db
+connected, ssl=false
+$ psql "host=db.internal.test sslmode=require"   # real db
+connected, ssl=true, TLSv1.3
+$ psql "host=db.internal.test sslmode=require"   # impostor (DNS points at it)
+connected, ssl=true, TLSv1.3
+$ psql "host=db.internal.test sslmode=verify-full sslrootcert=/ca.crt"   # impostor
+psql: error: connection to server at "db.internal.test" (172.22.0.3), port 5432 failed: SSL error: certificate verify failed
+$ psql "host=172.22.0.2 sslmode=verify-ca sslrootcert=/ca.crt"   # real db, by IP
+connected, ssl=true, TLSv1.3
+$ psql "host=172.22.0.2 sslmode=verify-full sslrootcert=/ca.crt"   # real db, by IP
+psql: error: connection to server at "172.22.0.2", port 5432 failed: server certificate for "db.internal.test" (and 1 other name) does not match host name "172.22.0.2"
+$ psql "host=db.internal.test sslmode=verify-full sslrootcert=/ca.crt"   # real db
+connected, ssl=true, TLSv1.3</code></pre>
+<p><code>require</code> happily encrypted to the impostor, and the client would then run its password authentication against it. Only <code>verify-full</code> refused. It also shows why you connect by the name in the certificate, not by IP.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> A company has 40 services on Kubernetes behind an LB that terminates TLS. An attacker gets code execution in a forgotten internal admin tool. In the plain-HTTP setup, it can sniff session tokens from the node's traffic and call the payments API directly, because payments trusts anything inside the cluster. After rollout of a mesh in <code>STRICT</code> mode with identity policies, the same foothold sees only ciphertext between other pods, and its calls to payments are refused because its identity is <code>.../sa/admin-tool</code>, not <code>.../sa/checkout</code>. The cost is a sidecar per pod (memory, a little latency per hop); measure it, it is usually small next to the database call.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Plaintext behind the load balancer.</strong> "The VPC is private" is the castle model. Re-encrypt to the backend and have the LB verify the backend certificate, or the second hop is only encryption to whoever answers.</li>
+  <li><strong><code>sslmode=require</code> (or the default <code>prefer</code>).</strong> Encrypted but unauthenticated, as the impostor run shows; <code>prefer</code> even falls back to plaintext. Use <code>verify-full</code> with the CA (managed databases publish their CA bundle), and connect by the certificate's hostname.</li>
+  <li><strong>Mesh mTLS left in permissive mode.</strong> Istio's default (<code>PeerAuthentication</code> unset) is effectively <code>PERMISSIVE</code>: plaintext is still accepted, which is meant for migration. Check that all traffic is mTLS in the mesh telemetry, then switch to <code>STRICT</code> and add authorization policies; mTLS with "allow all" only gives you encryption.</li>
+  <li><strong>Mixed content.</strong> An HTTPS page that loads a script or calls an API over <code>http://</code> undoes the page's TLS; browsers block active mixed content. Use HTTPS URLs everywhere and HSTS.</li>
+  <li><strong>Long-lived internal certificates and manual CAs.</strong> A 10-year internal cert copied into five services cannot be rotated in a day when its key leaks. Short lifetimes (hours to weeks), automated issuance, apps that reload certs, and a rehearsed CA rotation with an overlap window where both CAs are trusted.</li>
+  <li><strong>Trusting the network identity instead of the cert.</strong> IP allowlists and "requests from the sidecar port are trusted" break as soon as pods move or something else reaches that port. Authorize by the verified certificate identity.</li>
+</ul>
+<div class="callout warn"><strong>"TLS: yes" on a dashboard is not proof of safety.</strong> <code>require</code>, <code>InsecureSkipVerify</code>, a permissive mesh and an LB that skips backend verification all show as encrypted. The question for every hop is: who checks which certificate, against which CA, for which name?</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>A request crosses many hops, each its own TLS session; every proxy that terminates holds a key and sees plaintext. Encrypt and verify all of them, data stores included.</li>
+  <li>Prefer re-encryption at load balancers; use <code>sslmode=verify-full</code> (and the equivalent for Redis and Kafka) with the server's real hostname.</li>
+  <li>mTLS gives each workload a verifiable identity (SPIFFE ID in the SAN); authorize on that identity, and run the mesh in <code>STRICT</code> mode.</li>
+  <li>Certificates are machine-managed and short-lived: cert-manager or the mesh issues and rotates, apps reload without restarts, HSTS keeps browsers on HTTPS.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#tls">TLS</a> · <a href="#iam">IAM</a> · <a href="#load-balancing">Load Balancing</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#encryption-at-rest">Encryption at Rest</a></p>
+`;
+
