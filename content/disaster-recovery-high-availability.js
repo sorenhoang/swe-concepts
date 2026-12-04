@@ -578,3 +578,212 @@ swe-dr-b-pg2: in_recovery=f rows=103</code></pre>
 <p><strong>Related:</strong> <a href="#replication">Replication</a> · <a href="#leader-election">Leader Election</a> · <a href="#network-partitions">Network Partitions</a> · <a href="#health-checks">Health Checks</a> · <a href="#disaster-recovery">Disaster Recovery</a> · <a href="#multi-region-deployment">Multi-Region Deployment</a></p>
 `;
 
+CONTENT["disaster-recovery"] = `
+<p class="tldr"><strong>TL;DR</strong>: Disaster recovery (DR) is how you bring a service back after losing much more than a server: a whole data center or region, a cloud account, or the data itself. You pick two targets per service, <strong>RPO</strong> (how much recent data you may lose) and <strong>RTO</strong> (how long you may be down), choose the cheapest strategy that meets them, and prove it with drills. A DR plan nobody has run is like a fire escape nobody has opened: you find out it is painted shut during the fire.</p>
+
+<h2>The problem it solves</h2>
+<p>High availability handles the failures you expect every week: a crashed instance, a lost disk, one zone down. <a href="#failover">Failover</a>, <a href="#replication">replication</a> and <a href="#health-checks">health checks</a> make those invisible. DR is for the rare events those mechanisms can't absorb: a region-wide outage, a compromised account whose attacker deletes everything, ransomware, or a bad migration that corrupted data and replicated it everywhere. These are rare, so teams skip them. When one hits without a plan, recovery is improvised by tired people in the middle of the night, and it takes days instead of hours.</p>
+
+<h2>How it works</h2>
+<p><strong>RPO and RTO.</strong> The <em>recovery point objective</em> is the maximum acceptable data loss, measured as time before the disaster: an RPO of 15 minutes means you may lose at most the last 15 minutes of writes. The <em>recovery time objective</em> is the maximum acceptable time from the disruption until the service works again. Both are business decisions: ask "what does an hour of downtime cost us?" and "can we re-create the lost data?" Then they become engineering constraints.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Timeline: the last recovery point, then the disaster. The span between them is the RPO, the writes that are lost. After the disaster come detect, decide, restore and rebuild, verify, and switch; the span from the disaster to service back is the RTO.">
+  <defs><marker id="arr-dr-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M20 150 H770"/>
+  <path class="line ok" d="M100 80 V160"/>
+  <text x="100" y="178" text-anchor="middle" class="small">last recovery point</text>
+  <text x="100" y="193" text-anchor="middle" class="small">(backup or replica)</text>
+  <path class="line bad" d="M340 60 V160"/>
+  <text x="340" y="178" text-anchor="middle" class="title">disaster</text>
+  <path class="line bad dashed" d="M100 74 H338"/>
+  <path class="line bad" d="M100 66 V82"/>
+  <text x="220" y="60" text-anchor="middle" class="small">RPO: writes in this window are lost</text>
+  <rect class="box" x="340" y="110" width="70" height="34" rx="4"/>
+  <text x="375" y="131" text-anchor="middle">detect</text>
+  <rect class="box" x="410" y="110" width="70" height="34" rx="4"/>
+  <text x="445" y="131" text-anchor="middle">decide</text>
+  <rect class="box accent" x="480" y="110" width="140" height="34" rx="4"/>
+  <text x="550" y="131" text-anchor="middle">restore + rebuild</text>
+  <rect class="box" x="620" y="110" width="70" height="34" rx="4"/>
+  <text x="655" y="131" text-anchor="middle">verify</text>
+  <rect class="box" x="690" y="110" width="70" height="34" rx="4"/>
+  <text x="725" y="131" text-anchor="middle">switch</text>
+  <text x="550" y="100" text-anchor="middle" class="small">who notices? who may declare it?</text>
+  <path class="line ok" d="M760 80 V160"/>
+  <text x="760" y="178" text-anchor="end" class="small">service back</text>
+  <path class="line accent dashed" d="M342 214 H758"/>
+  <path class="line accent" d="M342 206 V222"/>
+  <path class="line accent" d="M758 206 V222"/>
+  <text x="550" y="240" text-anchor="middle" class="small">RTO: time until users are served again, detection and decision included</text>
+  <text x="390" y="272" text-anchor="middle" class="small">RPO is set by how often data leaves the site: backup interval, archive timeout, replication lag.</text>
+  <text x="390" y="290" text-anchor="middle" class="small">RTO is set by how much must be rebuilt, how automated it is, and how fast people respond.</text>
+</svg>
+<figcaption>RPO looks backwards from the disaster, RTO looks forwards. Both are targets you choose per service, then prove in drills.</figcaption>
+</figure>
+
+<p><strong>Four strategies.</strong> The AWS whitepaper <em>Disaster Recovery of Workloads on AWS</em> and the Well-Architected Reliability pillar describe four patterns. They apply to any cloud or data center. They are ordered by rising cost and falling RPO and RTO:</p>
+<table>
+  <tr><th>Strategy</th><th>What runs in the recovery site</th><th>RPO / RTO (AWS ranges)</th><th>Standing cost</th><th>On disaster you must…</th></tr>
+  <tr><td><strong>Backup &amp; restore</strong></td><td>nothing; only <a href="#backups">backups</a> copied there, plus infrastructure as code</td><td>hours / up to a day</td><td>lowest: storage only</td><td>build all infrastructure, restore data, deploy, switch traffic</td></tr>
+  <tr><td><strong>Pilot light</strong></td><td>data stores, replicated live; app servers defined but switched off</td><td>minutes / tens of minutes</td><td>low: databases only</td><td>start and scale compute, promote the database, switch traffic</td></tr>
+  <tr><td><strong>Warm standby</strong></td><td>a scaled-down but working copy of everything</td><td>seconds / minutes</td><td>medium</td><td>scale up, promote the database, switch traffic</td></tr>
+  <tr><td><strong>Multi-site active/active</strong></td><td>full production in every site, all serving users (see <a href="#multi-region-deployment">multi-region</a>)</td><td>near zero / near zero</td><td>highest: 2× or more, plus complexity</td><td>route users away from the failed site; nothing to "fail over"</td></tr>
+</table>
+<p>Two rules from the same AWS guidance are worth memorizing. First, <strong>replication is not enough</strong>: it copies corruption and deletion as faithfully as good data, so every strategy also needs point-in-time backups. Second, <strong>recover using the data plane, not the control plane</strong>. During a regional event, the APIs that create and change resources (launch instances, edit DNS records, scale groups) are often the first to break. Resources that already exist and only need to serve traffic usually keep working.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Chart: standing cost on the vertical axis, recovery time on the horizontal axis. Active/active costs most and recovers in seconds; warm standby recovers in minutes; pilot light in tens of minutes; backup and restore costs least and takes hours to a day. A vertical RTO target line and a horizontal budget line leave only pilot light inside both.">
+  <defs><marker id="arr-dr-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M90 250 V22" marker-end="url(#arr-dr-2)"/>
+  <path class="line" d="M90 250 H758" marker-end="url(#arr-dr-2)"/>
+  <text x="100" y="24" text-anchor="start" class="small">standing cost (always-on resources, operations)</text>
+  <path class="line" d="M175 250 V256"/>
+  <text x="175" y="270" text-anchor="middle" class="small">seconds</text>
+  <path class="line" d="M315 250 V256"/>
+  <text x="315" y="270" text-anchor="middle" class="small">minutes</text>
+  <path class="line" d="M455 250 V256"/>
+  <text x="455" y="270" text-anchor="middle" class="small">tens of minutes</text>
+  <path class="line" d="M660 250 V256"/>
+  <text x="660" y="270" text-anchor="middle" class="small">hours to a day</text>
+  <text x="424" y="292" text-anchor="middle" class="title">recovery time (RTO)</text>
+  <path class="line dashed" d="M175 55 L315 110 L455 175 L660 220"/>
+  <rect class="box muted" x="110" y="35" width="130" height="40" rx="8"/>
+  <text x="175" y="51" text-anchor="middle">active/active</text>
+  <text x="175" y="67" text-anchor="middle" class="small">RPO, RTO near 0</text>
+  <rect class="box muted" x="250" y="90" width="130" height="40" rx="8"/>
+  <text x="315" y="106" text-anchor="middle">warm standby</text>
+  <text x="315" y="122" text-anchor="middle" class="small">RPO s, RTO min</text>
+  <rect class="box ok" x="385" y="155" width="140" height="40" rx="8"/>
+  <text x="455" y="171" text-anchor="middle">pilot light</text>
+  <text x="455" y="187" text-anchor="middle" class="small">RPO min, RTO 10s min</text>
+  <rect class="box muted" x="590" y="200" width="140" height="40" rx="8"/>
+  <text x="660" y="216" text-anchor="middle">backup &amp; restore</text>
+  <text x="660" y="232" text-anchor="middle" class="small">RPO h, RTO up to 1 day</text>
+  <path class="line bad dashed" d="M545 40 V246"/>
+  <text x="551" y="52" text-anchor="start" class="small">your RTO target</text>
+  <path class="line bad dashed" d="M92 145 H750"/>
+  <text x="745" y="138" text-anchor="end" class="small">your budget</text>
+  <text x="660" y="172" text-anchor="middle" class="small">fits both: pilot light</text>
+</svg>
+<figcaption>Illustrative shape, not measured. The RPO and RTO ranges are the ones AWS gives in Well-Architected REL13-BP02. Pick the cheapest strategy that meets the target, not the fanciest.</figcaption>
+</figure>
+
+<h3>DR is more than data</h3>
+<p>Restoring the database is often the easy part. The recovery site also needs everything the service needs to start, and none of it may depend on the failed site:</p>
+<table>
+  <tr><th>Dependency</th><th>How it bites</th><th>What to have ready</th></tr>
+  <tr><td><strong>Infrastructure</strong></td><td>a hand-built network nobody can reproduce</td><td>everything in <a href="#terraform">Terraform</a> or similar, applied to the DR region on a schedule</td></tr>
+  <tr><td><strong>Container images, artifacts</strong></td><td>the only registry lives in the failed region</td><td>images replicated to the recovery region, pinned by digest</td></tr>
+  <tr><td><strong>Secrets and keys</strong></td><td>backups are encrypted with a key that lived in the lost account</td><td>keys and secrets replicated, with access tested in drills (<a href="#secrets-management">secrets management</a>)</td></tr>
+  <tr><td><strong>Identity and access</strong></td><td>SSO, or the single auth service, is down too; no one can log in to fix things</td><td>break-glass accounts, stored offline and tested (<a href="#iam">IAM</a>)</td></tr>
+  <tr><td><strong>DNS and routing</strong></td><td>clients cache old answers; changing records needs a control-plane API</td><td>short TTLs set beforehand, failover records or health-checked routing (<a href="#dns">DNS</a>)</td></tr>
+  <tr><td><strong>CI/CD</strong></td><td>you can't ship the fix because the pipeline ran in the lost region</td><td>a pipeline that can deploy to the recovery site on its own (<a href="#ci-cd">CI/CD</a>)</td></tr>
+  <tr><td><strong>Observability</strong></td><td>dashboards and alerts went down with the region</td><td>monitoring hosted outside the site it watches</td></tr>
+  <tr><td><strong>People and runbooks</strong></td><td>the runbook is in a wiki in the failed region; the only expert is on a plane</td><td>runbooks stored outside, a named incident lead, an on-call rotation (<a href="#on-call">on-call</a>)</td></tr>
+</table>
+
+<h3>Plans, runbooks and drills</h3>
+<p>A DR plan says, per service: the RPO and RTO, the strategy, who may declare a disaster, and how to fail back. The <strong>runbook</strong> is the step-by-step version: commands, expected output, who to call, and how to tell that each step worked. Prefer a script with checkpoints over prose, and make "declare a disaster" a human decision with automated steps after it. Automatic failover on a false alarm also costs data and downtime.</p>
+<p>Drills come in increasing order of realism:</p>
+<ul>
+  <li><strong>Tabletop:</strong> walk through a scenario on paper. It costs an hour and finds missing owners and missing access.</li>
+  <li><strong>Component drill:</strong> restore one database into the recovery account, on a schedule, and time it (the example below).</li>
+  <li><strong>Game day:</strong> fail a whole service over to the recovery site, serve real traffic from it, then fail back. Use <a href="#chaos-engineering">chaos engineering</a> tools to inject the failure.</li>
+</ul>
+<p>Every drill ends with measured RPO and RTO and a list of what broke, handled like a <a href="#postmortems">postmortem</a>. Failback (returning to the primary site) is part of the drill: the recovery site now holds the newest data, so the old primary has to be re-synced from it first.</p>
+
+<h3>Real regional outages</h3>
+<ul>
+  <li><strong>AWS us-east-1, 7 December 2021.</strong> An automated scaling activity triggered a surge of connections that congested the devices between AWS's internal network and its main network (from 7:30 AM PST; network devices fully recovered at 2:22 PM PST). Running EC2 instances kept working, but the EC2 APIs and new launches were impaired, Route 53 <em>APIs</em> were impaired while existing DNS records still resolved, and AWS's own monitoring and Service Health Dashboard updates were affected. A DR plan that needed to launch instances or edit DNS in that region would have stalled. A plan that ran on existing resources would have worked.</li>
+  <li><strong>AWS us-east-1, 19–20 October 2025.</strong> A latent race condition in DynamoDB's automated DNS management left the regional endpoint <code>dynamodb.us-east-1.amazonaws.com</code> with an empty DNS record (from 11:48 PM PDT; DNS restored by 2:25 AM). EC2's instance-management system depends on DynamoDB, fell behind and could not recover quickly, so instance launches failed or lacked network connectivity for hours. AWS declared the event over at 2:20 PM PDT. The data store came back in under three hours; the services that depended on it took another twelve.</li>
+</ul>
+<p>Both lessons point the same way: know your hidden dependencies (control planes, a "global" service that really lives in one region), and have recovery capacity that already exists rather than capacity you must create during the outage.</p>
+
+<h2>Example</h2>
+<p>A DR drill is a test with a stopwatch. This Go harness runs a <em>backup &amp; restore</em> drill against local Docker. Setup: a production Postgres with 50,000 orders, a <code>pg_dump</code> backup with a manifest, then live writes every 20 ms. Then it destroys production (container and volume) and times each recovery step until the app can read and write again. The manifest is what makes the drill measurable:</p>
+<pre><code>// Manifest is written next to every backup. Without taken_at you cannot state
+// your RPO; without the fingerprint you cannot prove the restore is complete.
+type Manifest struct {
+	TakenAt time.Time &#96;json:"taken_at"&#96;
+	Rows    int64     &#96;json:"rows"&#96;
+	MD5     string    &#96;json:"md5"&#96;
+}</code></pre>
+<pre><code>// ---- setup (not timed): production DB, a backup with a manifest, live writes ----
+// … then the disaster:
+must(docker(ctx, nil, "rm", "-f", "-v", "swe-dr-a-prod"))
+disaster := time.Now()
+
+// ---- the drill: every step timed ----
+var restored *pgx.Conn
+cfg := filepath.Join(dir, "app.json")
+steps := []struct {
+	name string
+	run  func() error
+}{
+	{"provision new DB", …},   // docker run + poll until it accepts TCP connections
+	{"restore dump", …},       // pg_restore of the newest backup
+	{"verify vs manifest", func() error {
+		rows, sum, err := fingerprint(ctx, restored)
+		if err != nil {
+			return err
+		}
+		if rows != man.Rows || sum != man.MD5 {
+			return fmt.Errorf("restore mismatch: %d rows, want %d", rows, man.Rows)
+		}
+		return nil
+	}},
+	{"switch app config", func() error {
+		if err := writeConfig(cfg, dsn(55442)); err != nil {
+			return err
+		}
+		return smokeTest(ctx, cfg) // the app's own path: read config, read, write
+	}},
+}
+
+for _, s := range steps {
+	t0 := time.Now()
+	if err := s.run(); err != nil {
+		log.Fatalf("drill FAILED at %q: %v", s.name, err) // a failed drill is a finding, not a flake
+	}
+	d := time.Since(t0)
+	fmt.Printf("  %-20s %6.2fs&#92;n", s.name, d.Seconds())
+}
+rto := time.Since(disaster)
+fmt.Printf("&#92;nRTO measured: %.1fs (from disaster to app serving)&#92;n", rto.Seconds())
+fmt.Printf("RPO measured: %.1fs (disaster - backup taken_at)&#92;n", disaster.Sub(man.TakenAt).Seconds())
+fmt.Printf("data lost:    %d orders written after the backup&#92;n", written.Load())</code></pre>
+<pre><code>$ go run .        (laptop run, Docker Desktop)
+backup taken at 10:52:09Z: 50000 rows
+disaster at 10:52:17Z: production destroyed
+
+  provision new DB       0.95s
+  restore dump           0.10s
+  verify vs manifest     0.01s
+  switch app config      0.01s
+
+RTO measured: 1.1s (from disaster to app serving)
+RPO measured: 8.3s (disaster - backup taken_at)
+data lost:    361 orders written after the backup</code></pre>
+<p>The measured RTO here is about one second, because the dataset is tiny, the image is cached, and "disaster declared" is instant. The useful part is the shape. The run gives one number per step, a verified restore, and an honest RPO: 8.3 s since the backup, or 361 orders that are gone. In production, restore time grows with data size. It is easy to measure in a drill and very hard to guess. Add the time to notice and decide, which a harness can't measure but a game day can.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> A payments team writes "RPO 15 min, RTO 1 h" in its DR plan while running nightly <code>pg_dump</code> backups of an 800 GB database. Their first drill: the newest dump is up to 24 hours old, so the real RPO is 24 h. The restore takes about 6 hours, mostly index rebuilds, and the decryption key sits in the production account, so the restore fails outright in the DR account. The fixes: a WAL archive with PITR (RPO now set by <code>archive_timeout</code>, 60 s); a pilot-light replica in the recovery region (promotion in minutes instead of a 6-hour restore); keys replicated to the recovery account. The next drill measures RPO under 1 min and RTO of 25 min, including 10 minutes to page someone and decide.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>A DR plan that has never been exercised.</strong> Every untested step is a guess: expired credentials, a missing quota in the DR region, a runbook for last year's architecture. Drill at least yearly per tier, more often for tier-1 services, and after big architecture changes.</li>
+  <li><strong>Dependencies in the failed region.</strong> The recovery path calls a control plane, an auth service, a registry or a secrets store that lives in the region you lost. Map dependencies, and test with the primary region blocked, not just "also available".</li>
+  <li><strong>An RTO that assumes people are awake.</strong> Detection, paging, getting on a laptop, finding access and deciding often take longer than the technical recovery. Measure them in game days, at 3 AM-style hours if you can.</li>
+  <li><strong>Backups without the keys or config to use them.</strong> Encrypted backups with the key in the lost account, a dump without the roles and extensions it needs, or images only in the dead registry.</li>
+  <li><strong>Choosing a strategy stricter than the business needs.</strong> Active/active for an internal reporting tool doubles cost and complexity for nothing. Tier services and give each tier its own target.</li>
+  <li><strong>Forgetting failback.</strong> After the event, the recovery site holds the newest data. Failing back without re-syncing the old primary loses whatever was written during the outage.</li>
+</ul>
+<div class="callout warn"><strong>Your RTO is what your last drill measured,</strong> not what the plan says. If you have never measured it, you don't know it.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>RPO = how much data you can lose (set by how often data leaves the site); RTO = how long you can be down (set by what must be rebuilt, and by people).</li>
+  <li>Backup &amp; restore, pilot light, warm standby, active/active: pick the cheapest that meets each tier's targets, and keep point-in-time backups in every case.</li>
+  <li>DR covers infrastructure, images, keys, identity, DNS, CI/CD, monitoring and people, none of which may depend on the failed site; recover through the data plane.</li>
+  <li>Drill with a stopwatch: a harness that reports per-step times, a verified restore, and the real RPO (here 8.3 s and 361 lost orders).</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#backups">Backups</a> · <a href="#failover">Failover</a> · <a href="#multi-region-deployment">Multi-Region Deployment</a> · <a href="#chaos-engineering">Chaos Engineering</a> · <a href="#slos">SLOs</a> · <a href="#real-world-dr-playbook">Real-World DR Playbook</a></p>
+`;
