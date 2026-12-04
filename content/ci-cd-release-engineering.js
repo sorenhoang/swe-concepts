@@ -2016,3 +2016,296 @@ total: v1=850 v2=634     (no errors)</code></pre>
 
 <p><strong>Related:</strong> <a href="#rolling-deployments">Rolling Deployments</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#database-migrations">Database Migrations</a> · <a href="#load-balancing">Load Balancing</a> · <a href="#feature-flags">Feature Flags</a></p>
 `;
+CONTENT["canary-releases"] = `
+<p class="tldr"><strong>TL;DR</strong>: A canary release sends a small share of real traffic (say 1–5%) to the new version, compares it with the old version running <em>at the same time</em>, and only then widens the share in steps up to 100%. If the canary looks worse, traffic goes back to the old version in seconds. Like the canary in a coal mine, a few users meet the danger first, so the rest of the users never do.</p>
+
+<h2>The problem it solves</h2>
+<p>Tests and staging catch a lot, but real traffic has data, clients and load no test suite has: a query plan that is slow on the real table, a client that sends a field you forgot, a leak that needs an hour of traffic. Ship to everyone and every user hits that bug at once.</p>
+<p>A canary limits the <strong>blast radius</strong> to the share you chose and the <strong>time</strong> a bad release runs, and it turns "is this release OK?" into a measurement.</p>
+<p>A <a href="#rolling-deployments">rolling update</a> moves on as soon as pods pass readiness, and <a href="#blue-green-deployment">blue-green</a> switches 100% at once. A canary deliberately holds at a small share and <em>waits for evidence</em>.</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 360" role="img" aria-label="Users send requests with a user id to a router. The router hashes release and user id, and sends 95 percent of users to the stable v1 pool and 5 percent to the canary v2 pool. Both pools report metrics per version to an analyser that compares the canary with the baseline: errors, latency percentiles and saturation. The analyser's verdict goes to a controller. On pass the controller sets the next weight on the router; on fail it sets the weight to 0.">
+  <defs><marker id="arr-can-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="140" width="120" height="60" rx="8"/><text x="80" y="166" text-anchor="middle" class="title">users</text><text x="80" y="184" text-anchor="middle" class="small">X-User: id</text>
+  <path class="line" d="M140 170 H188" marker-end="url(#arr-can-1)"/>
+  <rect class="box accent" x="190" y="116" width="170" height="108" rx="8"/><text x="275" y="142" text-anchor="middle" class="title">router</text><text x="275" y="164" text-anchor="middle" class="small">hash(release + user)</text><text x="275" y="180" text-anchor="middle" class="small">% 100 &lt; weight ?</text><text x="275" y="204" text-anchor="middle" class="small">weight = 5</text>
+  <rect class="box" x="440" y="36" width="170" height="70" rx="8"/><text x="525" y="64" text-anchor="middle" class="title">stable v1</text><text x="525" y="84" text-anchor="middle" class="small">95% of users (baseline)</text>
+  <rect class="box accent" x="440" y="232" width="170" height="70" rx="8"/><text x="525" y="260" text-anchor="middle" class="title">canary v2</text><text x="525" y="280" text-anchor="middle" class="small">5% of users</text>
+  <path class="line" d="M360 140 L438 80" marker-end="url(#arr-can-1)"/><text x="384" y="96" text-anchor="middle" class="small">no</text>
+  <path class="line accent" d="M360 200 L438 262" marker-end="url(#arr-can-1)"/><text x="384" y="250" text-anchor="middle" class="small">yes</text>
+  <rect class="box" x="640" y="116" width="128" height="108" rx="8"/><text x="704" y="142" text-anchor="middle" class="title">analyser</text><text x="704" y="164" text-anchor="middle" class="small">canary vs baseline</text><text x="704" y="180" text-anchor="middle" class="small">errors, p99,</text><text x="704" y="196" text-anchor="middle" class="small">saturation</text>
+  <path class="line dashed" d="M610 80 L690 114" marker-end="url(#arr-can-1)"/>
+  <path class="line dashed" d="M610 262 L690 226" marker-end="url(#arr-can-1)"/>
+  <text x="694" y="66" text-anchor="middle" class="small">metrics by version</text>
+  <rect class="box" x="190" y="262" width="170" height="52" rx="8"/><text x="275" y="284" text-anchor="middle" class="title">controller</text><text x="275" y="302" text-anchor="middle" class="small">step plan + verdicts</text>
+  <path class="line" d="M704 224 V336 H275 V316" marker-end="url(#arr-can-1)"/>
+  <text x="490" y="330" text-anchor="middle" class="small">verdict: pass / fail / need more data</text>
+  <path class="line accent" d="M275 262 V226" marker-end="url(#arr-can-1)"/>
+  <text x="170" y="248" text-anchor="end" class="small">set weight:</text>
+  <text x="170" y="264" text-anchor="end" class="small">next step or 0</text>
+</svg>
+<figcaption>Router, analyser and controller form a loop. Nothing in it is specific to Kubernetes: a load balancer, a mesh or your own Go proxy can play the router.</figcaption>
+</figure>
+<ol>
+  <li><strong>Two versions side by side</strong>, sharing the same database, queues and caches, so both must be compatible with them (<a href="#database-migrations">database migrations</a>).</li>
+  <li><strong>A traffic split</strong> you can change in seconds (below).</li>
+  <li><strong>An analysis</strong> against a <strong>baseline</strong>: the old version over the same minutes, with the same traffic mix and downstream health. "Last week" mixes the release's effect with everything else that changed.</li>
+  <li><strong>A step plan and an automatic decision</strong>: pass → next weight, fail → weight 0, too little data → wait.</li>
+</ol>
+
+<h3>Splitting the traffic</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 224" role="img" aria-label="Three ways to split traffic. One: replica ratio, a Service spreads connections over 9 v1 pods and 1 v2 pod, so the canary gets about 10 percent and the step size is limited by the replica count. Two: weighted routing, a load balancer, mesh or Gateway API route sends 95 percent to the v1 Service and 5 percent to v2, independent of replica counts. Three: header or cohort routing, a rule sends staff or requests with a canary header to v2 and everyone else to v1.">
+  <defs><marker id="arr-can-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="130" y="22" text-anchor="middle" class="title">1. replica ratio</text>
+  <rect class="box" x="75" y="36" width="110" height="36" rx="8"/><text x="130" y="59" text-anchor="middle">Service</text>
+  <rect class="box" x="18" y="122" width="130" height="44" rx="8"/><text x="83" y="149" text-anchor="middle">v1 × 9 pods</text>
+  <rect class="box accent" x="158" y="122" width="84" height="44" rx="8"/><text x="200" y="149" text-anchor="middle">v2 × 1</text>
+  <path class="line" d="M120 72 L83 120" marker-end="url(#arr-can-3)"/>
+  <path class="line accent" d="M140 72 L200 120" marker-end="url(#arr-can-3)"/>
+  <text x="77" y="104" text-anchor="end" class="small">~90%</text>
+  <text x="206" y="104" class="small">~10%</text>
+  <text x="130" y="192" text-anchor="middle" class="small">10% = 1 of 10 pods, random</text>
+  <text x="130" y="208" text-anchor="middle" class="small">step size limited by replicas</text>
+  <text x="390" y="22" text-anchor="middle" class="title">2. weighted route</text>
+  <rect class="box" x="315" y="36" width="150" height="36" rx="8"/><text x="390" y="59" text-anchor="middle">LB / mesh / route</text>
+  <rect class="box" x="278" y="122" width="104" height="44" rx="8"/><text x="330" y="149" text-anchor="middle">v1 Service</text>
+  <rect class="box accent" x="398" y="122" width="104" height="44" rx="8"/><text x="450" y="149" text-anchor="middle">v2 Service</text>
+  <path class="line" d="M380 72 L330 120" marker-end="url(#arr-can-3)"/>
+  <path class="line accent" d="M400 72 L450 120" marker-end="url(#arr-can-3)"/>
+  <text x="324" y="104" text-anchor="end" class="small">weight 95</text>
+  <text x="456" y="104" class="small">weight 5</text>
+  <text x="390" y="192" text-anchor="middle" class="small">any %, any replica count</text>
+  <text x="390" y="208" text-anchor="middle" class="small">Gateway API, Istio, ALB, NGINX</text>
+  <text x="650" y="22" text-anchor="middle" class="title">3. header / cohort</text>
+  <rect class="box" x="590" y="36" width="120" height="36" rx="8"/><text x="650" y="59" text-anchor="middle">routing rule</text>
+  <rect class="box" x="538" y="122" width="104" height="44" rx="8"/><text x="590" y="149" text-anchor="middle">everyone else</text>
+  <rect class="box accent" x="658" y="122" width="104" height="44" rx="8"/><text x="710" y="149" text-anchor="middle">staff, beta</text>
+  <path class="line" d="M640 72 L590 120" marker-end="url(#arr-can-3)"/>
+  <path class="line accent" d="M660 72 L710 120" marker-end="url(#arr-can-3)"/>
+  <text x="584" y="104" text-anchor="end" class="small">default</text>
+  <text x="716" y="104" class="small">header</text>
+  <text x="650" y="192" text-anchor="middle" class="small">chosen users, not random</text>
+  <text x="650" y="208" text-anchor="middle" class="small">good first step, biased sample</text>
+  <path class="line dashed" d="M262 14 V214" style="stroke: var(--line)"/>
+  <path class="line dashed" d="M522 14 V214" style="stroke: var(--line)"/>
+</svg>
+<figcaption>Replica ratio is free but coarse. Weights decouple traffic share from pod count. Cohorts are not random, so they test "does it work for staff", not "is it as good as v1".</figcaption>
+</figure>
+<ul>
+  <li><strong>Replica ratio.</strong> Two Deployments share a label behind one Service: 9 pods of v1 and 1 of v2 give the canary about 10% of connections. No extra software, but 1% needs 100 pods, and long-lived keep-alive or gRPC connections make the split lumpy. Argo Rollouts falls back to this without a traffic router (10% on 10 replicas = 1 canary pod, 9 stable).</li>
+  <li><strong>Weighted routing.</strong> The router owns the split. In the Kubernetes Gateway API, <code>backendRefs</code> in an <code>HTTPRoute</code> rule take a <code>weight</code>; the docs call it "a proportional split of traffic (rather than percentage)": weights 90 and 10 send 90% / 10%, and a missing weight defaults to 1. Meshes and cloud load balancers work the same way.</li>
+  <li><strong>Header or cohort.</strong> Route staff or beta users by header, cookie or attribute. A good first look, but a biased sample.</li>
+</ul>
+<p>Whichever you use, make the split <strong>sticky per user</strong>: hash a stable id, as the example does, so a user doesn't bounce between versions on every request (two UIs, two cache formats). Salt the hash with the release id, or the same 1% of users becomes the test group for every release.</p>
+
+<h3>The analysis</h3>
+<p>Pick a few metrics the change could break: <strong>error rate</strong>, <strong>latency percentiles</strong> (<a href="#p99-latency">p99</a>, not averages) and <strong>saturation</strong> (memory, goroutines, pool usage: leaks show here first). Google's SRE Workbook chapter on canarying advises "perhaps no more than a dozen" and warns that CPU can make the process noisy.</p>
+<p>Why per version? The Workbook's example: a canary with a 20% error rate on 5% of traffic shows up as a <strong>1% error rate for the whole service</strong>, which "might be indistinguishable from other sources of errors". So <a href="#metrics">metrics</a> need a <code>version</code> label. Keep absolute limits from your <a href="#slos">SLOs</a> too: if both versions fail because a shared dependency is down, "canary = baseline" is no reason to promote, and the canary's errors still spend <a href="#error-budgets">error budget</a>.</p>
+<p><strong>The statistics problem.</strong> At 1% of a small service the canary may see a few dozen requests per interval. One unlucky error in 50 is 2%, "four times the baseline", and pure noise; a real 4% error rate can show as 0 errors in 20 requests. A judge needs a <strong>minimum sample</strong> before it passes and a <strong>significance test</strong> before it fails. The example uses a two-proportion z-test. Kayenta, the canary judge that Netflix and Google released for Spinnaker in 2018, classifies each metric with a Mann-Whitney U test, a test that makes no assumption about the distribution's shape.</p>
+
+<h3>Tools</h3>
+<ul>
+  <li><strong>Argo Rollouts</strong> (CNCF Argo project): a <code>Rollout</code> replaces the Deployment, with canary steps such as <code>setWeight: 5</code> and <code>pause: {duration: 10m}</code> (no duration = wait for <code>kubectl argo rollouts promote</code>). A failed <code>AnalysisTemplate</code> (e.g. a Prometheus query) aborts the rollout.</li>
+  <li><strong>Flagger</strong>: "a Cloud Native Computing Foundation graduated project and part of Flux family". It watches a normal Deployment, creates the canary, and shifts weight while metric checks pass, via the Gateway API, Istio, Linkerd, NGINX and others.</li>
+  <li><strong>Spinnaker + Kayenta</strong>: a canary stage in Spinnaker pipelines with statistical judgement (multi-cloud, VMs as well as Kubernetes).</li>
+</ul>
+
+<h3>The step plan</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="A hypothetical step plan over 45 minutes. The canary weight rises as a staircase: 1 percent for the first 10 minutes to catch crashes, 5 percent until minute 20 for the first real statistics, 25 percent until minute 30 to check p99 and saturation, 50 percent until minute 40 as a last check, then 100 percent. A red dashed branch shows a failed check at minute 14 during the 5 percent step, dropping the weight to 0.">
+  <defs><marker id="arr-can-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M80 250 H740"/>
+  <path class="line" d="M80 250 V30"/>
+  <path class="line" d="M75 250 H80"/><text x="70" y="254" text-anchor="end" class="small">0%</text>
+  <path class="line" d="M75 197.5 H80"/><text x="70" y="201" text-anchor="end" class="small">25%</text>
+  <path class="line" d="M75 145 H80"/><text x="70" y="149" text-anchor="end" class="small">50%</text>
+  <path class="line" d="M75 40 H80"/><text x="70" y="44" text-anchor="end" class="small">100%</text>
+  <path class="line" d="M80 250 V255"/><text x="80" y="268" text-anchor="middle" class="small">0</text>
+  <path class="line" d="M230 250 V255"/><text x="230" y="268" text-anchor="middle" class="small">10</text>
+  <path class="line" d="M380 250 V255"/><text x="380" y="268" text-anchor="middle" class="small">20</text>
+  <path class="line" d="M530 250 V255"/><text x="530" y="268" text-anchor="middle" class="small">30</text>
+  <path class="line" d="M680 250 V255"/><text x="680" y="268" text-anchor="middle" class="small">40 min</text>
+  <path class="line dashed" d="M230 40 V250" style="stroke: var(--line)"/>
+  <path class="line dashed" d="M380 40 V250" style="stroke: var(--line)"/>
+  <path class="line dashed" d="M530 40 V250" style="stroke: var(--line)"/>
+  <path class="line dashed" d="M680 40 V250" style="stroke: var(--line)"/>
+  <path class="line ok" d="M80 248 H230 V240 H380 V197.5 H530 V145 H680 V40 H740"/>
+  <path class="line bad" d="M290 240 V249" marker-end="url(#arr-can-2)"/>
+  <ellipse class="box bad" cx="290" cy="240" rx="5" ry="5"/>
+  <text x="155" y="232" text-anchor="middle" class="small">1%: crashes, 5xx</text>
+  <text x="305" y="226" text-anchor="middle" class="small">5%: first real stats</text>
+  <text x="455" y="183" text-anchor="middle" class="small">25%: p99, saturation</text>
+  <text x="605" y="131" text-anchor="middle" class="small">50%: last check</text>
+  <text x="710" y="30" text-anchor="middle" class="small">100%</text>
+  <text x="155" y="70" text-anchor="middle" class="small">each gate:</text>
+  <text x="155" y="86" text-anchor="middle" class="small">pass → next weight</text>
+  <text x="155" y="102" text-anchor="middle" class="small">fail → 0% in seconds</text>
+  <text x="155" y="118" text-anchor="middle" class="small">too little data → wait</text>
+  <text x="430" y="290" text-anchor="middle" class="small">red dot: a gate fails at minute 14 (5% step); the weight goes back to 0 in seconds</text>
+</svg>
+<figcaption>A hypothetical plan. Each step is a gate (dashed lines). Early steps are small and short, to catch obvious breakage cheaply; later steps exist for problems that need volume or time.</figcaption>
+</figure>
+<p>The first step only needs to catch crashes, so it can be tiny. Later steps must last long enough for a meaningful sample <em>and</em> for slow problems (a leak, a nightly batch). The Workbook adds: run one canary at a time, and fit its length to your release pace.</p>
+
+<table>
+  <tr><th></th><th>Canary release</th><th>Feature-flag rollout</th><th>Blue-green</th></tr>
+  <tr><td><strong>What is split</strong></td><td>Traffic between two deployed builds</td><td>Users inside one build (code path on/off)</td><td>All traffic between two full environments</td></tr>
+  <tr><td><strong>Unit of risk</strong></td><td>The whole release: every change in it, plus runtime, libs, config</td><td>One feature</td><td>The whole release</td></tr>
+  <tr><td><strong>Gradual?</strong></td><td>Yes, steps like 1 → 5 → 25 → 100%</td><td>Yes, per user, any %</td><td>No: 0 → 100% in one switch</td></tr>
+  <tr><td><strong>Comparison</strong></td><td>Canary vs baseline at the same time</td><td>Flag on vs off (if you measure it)</td><td>Smoke tests before the switch, then all-or-nothing</td></tr>
+  <tr><td><strong>Rollback</strong></td><td>Weight to 0: seconds</td><td>Flag off: seconds, no deploy</td><td>Switch back: seconds, while blue still runs</td></tr>
+  <tr><td><strong>Catches</strong></td><td>Crashes, leaks, latency, dependency bumps, things nobody flagged</td><td>Bugs in the flagged feature only</td><td>Startup and smoke-test failures; not bugs that need real load</td></tr>
+</table>
+<p>They combine well: canary the <em>binary</em> to catch what changed under you, then release the <em>feature</em> with a <a href="#feature-flags">feature flag</a>. A canary can't test a feature that is still dark.</p>
+
+<h2>Example</h2>
+<p>A canary controller in Go: a sticky weighted router, a judge comparing canary and baseline error rates, and a loop over the steps 1 → 5 → 25 → 50%. The backends are local <code>httptest</code> servers: v1 fails 0.5% of requests, v2 the same or a planted 4%.</p>
+<pre><code>// Router sends a percentage of users to the canary. The controller changes
+// the percentage between steps; requests in flight are not affected.
+type Router struct {
+	release        string // salts the hash, so each release picks different users
+	stable, canary http.Handler
+	weight         atomic.Int32 // 0..100
+}
+
+// NewRouter, SetWeight (atomic store): not shown
+
+// bucket maps a user to 0..99. Same user, same bucket: a user stays on one
+// version, and raising the weight from 5 to 25 keeps the first 5% on the canary.
+func (r *Router) bucket(user string) int {
+	h := fnv.New32a()
+	h.Write([]byte(r.release + ":" + user))
+	return int(h.Sum32() % 100)
+}
+
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r.bucket(req.Header.Get("X-User")) &lt; int(r.weight.Load()) {
+		r.canary.ServeHTTP(w, req)
+		return
+	}
+	r.stable.ServeHTTP(w, req)
+}
+
+type Counts struct{ Requests, Errors int }
+
+func (c Counts) Rate() float64 { return float64(c.Errors) / float64(c.Requests) }
+
+// Verdict is a string: Pass, Fail or Inconclusive
+
+// Judge compares the canary with the baseline running at the same time.
+type Judge struct {
+	MinRequests int     // canary requests needed before it can pass
+	MaxDelta    float64 // allowed extra error rate: 0.01 = +1 percentage point
+	Z           float64 // one-sided z-score for "significantly worse"; 2.33 ≈ 99%
+}
+
+// Decide runs a two-proportion z-test: is the canary's error rate higher than
+// the baseline's by more than chance would explain?
+func (j Judge) Decide(base, can Counts) (Verdict, float64) {
+	if base.Requests == 0 || can.Requests == 0 {
+		return Inconclusive, 0
+	}
+	pb, pc := base.Rate(), can.Rate()
+	p := float64(base.Errors+can.Errors) / float64(base.Requests+can.Requests)
+	se := math.Sqrt(p * (1 - p) * (1/float64(base.Requests) + 1/float64(can.Requests)))
+	z := 0.0
+	if se &gt; 0 {
+		z = (pc - pb) / se
+	}
+	switch {
+	case pc-pb &gt; j.MaxDelta &amp;&amp; z &gt;= j.Z:
+		return Fail, z // worse by a margin that matters, and not by luck
+	case can.Requests &lt; j.MinRequests:
+		return Inconclusive, z // too few requests to call it healthy yet
+	default:
+		return Pass, z
+	}
+}
+
+// Run walks the steps. At each weight it collects intervals of traffic until the
+// judge passes or fails; a canary that never gets enough traffic is rolled back.
+func Run(r *Router, steps []int, j Judge, maxIntervals int,
+	interval func() (base, can Counts), log io.Writer) bool {
+	for _, w := range steps {
+		r.SetWeight(w)
+		var base, can Counts
+		for i := 1; ; i++ {
+			b, c := interval()
+			base.Requests, base.Errors = base.Requests+b.Requests, base.Errors+b.Errors
+			can.Requests, can.Errors = can.Requests+c.Requests, can.Errors+c.Errors
+			v, z := j.Decide(base, can)
+			fmt.Fprintf(log, "step %3d%%  #%d  baseline %5d req %3d err %5.2f%%  "+
+				"canary %4d req %3d err %5.2f%%  z=%4.1f  %s&#92;n",
+				w, i, base.Requests, base.Errors, 100*base.Rate(),
+				can.Requests, can.Errors, 100*can.Rate(), z, v)
+			if v == Fail || (v == Inconclusive &amp;&amp; i == maxIntervals) {
+				r.SetWeight(0)
+				fmt.Fprintln(log, "rollback: weight 0%")
+				return false
+			}
+			if v == Pass {
+				break
+			}
+		}
+	}
+	r.SetWeight(100)
+	fmt.Fprintln(log, "promote: weight 100%")
+	return true
+}</code></pre>
+<p>The test harness (not shown) starts the two backends, which fail a fixed share of requests chosen by hashing a request counter, so every run is identical. A load client sends 5,000 requests per interval from rotating user ids and counts responses by the <code>X-Version</code> header. In production those counts come from your metrics, labelled by version.</p>
+<p><strong>1. A healthy canary</strong> (v2 = 0.5% errors, same as v1). Judge: at least 200 canary requests to pass; fail only if the canary is more than 1 point worse <em>and</em> z ≥ 2.33. Each interval is 5,000 requests:</p>
+<pre><code>$ go test -run ExampleRun_healthy -v
+step   1%  #1  baseline  4965 req  21 err  0.42%  canary   35 req   0 err  0.00%  z=-0.4  wait
+step   1%  #2  baseline  9908 req  56 err  0.57%  canary   92 req   0 err  0.00%  z=-0.7  wait
+step   1%  #3  baseline 14853 req  87 err  0.59%  canary  147 req   0 err  0.00%  z=-0.9  wait
+step   1%  #4  baseline 19794 req 111 err  0.56%  canary  206 req   1 err  0.49%  z=-0.1  pass
+step   5%  #1  baseline  4750 req  21 err  0.44%  canary  250 req   1 err  0.40%  z=-0.1  pass
+step  25%  #1  baseline  3738 req  18 err  0.48%  canary 1262 req   5 err  0.40%  z=-0.4  pass
+step  50%  #1  baseline  2477 req  10 err  0.40%  canary 2523 req  11 err  0.44%  z= 0.2  pass
+promote: weight 100%</code></pre>
+<p>At 1%, an interval brings only 35–59 canary requests, so the judge waits three times and passes at 206. From 5% on, one interval is enough. (The user hash gave 0.7% of requests at weight 1: small samples are lumpy in share, too.)</p>
+<p><strong>2. A bad canary</strong> (v2 = 4% errors):</p>
+<pre><code>$ go test -run ExampleRun_bad -v
+step   1%  #1  baseline  4965 req  21 err  0.42%  canary   35 req   2 err  5.71%  z= 4.6  FAIL
+rollback: weight 0%</code></pre>
+<p>Two errors in 35 requests is 5.7% against 0.42%, z = 4.6: rolled back during the first interval at 1%. Roughly 35 requests met v2 and 2 of them failed. Shipped to everyone, the same 5,000 requests would have produced about 200 errors.</p>
+<p><strong>3. Why the judge needs statistics.</strong> A third Example test (no HTTP) draws seeded random counts for 2,000 healthy (0.5%) and 2,000 bad (4%) canaries at three canary sizes, against a 10,000-request window, and counts how often each judge says FAIL. "Naive" is <code>Judge{MaxDelta: 0.01}</code>: fail whenever the canary is 1 point worse. "z-test" also needs z ≥ 2.33:</p>
+<pre><code>$ go test -run Example_falseAlarms -v
+canary req   naive: false alarm  caught   z-test: false alarm  caught
+        50                23.8%   87.0%                  3.0%   60.4%
+       250                 3.7%   99.0%                  2.7%   98.5%
+      1250                 0.0%  100.0%                  0.0%  100.0%</code></pre>
+<ul>
+  <li>At 50 canary requests the naive check rolls back <strong>24% of healthy releases</strong> (one error is already 2%). Teams that see this turn the analysis off.</li>
+  <li>The z-test cuts false alarms to 3% (above the nominal 1%: the normal approximation is poor with a handful of errors) but catches only 60% of the bad releases. Small samples are weak both ways, which is why the healthy run <em>waited</em> for 200 requests.</li>
+  <li>At 1,250 requests both judges are always right. Volume, not cleverness, makes the decision reliable.</li>
+</ul>
+<p><strong>Real-world scenario (hypothetical).</strong> A service takes 2,000 req/s with a 0.3% error rate. A new release breaks checkout calls, which are 5% of traffic, for 1 in 5 requests. At a 5% canary, the canary's error rate is 0.3% + 5% × 20% = <strong>1.3%</strong>, against 0.3% for the baseline: an obvious gap. The whole-service rate only moves from 0.30% to 0.35%, which a global dashboard won't flag. In 10 minutes at 5% the canary serves 60,000 requests and fails about 600 checkouts. The same release at 100% for those 10 minutes would have failed about 12,000.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Too short, too little traffic.</strong> A 1% canary for 5 minutes on a quiet service judges a few dozen requests: it either passes everything or flaps. Compute the requests each gate will see; at night, either pause or use larger steps.</li>
+  <li><strong>Comparing with last week instead of a baseline.</strong> Traffic and dependencies change hour to hour. Compare with the stable version over the same window; some setups start a fresh baseline the same size as the canary, so both share warm-up effects.</li>
+  <li><strong>Canary doesn't see the risky path.</strong> 5% of random traffic may contain zero calls to the endpoint you changed, the monthly job, or a big tenant. Check per-endpoint traffic in the canary, or add a cohort step for the affected users.</li>
+  <li><strong>Sticky users and open connections.</strong> Without stickiness users flip between versions; without a salt the same users take every risk. Websockets and keep-alive connections outlive a weight change.</li>
+  <li><strong>Database and other shared state.</strong> Canary and stable share the database, queues and caches. A canary that runs a breaking migration or writes a new format breaks the stable version too, and weight 0 doesn't undo it. Use expand/contract migrations and tolerant readers (<a href="#rollbacks">rollbacks</a>, <a href="#schema-versioning">schema versioning</a>).</li>
+  <li><strong>Metrics without a version label, or global alerts only.</strong> If you can't split errors by version, you can't judge a canary: see the 20% → 1% dilution above. Add <code>version</code> to metrics before you need it.</li>
+  <li><strong>Manual gates forever.</strong> "Someone checks a dashboard and clicks promote" drifts into rubber-stamping and doesn't happen at 03:00. Automate the rollback.</li>
+</ul>
+
+<div class="callout warn"><strong>Weight 0 is not a full rollback.</strong> It stops new requests from reaching the canary. It does not undo rows written in a new format, messages already published, emails already sent or caches already filled. Design releases so the stable version can live with anything the canary wrote.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>A canary sends a small, sticky share of real traffic to the new version and widens it in steps only while it looks as good as the baseline.</li>
+  <li>Compare canary and baseline over the same window, per version, on a few attributable metrics: errors, latency percentiles, saturation, plus absolute SLO limits.</li>
+  <li>Small samples lie both ways. Require a minimum number of requests to pass and a significant difference to fail; size the steps so each gate sees enough traffic.</li>
+  <li>Automate the rollback, and remember weight 0 doesn't undo data and side effects: shared state must stay compatible with both versions.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#rolling-deployments">Rolling Deployments</a> · <a href="#blue-green-deployment">Blue-Green Deployment</a> · <a href="#feature-flags">Feature Flags</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#slos">SLOs</a> · <a href="#error-budgets">Error Budgets</a></p>
+`;
+
