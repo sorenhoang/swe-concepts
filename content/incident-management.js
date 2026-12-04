@@ -542,3 +542,337 @@ func ExampleSimulate() {
 <p><strong>Related:</strong> <a href="#alerts">Alerts</a> · <a href="#slos">SLOs</a> · <a href="#production-incidents">Production Incidents</a> · <a href="#postmortems">Postmortems</a> · <a href="#error-budgets">Error Budgets</a> · <a href="#real-world-incident-response">Real-World Incident Response</a></p>
 `;
 
+CONTENT["postmortems"] = `
+<p class="tldr"><strong>TL;DR</strong>: A postmortem is a written analysis of an incident: what happened, what it cost, why the system allowed it, and what will change so it can't happen the same way again. It is <em>blameless</em>: it asks how the system let a reasonable person do what they did, not who to punish. Think of an air accident investigation: the goal is safer flying for everyone, so the pilots must be able to tell the full truth without fear.</p>
+
+<h2>The problem it solves</h2>
+<p>An incident ends when users are fine again (<a href="#production-incidents">Production Incidents</a>). But at that moment, the cause is still in the system. The responders know what happened, but only in their heads and a chat channel. Without a postmortem:</p>
+<ul>
+  <li>The same incident comes back months later, often to a different on-call engineer who has never heard of the first one.</li>
+  <li>The "fix" is one person's memory: "Don't run that script on Fridays."</li>
+  <li>If people get blamed, they learn to hide things. The next incident's timeline has gaps exactly where the interesting decisions were.</li>
+</ul>
+<p>A postmortem turns one painful night into a durable change: a test, a guard in a tool, a better alert, a safer rollout.</p>
+
+<h2>How it works</h2>
+<h3>When to write one</h3>
+<p>Agree on the triggers <em>before</em> the incident, so nobody has to argue about whether "this one counts". The Google SRE book chapter <a href="https://sre.google/sre-book/postmortem-culture/">Postmortem Culture</a> lists common ones:</p>
+<ul>
+  <li>User-visible downtime or degradation beyond a certain threshold.</li>
+  <li>Data loss of any kind.</li>
+  <li>On-call engineer intervention (release rollback, rerouting of traffic, and so on).</li>
+  <li>A resolution time above some threshold.</li>
+  <li>A monitoring failure, which usually means a human discovered the incident instead of an alert.</li>
+</ul>
+<p>It adds that any stakeholder may request a postmortem. A good default is: every SEV1 and SEV2 gets one, and lower severities get one when they repeat or when someone asks. Near misses are cheap lessons; write those up too.</p>
+
+<h3>The template</h3>
+<p>A template keeps postmortems comparable and stops the writer from skipping the hard parts. Most templates, including the example postmortem in the Google SRE book, share the same core:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 410" role="img" aria-label="Postmortem template as seven stacked sections: summary, impact, timeline, contributing factors, what went well, poorly and where we got lucky, action items, supporting material. Each section answers one question. Brackets group them into facts, analysis, change and evidence.">
+  <rect class="box" x="20" y="20" width="200" height="46" rx="8"/>
+  <text x="120" y="48" text-anchor="middle" class="title">Summary</text>
+  <path class="line dashed" d="M220 43 H236"/>
+  <text x="244" y="40">What happened, in a few sentences?</text>
+  <text x="244" y="57" class="small">written last, read first; no jargon</text>
+  <rect class="box" x="20" y="74" width="200" height="46" rx="8"/>
+  <text x="120" y="102" text-anchor="middle" class="title">Impact</text>
+  <path class="line dashed" d="M220 97 H236"/>
+  <text x="244" y="94">Who was hurt, how badly, how long?</text>
+  <text x="244" y="111" class="small">users, requests, money, SLO budget used</text>
+  <rect class="box" x="20" y="128" width="200" height="46" rx="8"/>
+  <text x="120" y="156" text-anchor="middle" class="title">Timeline (UTC)</text>
+  <path class="line dashed" d="M220 151 H236"/>
+  <text x="244" y="148">What happened when?</text>
+  <text x="244" y="165" class="small">detect, ack, mitigate, resolve, decisions</text>
+  <rect class="box accent" x="20" y="182" width="200" height="46" rx="8"/>
+  <text x="120" y="210" text-anchor="middle" class="title">Contributing factors</text>
+  <path class="line dashed" d="M220 205 H236"/>
+  <text x="244" y="202">Why did the system allow it?</text>
+  <text x="244" y="219" class="small">several factors, not one root cause</text>
+  <rect class="box accent" x="20" y="236" width="200" height="46" rx="8"/>
+  <text x="120" y="264" text-anchor="middle" class="title">Well / poorly / lucky</text>
+  <path class="line dashed" d="M220 259 H236"/>
+  <text x="244" y="256">What helped, hurt, saved us?</text>
+  <text x="244" y="273" class="small">luck is a risk you haven't fixed yet</text>
+  <rect class="box ok" x="20" y="290" width="200" height="46" rx="8"/>
+  <text x="120" y="318" text-anchor="middle" class="title">Action items</text>
+  <path class="line dashed" d="M220 313 H236"/>
+  <text x="244" y="310">What changes, who, by when?</text>
+  <text x="244" y="327" class="small">each with owner, due date and ticket</text>
+  <rect class="box muted" x="20" y="344" width="200" height="46" rx="8"/>
+  <text x="120" y="372" text-anchor="middle" class="title">Supporting material</text>
+  <path class="line dashed" d="M220 367 H236"/>
+  <text x="244" y="364">Where is the evidence?</text>
+  <text x="244" y="381" class="small">graphs, chat log, deploy and ticket links</text>
+  <path class="line" d="M590 24 H600 V170 H590"/>
+  <text x="614" y="95" class="title">Facts</text>
+  <text x="614" y="111" class="small">agreed first</text>
+  <path class="line" d="M590 186 H600 V278 H590"/>
+  <text x="614" y="230" class="title">Analysis</text>
+  <text x="614" y="246" class="small">the learning</text>
+  <path class="line" d="M590 294 H600 V332 H590"/>
+  <text x="614" y="311" class="title">Change</text>
+  <text x="614" y="327" class="small">what gets done</text>
+  <path class="line" d="M590 348 H600 V386 H590"/>
+  <text x="614" y="365" class="title">Evidence</text>
+  <text x="614" y="381" class="small">links, not opinions</text>
+</svg>
+<figcaption>Seven sections. The facts (impact, timeline) get agreed first, because arguments about analysis usually turn out to be arguments about facts. "Where we got lucky" is the most honest section: each lucky break is an unfixed risk.</figcaption>
+</figure>
+<p>Write the impact in numbers, for example (hypothetical): "2.1% of checkout requests failed for 19 minutes, about 4,000 orders; 5% of the monthly error budget" (<a href="#error-budgets">Error Budgets</a>), not "some users were affected". Build the timeline from evidence (alerts, deploy logs, chat timestamps, <a href="#metrics">metrics</a>), in UTC, including the decisions and <em>why</em> they made sense at the time.</p>
+
+<h3>The process around the document</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 230" role="img" aria-label="Postmortem process as a loop of six steps: incident resolved, draft written, review meeting, publish and share, track action items, verify and close.">
+  <defs><marker id="arr-pm-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="24" width="200" height="56" rx="8"/>
+  <text x="120" y="47" text-anchor="middle" class="title">1 Incident resolved</text>
+  <text x="120" y="66" text-anchor="middle" class="small">trigger met, or anyone asks</text>
+  <rect class="box" x="290" y="24" width="200" height="56" rx="8"/>
+  <text x="390" y="47" text-anchor="middle" class="title">2 Draft</text>
+  <text x="390" y="66" text-anchor="middle" class="small">owner + responders, within days</text>
+  <rect class="box accent" x="560" y="24" width="200" height="56" rx="8"/>
+  <text x="660" y="47" text-anchor="middle" class="title">3 Review meeting</text>
+  <text x="660" y="66" text-anchor="middle" class="small">facilitated, blameless</text>
+  <rect class="box ok" x="20" y="140" width="200" height="56" rx="8"/>
+  <text x="120" y="163" text-anchor="middle" class="title">6 Verify and close</text>
+  <text x="120" y="182" text-anchor="middle" class="small">did the change work?</text>
+  <rect class="box" x="290" y="140" width="200" height="56" rx="8"/>
+  <text x="390" y="163" text-anchor="middle" class="title">5 Track action items</text>
+  <text x="390" y="182" text-anchor="middle" class="small">tickets, owners, due dates</text>
+  <rect class="box" x="560" y="140" width="200" height="56" rx="8"/>
+  <text x="660" y="163" text-anchor="middle" class="title">4 Publish and share</text>
+  <text x="660" y="182" text-anchor="middle" class="small">repo, newsletter, readable by all</text>
+  <path class="line" d="M220 52 H288" marker-end="url(#arr-pm-2)"/>
+  <path class="line" d="M490 52 H558" marker-end="url(#arr-pm-2)"/>
+  <path class="line" d="M660 80 V138" marker-end="url(#arr-pm-2)"/>
+  <path class="line" d="M560 168 H492" marker-end="url(#arr-pm-2)"/>
+  <path class="line" d="M290 168 H222" marker-end="url(#arr-pm-2)"/>
+  <text x="390" y="216" text-anchor="middle" class="small">the output is a changed system (tests, alerts, guards, runbooks), not a document</text>
+</svg>
+<figcaption>A postmortem is a loop. The document is step 2 of 6; most of the value is in steps 3 to 6. A postmortem that stops after step 2 changes nothing.</figcaption>
+</figure>
+<ul>
+  <li><strong>Draft within days.</strong> Memories fade and chat history scrolls away. The owner is usually the incident commander or a responder.</li>
+  <li><strong>Review.</strong> A facilitated meeting walks the timeline, challenges the analysis and agrees the action items. Google's chapter is blunt: "An unreviewed postmortem might as well never have existed." Its review checklist asks, among others, "Was the root cause sufficiently deep?"</li>
+  <li><strong>Share widely.</strong> Put it in a searchable repository. Google describes a monthly "postmortem of the month" newsletter that shares a well-written one with the whole organisation.</li>
+  <li><strong>Track to done.</strong> Action items live in the normal ticket tracker, not in the document. Someone reviews the open ones regularly.</li>
+</ul>
+
+<h3>Blameless, and why it gets better data</h3>
+<p>Google's chapter: "A blamelessly written postmortem assumes that everyone involved in an incident had good intentions and did the right thing with the information they had." And: "You can't 'fix' people, but you can fix systems and processes to better support people making the right choices." If people are shamed for doing the "wrong" thing, they stop bringing problems to light.</p>
+<p>John Allspaw's 2012 Etsy post <em>Blameless PostMortems and a Just Culture</em> made the same case for web companies: engineers who make mistakes can give a detailed account of what they did and why, without fear of punishment, and the organisation learns from it. A <em>just culture</em> balances safety and accountability. In a blameless culture, accountability means telling the full story and helping to fix the system. It does not mean no consequences for reckless or malicious behaviour; it means an honest mistake isn't treated as one.</p>
+<p>Watch for <strong>hindsight bias</strong>. After the fact the right action looks obvious, but the responder at 03:00 had partial dashboards, a noisy channel and no idea how the story would end. Ask "what did you know, and what made that action look right?", not "why didn't you see it?".</p>
+<table>
+  <tr><th>Blameful phrasing</th><th>Blameless phrasing (asks about the system)</th></tr>
+  <tr><td>"Root cause: human error. Dana pushed a bad config."</td><td>"The config pipeline accepted pool size 0. What validation would have rejected it?"</td></tr>
+  <tr><td>"The on-call engineer was slow to respond."</td><td>"The page arrived 7 minutes after impact began and took 3 more to acknowledge. Which alert fired, and why not sooner?"</td></tr>
+  <tr><td>"The reviewer should have caught it."</td><td>"A one-character change to a critical value looked like a routine diff. How can the diff or the tool flag it?"</td></tr>
+  <tr><td>"Lee ran the script on the wrong host."</td><td>"The script took a host name with no confirmation, and prod and staging names differ by one letter."</td></tr>
+  <tr><td>"Action: be more careful with production."</td><td>"Action: the tool refuses to remove capacity below the minimum (owner, due date, ticket)."</td></tr>
+  <tr><td>"We were unlucky."</td><td>"We were lucky it happened at low traffic. At peak, the same fault would hit several times more users."</td></tr>
+</table>
+
+<h3>5 Whys versus contributing factors</h3>
+<p><strong>5 Whys</strong> asks "why?" repeatedly until it reaches a root cause. It is quick and fine for a small, simple failure. Its limits show on real incidents: it follows <em>one</em> chain, the answer depends on who is asking, and it tends to stop at a person ("human error"), which is where blame lives.</p>
+<p><strong>Contributing-factor analysis</strong> assumes several conditions had to line up. James Reason's <em>Swiss cheese model</em> (from his 1990 work on human error) pictures each defence as a slice of cheese with holes; an accident gets through only when the holes in every slice line up for a moment. Each hole is a fixable factor.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 340" role="img" aria-label="Left: a 5 Whys chain for a hypothetical checkout outage, five questions in a single line ending at human error. Right: the Swiss cheese view of the same outage, four defensive layers (config validation, rollout, alerting, rollback) each with holes; the incident happens when the holes line up.">
+  <defs><marker id="arr-pm-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="180" y="22" text-anchor="middle" class="title">5 Whys: one chain</text>
+  <rect class="box" x="40" y="38" width="280" height="32" rx="6"/>
+  <text x="180" y="59" text-anchor="middle">Checkout returns 502s</text>
+  <path class="line" d="M180 70 V84" marker-end="url(#arr-pm-3)"/>
+  <rect class="box" x="40" y="86" width="280" height="32" rx="6"/>
+  <text x="180" y="107" text-anchor="middle">Why? DB pool size was 0</text>
+  <path class="line" d="M180 118 V132" marker-end="url(#arr-pm-3)"/>
+  <rect class="box" x="40" y="134" width="280" height="32" rx="6"/>
+  <text x="180" y="155" text-anchor="middle">Why? A config push set it to 0</text>
+  <path class="line" d="M180 166 V180" marker-end="url(#arr-pm-3)"/>
+  <rect class="box" x="40" y="182" width="280" height="32" rx="6"/>
+  <text x="180" y="203" text-anchor="middle">Why? A typo in the YAML</text>
+  <path class="line" d="M180 214 V228" marker-end="url(#arr-pm-3)"/>
+  <rect class="box" x="40" y="230" width="280" height="32" rx="6"/>
+  <text x="180" y="251" text-anchor="middle">Why? The reviewer missed it</text>
+  <path class="line" d="M180 262 V276" marker-end="url(#arr-pm-3)"/>
+  <rect class="box bad" x="40" y="278" width="280" height="32" rx="6"/>
+  <text x="180" y="299" text-anchor="middle">Root cause: "human error"</text>
+  <text x="180" y="332" text-anchor="middle" class="small">fix: "be more careful"; nothing in the system changes</text>
+  <path class="line dashed" d="M380 14 V330" style="stroke: var(--line)"/>
+  <text x="580" y="22" text-anchor="middle" class="title">Contributing factors: Swiss cheese</text>
+  <rect class="box muted" x="440" y="40" width="44" height="230" rx="8"/>
+  <ellipse class="box" cx="462" cy="70" rx="12" ry="10"/>
+  <ellipse class="box" cx="462" cy="230" rx="12" ry="10"/>
+  <ellipse class="box" cx="462" cy="150" rx="12" ry="14"/>
+  <text x="462" y="290" text-anchor="middle" class="small">no config</text>
+  <text x="462" y="304" text-anchor="middle" class="small">validation</text>
+  <rect class="box muted" x="530" y="40" width="44" height="230" rx="8"/>
+  <ellipse class="box" cx="552" cy="90" rx="12" ry="10"/>
+  <ellipse class="box" cx="552" cy="250" rx="12" ry="10"/>
+  <ellipse class="box" cx="552" cy="150" rx="12" ry="14"/>
+  <text x="552" y="290" text-anchor="middle" class="small">global push,</text>
+  <text x="552" y="304" text-anchor="middle" class="small">no canary</text>
+  <rect class="box muted" x="620" y="40" width="44" height="230" rx="8"/>
+  <ellipse class="box" cx="642" cy="60" rx="12" ry="10"/>
+  <ellipse class="box" cx="642" cy="215" rx="12" ry="10"/>
+  <ellipse class="box" cx="642" cy="150" rx="12" ry="14"/>
+  <text x="642" y="290" text-anchor="middle" class="small">alert after</text>
+  <text x="642" y="304" text-anchor="middle" class="small">7 minutes</text>
+  <rect class="box muted" x="710" y="40" width="44" height="230" rx="8"/>
+  <ellipse class="box" cx="732" cy="100" rx="12" ry="10"/>
+  <ellipse class="box" cx="732" cy="240" rx="12" ry="10"/>
+  <ellipse class="box" cx="732" cy="150" rx="12" ry="14"/>
+  <text x="732" y="290" text-anchor="middle" class="small">manual</text>
+  <text x="732" y="304" text-anchor="middle" class="small">revert</text>
+  <text x="404" y="140" text-anchor="middle" class="small">typo</text>
+  <path class="line bad" d="M392 150 H770" marker-end="url(#arr-pm-3)"/>
+  <text x="580" y="326" text-anchor="middle" class="small">each layer gets an action item; any one of them would have stopped it</text>
+</svg>
+<figcaption>The same hypothetical outage, analysed two ways. 5 Whys ends at a person and produces one weak action. Swiss cheese finds four layers that each let the typo through, so it produces four strong actions: validate, canary the push, alert faster, make rollback one click.</figcaption>
+</figure>
+<p>Real postmortems read like the right-hand side. Cloudflare's write-up of its 2 July 2019 outage lists <strong>11</strong> separate things that combined, from a regular expression that could backtrack heavily to a recently removed CPU protection and a procedure that allowed WAF rules to go global without a staged rollout.</p>
+
+<h3>Action items that get done</h3>
+<ul>
+  <li><strong>Owner, due date, ticket.</strong> A named person (not a team), a date, a link to the tracker. Without all three, assume it won't happen.</li>
+  <li><strong>Mix the kinds.</strong> <em>Prevent</em> (validation, safer rollout), <em>detect</em> (a faster or better alert, see <a href="#alerts">Alerts</a>), <em>mitigate</em> (one-command <a href="#rollbacks">rollback</a>, a <a href="#feature-flags">kill switch</a>). Prevention fails eventually; detection and mitigation shrink the next incident.</li>
+  <li><strong>Prefer mechanisms to intentions.</strong> "Add a guard to the tool" beats "remind people".</li>
+  <li><strong>Size them.</strong> Several small items that ship in weeks beat one "re-architect the platform" item that never ships.</li>
+  <li><strong>Close the loop.</strong> When an item is done, check that it works: re-run the failure in staging or a game day (<a href="#chaos-engineering">Chaos Engineering</a>).</li>
+</ul>
+
+<h3>Public postmortems worth reading</h3>
+<table>
+  <tr><th>Incident</th><th>What happened</th><th>Contributing factors</th><th>Notable changes</th></tr>
+  <tr><td><a href="https://about.gitlab.com/blog/postmortem-of-database-outage-of-january-31/">GitLab.com, 31 Jan 2017</a></td><td>An engineer wiped the data directory on the primary database instead of the secondary. About 6 hours of database data lost; site down about 18 hours.</td><td>Backups were silently failing (<code>pg_dump</code> 9.2 against PostgreSQL 9.6; failure emails rejected because of DMARC). Recovery came from a 6-hour-old staging snapshot.</td><td>"Backups you have never restored are not backups" (<a href="#backups">Backups</a>).</td></tr>
+  <tr><td><a href="https://aws.amazon.com/message/41926/">Amazon S3 us-east-1, 28 Feb 2017</a></td><td>A playbook command was entered with a wrong input and removed far more servers than intended, including the index and placement subsystems. Recovery took about 4 hours.</td><td>The tool allowed large, fast capacity removal; big subsystems restarted slowly; the status dashboard depended on S3.</td><td>Slower removal with a minimum-capacity guard; splitting the index into smaller cells.</td></tr>
+  <tr><td><a href="https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/">Cloudflare, 2 Jul 2019</a></td><td>A WAF rule's regex backtracked heavily; CPUs went to nearly 100% worldwide and visitors got 502s for 27 minutes.</td><td>11 listed, including a regex engine with no complexity guarantees and non-staged global rule rollout.</td><td>Profile every rule in tests, move to a regex engine with run-time guarantees, staged rule rollouts.</td></tr>
+  <tr><td><a href="https://www.crowdstrike.com/en-us/blog/falcon-content-update-preliminary-post-incident-report/">CrowdStrike, 19 Jul 2024</a></td><td>A content update (Channel File 291) crashed Windows hosts on sensor 7.11+; reverted after 78 minutes, but crashed machines needed manual repair. Microsoft estimated about 8.5 million devices.</td><td>A Content Validator bug let bad content pass; content went to every customer at once.</td><td>Canary-first staggered deployment, customer control over timing, more testing (<a href="#canary-releases">Canary Releases</a>).</td></tr>
+</table>
+<p>Notice the pattern: in each case one quick action had a far larger blast radius than anyone intended, and none of the fixes reads "be more careful". They are guards in tools, staged rollouts and backups that are actually tested.</p>
+
+<h2>Example</h2>
+<p>A postmortem is a document, but its two most error-prone parts are structured data: the timeline (times and offsets drift when people type them by hand) and the action items (the ones without owners rot). This small Go package renders both as Markdown from data your incident tool can export, and lists action items that are likely to rot:</p>
+<pre><code>// Action is one follow-up. Kind is "mitigate", "prevent" or "detect".
+type Action struct {
+	Title, Kind, Owner, Ticket string
+	Due                        time.Time
+	Done                       bool
+}
+
+// Doc holds Title, Events (sorted; Events[0] = impact start) and Actions.
+
+// Markdown writes the timeline (absolute UTC time and offset from the start)
+// and the action-item table.
+func (d Doc) Markdown() string {
+	var b strings.Builder
+	fmt.Fprintf(&amp;b, "## %s&#92;n&#92;n### Timeline (UTC)&#92;n&#92;n", d.Title)
+	start := d.Events[0].At
+	for _, e := range d.Events {
+		fmt.Fprintf(&amp;b, "- %s (T+%dm) %s&#92;n", e.At.UTC().Format("15:04"), int(e.At.Sub(start).Minutes()), e.What)
+	}
+	b.WriteString("&#92;n### Action items&#92;n&#92;n| # | Action | Kind | Owner | Due | Ticket |&#92;n|---|---|---|---|---|---|&#92;n")
+	for i, a := range d.Actions {
+		due := "-"
+		if !a.Due.IsZero() {
+			due = a.Due.Format("2006-01-02")
+		}
+		fmt.Fprintf(&amp;b, "| %d | %s | %s | %s | %s | %s |&#92;n", i+1, a.Title, a.Kind, or(a.Owner), due, or(a.Ticket))
+	}
+	return b.String()
+}
+
+// Problems lists the action items that are likely to rot: no owner, no due
+// date, no ticket, or past due and still open.
+func (d Doc) Problems(now time.Time) []string {
+	var out []string
+	for i, a := range d.Actions {
+		var p []string
+		if a.Owner == "" {
+			p = append(p, "no owner")
+		}
+		if a.Due.IsZero() {
+			p = append(p, "no due date")
+		} else if !a.Done &amp;&amp; now.After(a.Due) {
+			p = append(p, fmt.Sprintf("overdue by %d days", int(now.Sub(a.Due).Hours()/24)))
+		}
+		if a.Ticket == "" {
+			p = append(p, "not tracked")
+		}
+		if len(p) &gt; 0 {
+			out = append(out, fmt.Sprintf("#%d %q: %s", i+1, a.Title, strings.Join(p, ", ")))
+		}
+	}
+	return out
+}
+
+// or(s) returns s, or "**MISSING**" when s is empty.</code></pre>
+<p>Fed with a <strong>hypothetical</strong> incident: a config push at 14:02 UTC sets a database pool size to 0, and checkout returns 502s until the config is reverted. Two of its four action items are typical of a rushed review:</p>
+<pre><code>func ExampleDoc() {
+	d := Doc{
+		Title: "2026-03-10 checkout 502s after a config push (hypothetical)",
+		Events: []Event{
+			{at("14:02"), "config push sets pool size 0 on checkout-api"},
+			{at("14:09"), "SLO burn-rate alert pages on-call"},
+			{at("14:12"), "on-call acks, declares SEV2, takes IC"},
+			{at("14:21"), "config reverted; 502s stop"},
+			{at("14:51"), "resolved after 30m healthy"},
+		},
+		Actions: []Action{
+			{Title: "Validate pool size &gt; 0 in config CI", Kind: "prevent", Owner: "dana", Ticket: "PLAT-812", Due: day("2026-03-24")},
+			{Title: "Roll config out by region, not globally", Kind: "prevent", Owner: "lee", Ticket: "PLAT-813", Due: day("2026-04-07")},
+			{Title: "Page on 502 rate within 2 minutes", Kind: "detect", Ticket: "OBS-77", Due: day("2026-03-17")},
+			{Title: "Be more careful with config", Kind: "prevent"},
+		},
+	}
+	fmt.Print(d.Markdown())
+	// then print each of d.Problems(day("2026-04-01"))
+}</code></pre>
+<p>Real output from <code>go test</code> (an <code>Example</code> test with this output pinned):</p>
+<pre><code>## 2026-03-10 checkout 502s after a config push (hypothetical)
+
+### Timeline (UTC)
+
+- 14:02 (T+0m) config push sets pool size 0 on checkout-api
+- 14:09 (T+7m) SLO burn-rate alert pages on-call
+- 14:12 (T+10m) on-call acks, declares SEV2, takes IC
+- 14:21 (T+19m) config reverted; 502s stop
+- 14:51 (T+49m) resolved after 30m healthy
+
+### Action items
+
+| # | Action | Kind | Owner | Due | Ticket |
+|---|---|---|---|---|---|
+| 1 | Validate pool size &gt; 0 in config CI | prevent | dana | 2026-03-24 | PLAT-812 |
+| 2 | Roll config out by region, not globally | prevent | lee | 2026-04-07 | PLAT-813 |
+| 3 | Page on 502 rate within 2 minutes | detect | **MISSING** | 2026-03-17 | OBS-77 |
+| 4 | Be more careful with config | prevent | **MISSING** | - | **MISSING** |
+
+#1 "Validate pool size &gt; 0 in config CI": overdue by 8 days
+#3 "Page on 502 rate within 2 minutes": no owner, overdue by 15 days
+#4 "Be more careful with config": no owner, no due date, not tracked</code></pre>
+<p>Read it the way a reviewer would. Impact lasted 19 minutes (T+0 to T+19), but the alert took 7 of them: that is an action item (#3), and it has no owner. Item #4 is the "be more careful" non-fix, and the tool catches it because it has no owner, no date and no ticket. Run the <code>Problems</code> check in the weekly review, and the list of rotting items is no longer anyone's memory.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Blame, open or hidden.</strong> Naming a person as the cause, a manager asking "who did this?" in the review, or a quiet note in someone's performance review. People notice, and the next timeline will have gaps. Name roles ("the on-call engineer"), and ask what the system made easy.</li>
+  <li><strong>One root cause.</strong> Complex systems fail when several defences fail together. Stopping at one cause (usually the last human action) gives one weak fix. List contributing factors and fix several layers.</li>
+  <li><strong>Action items nobody owns.</strong> "The team will look into it" means nobody will. Every item needs a person, a date and a ticket, and someone must review overdue items regularly.</li>
+  <li><strong>Postmortems nobody reads.</strong> A document in a private folder teaches nobody. Share it, keep a searchable archive, and pull the best ones into onboarding and on-call training (<a href="#on-call">On-call</a>).</li>
+  <li><strong>Writing it a month later.</strong> By then the chat logs are buried, the graphs have been downsampled and memories have been rewritten. Draft within days, even if the analysis needs more time.</li>
+  <li><strong>Only the big ones.</strong> Near misses and repeated small incidents are the cheapest lessons. If the same SEV3 happens five times, it deserves a postmortem more than a one-off SEV1.</li>
+  <li><strong>Theatre.</strong> A long template filled in for every page, with actions never prioritised. Scale the depth to the impact and reserve roadmap time for the action items.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Agree on triggers in advance (user impact, data loss, manual intervention, missed detection) and draft within days.</li>
+  <li>Blameless means asking how the system allowed a reasonable action. That is how you get honest timelines and real fixes.</li>
+  <li>Look for several contributing factors, not one root cause; each layer of the Swiss cheese can get an action item.</li>
+  <li>An action item without an owner, a due date and a ticket will not get done. Review, share and track them until the system has changed.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#production-incidents">Production Incidents</a> · <a href="#on-call">On-call</a> · <a href="#real-world-incident-response">Real-World Incident Response</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#error-budgets">Error Budgets</a></p>
+`;
+
