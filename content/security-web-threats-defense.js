@@ -1505,3 +1505,306 @@ CONSOLE:0] "Executing inline event handler violates the following Content Securi
 
 <p><strong>Related:</strong> <a href="#sql-injection">SQL Injection</a> · <a href="#csrf">CSRF</a> · <a href="#cors">CORS</a> · <a href="#waf">WAF</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
+CONTENT["ssrf"] = `
+<p class="tldr"><strong>TL;DR</strong>: Server-side request forgery (SSRF) happens when your server fetches a URL that a user chose. The attacker can't reach your private network, but your server can, so they make it fetch for them: cloud metadata credentials, <code>localhost</code> admin pages, internal services. It is like a mailroom that delivers any envelope handed in at the front desk, including ones addressed to the vault. The fix is to check the <em>IP address the socket actually connects to</em>, on every connection, not the URL string.</p>
+
+<h2>The problem it solves</h2>
+<p>Many features fetch a URL for the user: link previews, "import from URL", avatars, webhooks, PDF renderers, RSS readers. The request leaves from <em>inside</em> your network, with your server's network position and often its credentials. Firewalls, security groups and "internal only" services all trust that position.</p>
+<p>OWASP added SSRF to the Top 10 in 2021 as <strong>A10:2021</strong>, as the #1 pick of its community survey. In the 2025 list it is folded into <strong>A01:2025 Broken Access Control</strong>: the server is tricked into using access the user doesn't have. The best-known case is the <strong>Capital One breach (disclosed July 2019)</strong>: about 100 million people in the US and 6 million in Canada were affected. The federal complaint describes a misconfigured web application firewall on AWS; public analyses describe it as SSRF that obtained the firewall's IAM role credentials from the instance metadata service and used them to read S3 buckets.</p>
+
+<h2>How it works</h2>
+<p>The attacker sends a URL. The app checks it (or not), fetches it, and often returns the body or an error message that leaks what it saw. Even "blind" SSRF, with no body returned, can map internal ports by timing or trigger internal GETs that change state.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="An attacker on the internet sends a URL to your app; the app sits inside the private network and can reach a public site, the 169.254.169.254 metadata service, a localhost admin page and internal services.">
+  <defs><marker id="arr-ssrf-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line dashed" d="M185 20 V310"/>
+  <text x="95" y="36" text-anchor="middle" class="small">internet</text>
+  <text x="270" y="36" text-anchor="middle" class="small">your private network</text>
+  <rect class="box bad" x="20" y="110" width="140" height="70" rx="8"/>
+  <text x="90" y="138" text-anchor="middle" class="title">attacker</text>
+  <text x="90" y="158" text-anchor="middle" class="small">POST url=http://…</text>
+  <path class="line" d="M160 132 H208" marker-end="url(#arr-ssrf-1)"/>
+  <path class="line bad dashed" d="M210 172 H162" marker-end="url(#arr-ssrf-1)"/>
+  <text x="90" y="210" text-anchor="middle" class="small">the response body</text>
+  <text x="90" y="224" text-anchor="middle" class="small">comes back to them</text>
+  <rect class="box accent" x="210" y="105" width="170" height="90" rx="8"/>
+  <text x="295" y="132" text-anchor="middle" class="title">your app</text>
+  <text x="295" y="152" text-anchor="middle" class="small">fetches the URL</text>
+  <text x="295" y="168" text-anchor="middle" class="small">(preview, import,</text>
+  <text x="295" y="182" text-anchor="middle" class="small">webhook, image)</text>
+  <rect class="box ok" x="470" y="20" width="290" height="56" rx="8"/>
+  <text x="615" y="44" text-anchor="middle" class="title">https://example.com/cat.png</text>
+  <text x="615" y="63" text-anchor="middle" class="small">the intended target</text>
+  <rect class="box bad" x="470" y="94" width="290" height="56" rx="8"/>
+  <text x="615" y="118" text-anchor="middle" class="title">169.254.169.254 (metadata)</text>
+  <text x="615" y="137" text-anchor="middle" class="small">instance identity, temporary IAM credentials</text>
+  <rect class="box bad" x="470" y="168" width="290" height="56" rx="8"/>
+  <text x="615" y="192" text-anchor="middle" class="title">127.0.0.1:8080/admin</text>
+  <text x="615" y="211" text-anchor="middle" class="small">admin and debug endpoints with no auth</text>
+  <rect class="box bad" x="470" y="242" width="290" height="56" rx="8"/>
+  <text x="615" y="266" text-anchor="middle" class="title">10.0.x.x internal services</text>
+  <text x="615" y="285" text-anchor="middle" class="small">Redis, Elasticsearch, Kubernetes API, DBs</text>
+  <path class="line ok" d="M380 135 C420 135 430 48 468 48" marker-end="url(#arr-ssrf-1)"/>
+  <path class="line bad" d="M380 145 C420 145 430 122 468 122" marker-end="url(#arr-ssrf-1)"/>
+  <path class="line bad" d="M380 160 C420 160 430 196 468 196" marker-end="url(#arr-ssrf-1)"/>
+  <path class="line bad" d="M380 175 C420 175 430 270 468 270" marker-end="url(#arr-ssrf-1)"/>
+</svg>
+<figcaption>Your server is a proxy into the private network. Every red target trusts it because of where it sits, not who is asking.</figcaption>
+</figure>
+
+<p><strong>Why the metadata service is the prize.</strong> AWS, GCP and Azure serve instance metadata on the link-local address <code>169.254.169.254</code> (AWS also on <code>[fd00:ec2::254]</code>). On AWS, a role attached to the instance hands out temporary credentials there. With <strong>IMDSv1</strong> one plain GET is enough, which is exactly what an SSRF can do. <strong>IMDSv2</strong> needs a session token first: a <code>PUT /latest/api/token</code> with an <code>X-aws-ec2-metadata-token-ttl-seconds</code> header (1 s to 6 h), then the token in an <code>X-aws-ec2-metadata-token</code> header on each GET. Most SSRF bugs can only send a GET with no custom headers, so they fail. AWS also rejects token <code>PUT</code>s carrying <code>X-Forwarded-For</code>, and the token response has an IP hop limit of 1 by default, so it can't travel past the instance (containers may need 2). IMDSv2 is defense in depth for one target; it doesn't protect your other internal services.</p>
+
+<h3>The bypasses: what the check saw vs. where the socket went</h3>
+<p>Almost every SSRF filter fails the same way: it checks one thing (a string, or a first DNS answer) and then connects to something else. These four are all reproduced in the example below.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 390" role="img" aria-label="Four bypasses. Decimal IP and IPv6-mapped addresses pass a string check but connect to 127.0.0.1. A redirect and DNS rebinding pass a resolve-and-check but the connection goes to 127.0.0.1.">
+  <defs><marker id="arr-ssrf-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="130" y="28" text-anchor="middle" class="title">URL the attacker sends</text>
+  <text x="390" y="28" text-anchor="middle" class="title">what the check sees</text>
+  <text x="650" y="28" text-anchor="middle" class="title">where the socket connects</text>
+  <rect class="box" x="20" y="44" width="220" height="54" rx="6"/>
+  <text x="130" y="67" text-anchor="middle">http://2130706433/</text>
+  <text x="130" y="85" text-anchor="middle" class="small">decimal form of 127.0.0.1</text>
+  <rect class="box muted" x="280" y="44" width="220" height="54" rx="6"/>
+  <text x="390" y="67" text-anchor="middle">no "127." prefix</text>
+  <text x="390" y="85" text-anchor="middle" class="small">string check: pass</text>
+  <rect class="box bad" x="540" y="44" width="220" height="54" rx="6"/>
+  <text x="650" y="67" text-anchor="middle">127.0.0.1</text>
+  <text x="650" y="85" text-anchor="middle" class="small">the OS resolver parses it as an IP</text>
+  <rect class="box" x="20" y="114" width="220" height="54" rx="6"/>
+  <text x="130" y="137" text-anchor="middle">http://[::ffff:127.0.0.1]/</text>
+  <text x="130" y="155" text-anchor="middle" class="small">IPv4-mapped IPv6 address</text>
+  <rect class="box muted" x="280" y="114" width="220" height="54" rx="6"/>
+  <text x="390" y="137" text-anchor="middle">host "::ffff:127.0.0.1"</text>
+  <text x="390" y="155" text-anchor="middle" class="small">string check: pass</text>
+  <rect class="box bad" x="540" y="114" width="220" height="54" rx="6"/>
+  <text x="650" y="137" text-anchor="middle">127.0.0.1</text>
+  <text x="650" y="155" text-anchor="middle" class="small">dialed as plain IPv4</text>
+  <rect class="box" x="20" y="184" width="220" height="54" rx="6"/>
+  <text x="130" y="207" text-anchor="middle">http://attacker.example/go</text>
+  <text x="130" y="225" text-anchor="middle" class="small">a real public server</text>
+  <rect class="box muted" x="280" y="184" width="220" height="54" rx="6"/>
+  <text x="390" y="207" text-anchor="middle">public IP</text>
+  <text x="390" y="225" text-anchor="middle" class="small">resolve-and-check: pass</text>
+  <rect class="box bad" x="540" y="184" width="220" height="54" rx="6"/>
+  <text x="650" y="207" text-anchor="middle">302 → 127.0.0.1:8080</text>
+  <text x="650" y="225" text-anchor="middle" class="small">the client follows; hop never checked</text>
+  <rect class="box" x="20" y="254" width="220" height="54" rx="6"/>
+  <text x="130" y="277" text-anchor="middle">http://rebind.example/</text>
+  <text x="130" y="295" text-anchor="middle" class="small">attacker runs its DNS, TTL 0</text>
+  <rect class="box muted" x="280" y="254" width="220" height="54" rx="6"/>
+  <text x="390" y="277" text-anchor="middle">DNS #1: 203.0.113.10</text>
+  <text x="390" y="295" text-anchor="middle" class="small">resolve-and-check: pass</text>
+  <rect class="box bad" x="540" y="254" width="220" height="54" rx="6"/>
+  <text x="650" y="277" text-anchor="middle">DNS #2: 127.0.0.1</text>
+  <text x="650" y="295" text-anchor="middle" class="small">the dial resolves again</text>
+  <path class="line" d="M240 71 H278" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line" d="M240 141 H278" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line" d="M240 211 H278" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line" d="M240 281 H278" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line bad" d="M500 71 H538" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line bad" d="M500 141 H538" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line bad" d="M500 211 H538" marker-end="url(#arr-ssrf-2)"/>
+  <path class="line bad" d="M500 281 H538" marker-end="url(#arr-ssrf-2)"/>
+  <rect class="box ok" x="20" y="326" width="740" height="50" rx="8"/>
+  <text x="390" y="347" text-anchor="middle" class="title">Fix: check inside net.Dialer.Control, on the ip:port the socket is about to connect to</text>
+  <text x="390" y="365" text-anchor="middle" class="small">it runs after DNS, for every connection: each redirect hop, each re-resolution, each address family</text>
+</svg>
+<figcaption>Time-of-check vs. time-of-use. The check and the connect must look at the same thing: the final IP.</figcaption>
+</figure>
+
+<h3>Where the safe check sits</h3>
+<p>Go's <code>net.Dialer</code> has a <code>Control</code> hook that runs after the address is resolved and the socket is created, just before <code>connect</code>. Its <code>address</code> argument is a literal <code>ip:port</code>. Return an error and the dial fails. Because <code>http.Transport</code> dials once per new connection, every redirect hop and every fresh DNS answer passes through it.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 280" role="img" aria-label="Safe fetch pipeline: parse URL and allow only http or https, resolve DNS, then for each IP the Control hook runs DenyInternal; allowed IPs connect, blocked ones fail with ErrBlocked. A 3xx response goes through CheckRedirect and back to resolve.">
+  <defs><marker id="arr-ssrf-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="50" width="130" height="64" rx="8"/>
+  <text x="85" y="76" text-anchor="middle" class="title">parse URL</text>
+  <text x="85" y="96" text-anchor="middle" class="small">http/https only</text>
+  <rect class="box" x="190" y="50" width="130" height="64" rx="8"/>
+  <text x="255" y="76" text-anchor="middle" class="title">resolve DNS</text>
+  <text x="255" y="96" text-anchor="middle" class="small">may return many IPs</text>
+  <rect class="box accent" x="360" y="40" width="190" height="84" rx="8"/>
+  <text x="455" y="66" text-anchor="middle" class="title">Dialer.Control</text>
+  <text x="455" y="86" text-anchor="middle" class="small">for each ip:port, just</text>
+  <text x="455" y="101" text-anchor="middle" class="small">before connect(2):</text>
+  <text x="455" y="116" text-anchor="middle" class="small">DenyInternal(ip:port)</text>
+  <rect class="box ok" x="600" y="50" width="160" height="64" rx="8"/>
+  <text x="680" y="76" text-anchor="middle" class="title">connect, fetch</text>
+  <text x="680" y="96" text-anchor="middle" class="small">public unicast only</text>
+  <rect class="box bad" x="360" y="166" width="190" height="50" rx="8"/>
+  <text x="455" y="188" text-anchor="middle" class="title">refuse</text>
+  <text x="455" y="205" text-anchor="middle" class="small">dial error wraps ErrBlocked</text>
+  <path class="line" d="M150 82 H188" marker-end="url(#arr-ssrf-3)"/>
+  <path class="line" d="M320 82 H358" marker-end="url(#arr-ssrf-3)"/>
+  <path class="line ok" d="M550 82 H598" marker-end="url(#arr-ssrf-3)"/>
+  <text x="574" y="74" text-anchor="middle" class="small">ok</text>
+  <path class="line bad" d="M455 124 V164" marker-end="url(#arr-ssrf-3)"/>
+  <text x="470" y="148" class="small">private, loopback, link-local…</text>
+  <path class="line dashed" d="M680 114 V232 H255 V116" marker-end="url(#arr-ssrf-3)"/>
+  <text x="680" y="252" text-anchor="end" class="small">3xx: CheckRedirect (max 3 hops, http/https),</text>
+  <text x="680" y="268" text-anchor="end" class="small">then the new host goes through the same dial check</text>
+</svg>
+<figcaption>One choke point. No code path can open a connection without passing the IP check.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Bypass</th><th>Example</th><th>Why a naive check fails</th><th>Fix</th></tr>
+  <tr><td><strong>Alternate IPv4 forms</strong></td><td><code>2130706433</code>, <code>127.1</code>, <code>0x7f000001</code></td><td>String prefixes don't match, but the resolver (getaddrinfo on macOS here) turns them into 127.0.0.1</td><td>Check the resolved IP, never the host string</td></tr>
+  <tr><td><strong>IPv6 forms</strong></td><td><code>[::ffff:127.0.0.1]</code>, <code>[::1]</code>, <code>[fd00:ec2::254]</code></td><td>IPv4 denylists don't know IPv6; mapped addresses hide an IPv4 inside</td><td><code>netip.Addr.Unmap()</code>, then <code>IsLoopback</code>, <code>IsPrivate</code>, …</td></tr>
+  <tr><td><strong>Redirects</strong></td><td>public URL → <code>302 Location: http://127.0.0.1/</code></td><td>Only the first URL was validated</td><td>Check at dial time (covers each hop); limit hops; or disable redirects</td></tr>
+  <tr><td><strong>DNS rebinding</strong></td><td>TTL-0 name: public IP first, 127.0.0.1 next</td><td>Check and connect do separate lookups (TOCTOU)</td><td>Check inside <code>Dialer.Control</code>, or resolve once and dial that IP</td></tr>
+  <tr><td><strong>Parser differentials</strong></td><td><code>http://good.example@evil.example/</code>, backslashes, odd encodings</td><td>Your validator and your HTTP client disagree on the host</td><td>Use one parser (<code>net/url</code>) and check the IP, not the parse</td></tr>
+  <tr><td><strong>Other schemes</strong></td><td><code>file:///etc/passwd</code>, <code>gopher://</code></td><td>Some clients (curl, libraries) speak many protocols</td><td>Allow only <code>http</code>/<code>https</code>; Go's client speaks only these by default</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>The safe client. <code>DenyInternal</code> uses <code>net/netip</code> predicates plus a few ranges netip has no helper for; <code>NewSafeClient</code> wires it into <code>Dialer.Control</code> and turns off proxies from the environment.</p>
+<pre><code>var ErrBlocked = errors.New("ssrf: blocked destination")
+
+// Ranges netip has no predicate for.
+var extraDeny = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),     // "this network"; 0.0.0.0 reaches localhost on many OSes
+	netip.MustParsePrefix("100.64.0.0/10"), // shared address space (carrier-grade NAT)
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),   // reserved, incl. 255.255.255.255
+}
+
+// DenyInternal allows only public unicast addresses.
+func DenyInternal(ap netip.AddrPort) error {
+	ip := ap.Addr().Unmap() // ::ffff:127.0.0.1 is 127.0.0.1
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return fmt.Errorf("%w: %s", ErrBlocked, ip)
+	}
+	for _, p := range extraDeny {
+		if p.Contains(ip) {
+			return fmt.Errorf("%w: %s", ErrBlocked, ip)
+		}
+	}
+	return nil
+}
+
+// NewSafeClient checks every address the client actually connects to.
+// Control runs after DNS resolution, just before connect(2), for every
+// attempt: first request, each redirect hop, each re-resolved name.
+func NewSafeClient(policy func(netip.AddrPort) error) *http.Client {
+	dialer := &amp;net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return err
+			}
+			return policy(ap)
+		},
+	}
+	return &amp;http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &amp;http.Transport{
+			Proxy:                 nil, // HTTP_PROXY would make the proxy dial, not us
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) &gt;= 3 {
+				return errors.New("ssrf: too many redirects")
+			}
+			if req.URL.Scheme != "http" &amp;&amp; req.URL.Scheme != "https" {
+				return fmt.Errorf("%w: scheme %q", ErrBlocked, req.URL.Scheme)
+			}
+			return nil // the new hop's IP is checked again at dial time
+		},
+	}
+}</code></pre>
+<p>The decision for metadata addresses is unit-tested, so no packet is ever sent to them. <code>ExampleDenyInternal</code> loops over addresses and prints the verdict; its pinned output (<code>go test</code> passes):</p>
+<pre><code># DenyInternal(addr:80)
+169.254.169.254          BLOCK
+fd00:ec2::254            BLOCK
+::ffff:169.254.169.254   BLOCK
+127.0.0.1                BLOCK
+::1                      BLOCK
+0.0.0.0                  BLOCK
+10.0.12.7                BLOCK
+172.20.0.5               BLOCK
+192.168.1.1              BLOCK
+100.64.0.1               BLOCK
+fe80::1                  BLOCK
+93.184.215.14            allow
+2606:4700::1111          allow</code></pre>
+<p>The vulnerable side: a string denylist (shown) and a "resolve, check, then fetch with a normal client" variant (<code>CheckThenFetch</code>, not shown). Both look reasonable in code review.</p>
+<pre><code>// NaiveHostCheck: a denylist on the hostname string. Common, and wrong.
+func NaiveHostCheck(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	h := u.Hostname()
+	for _, bad := range []string{"localhost", "127.", "10.", "192.168.", "169.254."} {
+		if h == bad || strings.HasPrefix(h, bad) {
+			return fmt.Errorf("%w: host %q", ErrBlocked, h)
+		}
+	}
+	return nil
+}</code></pre>
+<p><strong>The attack run.</strong> <code>cmd/demo</code> starts two <code>httptest</code> servers on 127.0.0.1: an <em>internal admin</em> server that returns a fake secret, and an <em>attacker</em> server that serves a page and a <code>302</code> to the admin server. A small fake DNS plays the attacker's name server: <code>attacker.example</code> points at the attacker server, and <code>rebind.example</code> answers <code>203.0.113.10</code> (a documentation range, never dialed) once, then <code>127.0.0.1</code>. In the rebinding row, the first answer was used when the URL was saved and checked. One test-only rule treats the attacker server's port as "the internet", since everything really runs on loopback. Real output (macOS laptop run; port numbers left out):</p>
+<pre><code>$ go run ./cmd/demo
+public page
+  string check:     200 hello from the internet
+  check-then-fetch: 200 hello from the internet
+  safe dialer:      200 hello from the internet
+plain loopback
+  string check:     rejected (ssrf: blocked destination: host "127.0.0.1")
+  check-then-fetch: rejected (ssrf: blocked destination: 127.0.0.1)
+  safe dialer:      blocked at dial: 127.0.0.1
+decimal IP 2130706433
+  string check:     LEAKED db_password=example-db-password
+  check-then-fetch: rejected (ssrf: blocked destination: 127.0.0.1)
+  safe dialer:      blocked at dial: 127.0.0.1
+IPv6-mapped ::ffff:127.0.0.1
+  string check:     LEAKED db_password=example-db-password
+  check-then-fetch: rejected (ssrf: blocked destination: 127.0.0.1)
+  safe dialer:      blocked at dial: 127.0.0.1
+302 redirect to 127.0.0.1
+  string check:     LEAKED db_password=example-db-password
+  check-then-fetch: LEAKED db_password=example-db-password
+  safe dialer:      blocked at dial: 127.0.0.1
+DNS rebinding
+  string check:     LEAKED db_password=example-db-password
+  check-then-fetch: LEAKED db_password=example-db-password
+  safe dialer:      blocked at dial: 127.0.0.1</code></pre>
+<p>The string check leaks in four of six cases. Resolve-then-fetch fixes the encodings but leaks on the redirect and on rebinding: the client connects to something it never checked. The safe dialer blocks all five attacks and still fetches the public page. The decimal row is OS-dependent: macOS's resolver parses <code>2130706433</code> as an IP; Go's pure-Go resolver (usual on Linux) may treat it as a DNS name instead. Don't rely on that: the dial-time check handles both.</p>
+<p><strong>Real-world scenario (hypothetical numbers).</strong> A SaaS app sends webhooks from an EC2 instance with an attached role and IMDSv1 enabled. A customer registers <code>http://169.254.169.254/latest/meta-data/iam/security-credentials/app-role</code> as a webhook URL; the delivery log shows the response body. The role's keys last hours and can read all customers' S3 exports. Fixes, by reach: the dial-time check (blocks this and the <code>10.0.0.0/8</code> Redis next door), never echoing response bodies in the delivery log, IMDSv2 required (hop limit 1), a narrowly scoped role (<a href="#iam">IAM</a>), and webhook delivery from a separate egress-only subnet.</p>
+
+<h3>Defense layers</h3>
+<table>
+  <tr><th>Layer</th><th>Control</th><th>Stops</th><th>Doesn't stop</th></tr>
+  <tr><td>Product</td><td>Host allowlist, when the feature only needs a few hosts (best option)</td><td>Almost everything</td><td>Open redirects on allowed hosts (keep the IP check too)</td></tr>
+  <tr><td>Application</td><td>Dial-time IP check, scheme allowlist, hop limit, no raw responses</td><td>Encodings, redirects, rebinding</td><td>Bugs in other code paths that use a plain client</td></tr>
+  <tr><td>Network</td><td>Egress proxy (e.g. Smokescreen-style) or a separate subnet with deny-by-default egress</td><td>Every client in the process, any language</td><td>Calls to things the proxy itself may reach</td></tr>
+  <tr><td>Cloud</td><td>IMDSv2 required, hop limit 1, least-privilege roles</td><td>Credential theft through simple GET SSRF</td><td>Access to other internal services</td></tr>
+</table>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Checking the hostname string.</strong> Decimal, hex, short and IPv6-mapped forms, plus any DNS name, walk past it. Real output above: 4 of 6 leaked. OWASP also warns against denylists and regexes for this.</li>
+  <li><strong>Checking before the redirect.</strong> Go's <code>http.Client</code> follows up to 10 redirects by default. Validating only the first URL validates nothing. Check at dial time, cap hops in <code>CheckRedirect</code>, or return <code>http.ErrUseLastResponse</code> to not follow at all.</li>
+  <li><strong>TOCTOU with DNS.</strong> "Resolve, check, then <code>http.Get(url)</code>" resolves twice. With a TTL-0 record the attacker picks a different answer for the second lookup. Check the address that is actually connected.</li>
+  <li><strong>Trusting <code>url.Parse</code> normalisation.</strong> It doesn't turn <code>2130706433</code> into an IP, and other parsers (a proxy, curl, a library in another language) may read the same string differently. The only reliable fact is the socket's peer IP.</li>
+  <li><strong>Forgetting the other clients.</strong> One safe client doesn't help if an image library, a PDF renderer or an SDK fetches URLs with its own client. Also unset <code>Proxy</code>: with <code>HTTP_PROXY</code> set, the proxy dials, and your Control hook only sees the proxy's IP.</li>
+  <li><strong>Leaking through errors.</strong> "connection refused" vs. "timeout" maps open ports. Return one generic error; log the detail (<a href="#logging">logging</a>).</li>
+  <li><strong>Blocking too little.</strong> Remember IPv6 (<code>::1</code>, <code>fc00::/7</code>, <code>fe80::/10</code>), <code>0.0.0.0</code> (reaches localhost on many systems) and the carrier-grade NAT range <code>100.64.0.0/10</code>. A WAF rule for <code>169.254</code> in the query string is no substitute (<a href="#waf">WAF</a>).</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Any feature that fetches a user-supplied URL turns your server into a proxy into your private network; cloud metadata credentials are the usual prize.</li>
+  <li>Check the IP the socket connects to, inside <code>net.Dialer.Control</code>, with <code>netip</code> predicates after <code>Unmap()</code>: it covers encodings, redirects and DNS rebinding in one place.</li>
+  <li>Layer it: host allowlists where possible, no raw responses, a deny-by-default egress proxy or subnet, IMDSv2 and least-privilege roles.</li>
+  <li>String checks and "check then fetch" leak: 4 of 6 and 2 of 6 attacks got through in the run above.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#iam">IAM</a> · <a href="#dns">DNS</a> · <a href="#waf">WAF</a> · <a href="#webhooks">Webhooks</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
