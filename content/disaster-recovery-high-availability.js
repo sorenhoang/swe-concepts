@@ -787,3 +787,301 @@ data lost:    361 orders written after the backup</code></pre>
 
 <p><strong>Related:</strong> <a href="#backups">Backups</a> · <a href="#failover">Failover</a> · <a href="#multi-region-deployment">Multi-Region Deployment</a> · <a href="#chaos-engineering">Chaos Engineering</a> · <a href="#slos">SLOs</a> · <a href="#real-world-dr-playbook">Real-World DR Playbook</a></p>
 `;
+CONTENT["multi-region-deployment"] = `
+<p class="tldr"><strong>TL;DR</strong>: Multi-region deployment runs your service in two or more geographic regions, so users get served from nearby and a whole region can fail without taking you down. Stateless code copies easily; <strong>data</strong> is the hard part, because regions are tens to hundreds of milliseconds apart and replication between them is usually asynchronous. Like a company with offices on two continents: easy to answer the phone in both, hard to keep one shared ledger that both can write to at once.</p>
+
+<h2>The problem it solves</h2>
+<p>A single cloud region is built from several availability zones, and a well-built single-region service survives losing one zone. It does not survive problems at the <strong>region</strong> level: a regional control-plane failure, a bad deploy of a regional service your stack depends on, a large network event, or the provider's own regional outage. Those are rare but real, and when they happen, every zone in the region can be affected at once.</p>
+<p>There are three reasons to go multi-region, and they lead to different designs:</p>
+<ul>
+  <li><strong>Availability.</strong> Survive a regional outage by moving traffic elsewhere. Active-passive is often enough; this is the <a href="#disaster-recovery">disaster recovery</a> view.</li>
+  <li><strong>Latency.</strong> Light in fiber covers roughly 200 km per millisecond, so a user on another continent pays tens to over a hundred milliseconds per round trip, and a page that makes several sequential calls pays it several times. Serving from a nearby region is the only fix that physics allows (a <a href="#cdn">CDN</a> helps for static content only).</li>
+  <li><strong>Data residency.</strong> Laws and contracts may require some users' personal data to be stored or processed in a given jurisdiction. The EU's GDPR, for example, restricts transfers of personal data outside the EEA unless specific safeguards apply. That forces per-region data placement, whatever you'd choose for latency.</li>
+</ul>
+<p>And reasons <em>not</em> to: you pay for capacity in every region (often idle), you pay for data crossing between them, every deploy, migration and on-call runbook becomes N times harder, and you have to pick a consistency model for data that can't be in two places at the same instant (see <a href="#cap-theorem">CAP</a>). Many products are better served by one region with multiple zones, good backups, and a tested DR plan.</p>
+
+<h2>How it works</h2>
+<h3>Active-passive vs active-active</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 350" role="img" aria-label="Left, active-passive: global routing sends all users to region A, which takes reads and writes; region B receives async replication and serves at most reads until failover. Right, active-active: users go to the nearest region; both regions take reads and writes and replicate to each other asynchronously, so concurrent writes can conflict.">
+  <defs><marker id="arr-mreg-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="190" y="24" text-anchor="middle" class="title">active-passive</text>
+  <text x="590" y="24" text-anchor="middle" class="title">active-active</text>
+  <path class="line dashed" d="M390 10 V340" style="stroke: var(--line)"/>
+
+  <rect class="box" x="115" y="40" width="150" height="34" rx="6"/><text x="190" y="62" text-anchor="middle">all users</text>
+  <rect class="box accent" x="115" y="100" width="150" height="34" rx="6"/><text x="190" y="122" text-anchor="middle">global routing</text>
+  <rect class="box ok" x="20" y="180" width="160" height="70" rx="8"/><text x="100" y="204" text-anchor="middle" class="title">region A</text><text x="100" y="224" text-anchor="middle" class="small">app + primary DB</text><text x="100" y="240" text-anchor="middle" class="small">reads and writes</text>
+  <rect class="box muted" x="210" y="180" width="160" height="70" rx="8"/><text x="290" y="204" text-anchor="middle" class="title">region B</text><text x="290" y="224" text-anchor="middle" class="small">app (scaled down)</text><text x="290" y="240" text-anchor="middle" class="small">replica DB</text>
+  <path class="line" d="M190 74 V98" marker-end="url(#arr-mreg-1)"/>
+  <path class="line" d="M170 134 L110 178" marker-end="url(#arr-mreg-1)"/>
+  <path class="line dashed" d="M210 134 L270 178" marker-end="url(#arr-mreg-1)"/>
+  <text x="262" y="152" class="small">on failover</text>
+  <path class="line accent dashed" d="M180 215 H208" marker-end="url(#arr-mreg-1)"/>
+  <text x="195" y="274" text-anchor="middle" class="small">one-way async replication</text>
+  <text x="195" y="304" text-anchor="middle" class="small">no write conflicts; far users pay latency;</text>
+  <text x="195" y="320" text-anchor="middle" class="small">RPO = replication lag at failover</text>
+
+  <rect class="box" x="420" y="40" width="130" height="34" rx="6"/><text x="485" y="62" text-anchor="middle">users near A</text>
+  <rect class="box" x="630" y="40" width="130" height="34" rx="6"/><text x="695" y="62" text-anchor="middle">users near B</text>
+  <rect class="box accent" x="515" y="100" width="150" height="34" rx="6"/><text x="590" y="122" text-anchor="middle">global routing</text>
+  <rect class="box ok" x="420" y="180" width="160" height="70" rx="8"/><text x="500" y="204" text-anchor="middle" class="title">region A</text><text x="500" y="224" text-anchor="middle" class="small">app + DB</text><text x="500" y="240" text-anchor="middle" class="small">reads and writes</text>
+  <rect class="box ok" x="610" y="180" width="160" height="70" rx="8"/><text x="690" y="204" text-anchor="middle" class="title">region B</text><text x="690" y="224" text-anchor="middle" class="small">app + DB</text><text x="690" y="240" text-anchor="middle" class="small">reads and writes</text>
+  <path class="line" d="M485 74 L560 98" marker-end="url(#arr-mreg-1)"/>
+  <path class="line" d="M695 74 L620 98" marker-end="url(#arr-mreg-1)"/>
+  <path class="line" d="M570 134 L510 178" marker-end="url(#arr-mreg-1)"/>
+  <path class="line" d="M610 134 L680 178" marker-end="url(#arr-mreg-1)"/>
+  <path class="line accent dashed" d="M582 208 H608" marker-end="url(#arr-mreg-1)"/>
+  <path class="line accent dashed" d="M608 226 H582" marker-end="url(#arr-mreg-1)"/>
+  <text x="595" y="274" text-anchor="middle" class="small">two-way async replication</text>
+  <text x="595" y="304" text-anchor="middle" class="small">low latency everywhere, no idle region;</text>
+  <text x="595" y="320" text-anchor="middle" class="small">the same row can be written in both: conflicts</text>
+</svg>
+<figcaption>Active-passive keeps one writer and moves it on failover. Active-active lets every region write, which means you must decide what happens when two regions change the same thing within the replication lag.</figcaption>
+</figure>
+<p><strong>Active-passive</strong> is <a href="#failover">failover</a> at region scale: one region owns all writes, others hold async copies and maybe serve reads. Regional failover means promoting the copy and moving traffic, and anything written in the old region but not yet replicated is lost. <strong>Active-active</strong> serves everyone locally, but now two regions can accept writes for the same record, and you need a rule for conflicts. A common middle ground: active-active for <em>traffic</em>, but each piece of data has one <strong>home region</strong> that takes its writes.</p>
+
+<h3>Global traffic routing</h3>
+<table>
+  <tr><th>Method</th><th>How the user reaches a region</th><th>Failover speed</th><th>Watch out for</th></tr>
+  <tr><td>GeoDNS / geolocation DNS</td><td>the <a href="#dns">DNS</a> server answers with a region based on where the resolver appears to be</td><td>DNS TTL plus resolver and client caching</td><td>the resolver's location is not always the user's (corporate VPNs, public resolvers)</td></tr>
+  <tr><td>Latency-based DNS</td><td>answers with the region that has measured lowest latency from that network (Route 53 calls this latency routing)</td><td>same as above</td><td>nearest by latency may not be allowed by residency rules</td></tr>
+  <tr><td>Anycast</td><td>the same IP is announced via BGP from many locations; the internet's routing delivers packets to a "nearby" one</td><td>as fast as BGP withdraws a route: no client caching involved</td><td>you don't control the path; long-lived TCP connections can break when routes shift</td></tr>
+  <tr><td>Global load balancer / edge proxy</td><td>an anycast front end (a CDN or a cloud global LB) terminates the connection and forwards to a healthy region</td><td>seconds, driven by its health checks</td><td>the global layer itself becomes a dependency for every region</td></tr>
+  <tr><td>Client-side region list</td><td>apps or SDKs know several regional endpoints and switch on errors</td><td>next request</td><td>needs app releases to change; mobile apps stay old for a long time</td></tr>
+</table>
+<p>All of these need <a href="#health-checks">health checks</a> that judge a region from the outside, and a deliberate rule for when to shift traffic: automatic shifting on a flaky check can push a healthy region's load onto another region that can't take it.</p>
+
+<h3>Data: lag, conflicts and ownership</h3>
+<p>Cross-region <a href="#replication">replication</a> is almost always <strong>asynchronous</strong>: waiting for another continent on every commit would add a long round trip to every write. That has three consequences, which the Go simulation below reproduces:</p>
+<ul>
+  <li><strong>Stale reads.</strong> A user writes in region A, and their next request lands in B before the change arrives. They don't see their own write. Fixes: route a user to one region consistently (sticky by user), or read from the home region after a write. See <a href="#eventual-consistency">Eventual Consistency</a>.</li>
+  <li><strong>Write conflicts.</strong> If A and B both update the same row within the lag window, each region accepts its own write. When the changes cross, something must pick. <strong>Last-writer-wins</strong> (LWW) keeps the one with the later timestamp and silently drops the other, and "later" is judged by clocks that can disagree (see <a href="#clock-skew">Clock Skew</a>).</li>
+  <li><strong>Data loss on evacuation.</strong> If region A dies, writes it accepted but hadn't shipped are stuck there. That's your RPO for a regional failure.</li>
+</ul>
+<p>The common way out of conflicts is <strong>single ownership per key</strong>: each user, tenant or account has a home region (often the one nearest them, or the one residency rules require). Writes for that key go to the home region, even if the request arrived elsewhere; reads can be served anywhere if slightly stale data is fine. There's then exactly one writer per key, so no conflicts. The cost is a cross-region round trip for the occasional user who is travelling, and a process for moving a home when a region is evacuated. Conflict-free data types (CRDTs) are another option for data like counters and sets, where merges can be defined.</p>
+
+<h3>Globally distributed databases</h3>
+<p>Some databases do the cross-region replication for you, each with a different answer to the trade-off:</p>
+<table>
+  <tr><th>Database</th><th>Writes</th><th>Consistency across regions</th></tr>
+  <tr><td>Google Cloud Spanner</td><td>synchronous Paxos replication; a write commits when a majority of voting replicas agree</td><td>external consistency, using TrueTime timestamps; writes pay cross-region latency</td></tr>
+  <tr><td>CockroachDB</td><td>Raft replication; tables can be <code>REGIONAL BY ROW</code> (each row has a home region), <code>REGIONAL BY TABLE</code> or <code>GLOBAL</code></td><td>serializable by default; a survival goal of zone (default) or region decides what failures it tolerates</td></tr>
+  <tr><td>DynamoDB global tables</td><td>every region's replica accepts writes</td><td>default multi-Region eventual consistency: async, usually within a second, conflicts resolved by last writer wins per item; optional multi-Region strong consistency across exactly three Regions, RPO zero</td></tr>
+  <tr><td>Aurora Global Database</td><td>one primary region takes writes; up to 10 read-only secondary regions</td><td>storage-level replication, typically under a second of lag; switchover (planned, no data loss) or failover to a secondary</td></tr>
+</table>
+<p>Note what DynamoDB's default mode does on a conflict: the same LWW the simulation shows losing a write. That's fine for data where the last update really should win (a profile field), and dangerous for read-modify-write data (a cart, a balance).</p>
+
+<h3>Cells and static stability</h3>
+<p>Two ideas from large cloud providers make regions fail smaller and recover without heroics. A <strong>cell-based architecture</strong> splits the service into many independent copies (cells), each with its own app instances and data, serving a slice of customers; a thin router maps each customer to a cell. A bad deploy or a poison request takes out one cell, not everyone. Cells can live within a region, and regions are just the biggest cells. <strong>Static stability</strong>, as Amazon's Builders' Library puts it, means "the overall system keeps working even when a dependency becomes impaired": capacity for a failover is provisioned <em>before</em> the failure, so recovery doesn't depend on launching instances or calling a control plane that may be failing too.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="A thin cell router maps customers to cells 1 to 4, two in each region. Cell 2 fails and only its quarter of customers is affected. Below, static stability: before, each region runs at 50 percent of its capacity; region A fails; after, region B serves 100 percent with capacity that already existed, no scaling or control plane calls.">
+  <defs><marker id="arr-mreg-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="290" y="14" width="200" height="34" rx="6"/><text x="390" y="36" text-anchor="middle">cell router (thin, static map)</text>
+  <rect class="box muted" x="20" y="70" width="360" height="106" rx="10"/><text x="200" y="170" text-anchor="middle" class="small">region A</text>
+  <rect class="box muted" x="400" y="70" width="360" height="106" rx="10"/><text x="580" y="170" text-anchor="middle" class="small">region B</text>
+  <rect class="box ok" x="40" y="86" width="150" height="56" rx="6"/><text x="115" y="108" text-anchor="middle" class="title">cell 1</text><text x="115" y="128" text-anchor="middle" class="small">customers 1/4</text>
+  <rect class="box bad" x="210" y="86" width="150" height="56" rx="6"/><text x="285" y="108" text-anchor="middle" class="title">cell 2: failed</text><text x="285" y="128" text-anchor="middle" class="small">only these 1/4 hit</text>
+  <rect class="box ok" x="420" y="86" width="150" height="56" rx="6"/><text x="495" y="108" text-anchor="middle" class="title">cell 3</text><text x="495" y="128" text-anchor="middle" class="small">customers 1/4</text>
+  <rect class="box ok" x="590" y="86" width="150" height="56" rx="6"/><text x="665" y="108" text-anchor="middle" class="title">cell 4</text><text x="665" y="128" text-anchor="middle" class="small">customers 1/4</text>
+  <path class="line" d="M330 48 L130 84" marker-end="url(#arr-mreg-2)"/>
+  <path class="line bad" d="M370 48 L295 84" marker-end="url(#arr-mreg-2)"/>
+  <path class="line" d="M410 48 L485 84" marker-end="url(#arr-mreg-2)"/>
+  <path class="line" d="M450 48 L655 84" marker-end="url(#arr-mreg-2)"/>
+
+  <text x="390" y="204" text-anchor="middle" class="title">static stability: capacity is already there</text>
+  <text x="120" y="232" text-anchor="middle" class="small">before</text>
+  <rect class="box muted" x="30" y="240" width="80" height="60" rx="4"/><rect class="box ok" x="30" y="270" width="80" height="30" rx="4"/><text x="70" y="318" text-anchor="middle" class="small">A: 50%</text>
+  <rect class="box muted" x="130" y="240" width="80" height="60" rx="4"/><rect class="box ok" x="130" y="270" width="80" height="30" rx="4"/><text x="170" y="318" text-anchor="middle" class="small">B: 50%</text>
+  <path class="line" d="M240 270 H330" marker-end="url(#arr-mreg-2)"/><text x="285" y="262" text-anchor="middle" class="small">A fails</text>
+  <text x="430" y="232" text-anchor="middle" class="small">after</text>
+  <rect class="box bad" x="350" y="240" width="80" height="60" rx="4"/><text x="390" y="275" text-anchor="middle" class="small">down</text><text x="390" y="318" text-anchor="middle" class="small">A: 0%</text>
+  <rect class="box ok" x="450" y="240" width="80" height="60" rx="4"/><text x="490" y="318" text-anchor="middle" class="small">B: 100%</text>
+  <text x="560" y="258" class="small">no autoscaling wait,</text>
+  <text x="560" y="276" class="small">no control plane calls,</text>
+  <text x="560" y="294" class="small">just shift traffic</text>
+</svg>
+<figcaption>Cells shrink the blast radius of a failure; pre-provisioned headroom means an evacuation is a routing change, not a scramble for capacity in the middle of an outage.</figcaption>
+</figure>
+
+<h3>Cross-region costs</h3>
+<p>Besides duplicate compute and storage, cloud providers charge for data transferred between regions, typically more than for traffic inside a region. Replication streams, cross-region service calls, log shipping and backups copied to another region all add up, and a chatty design that makes cross-region calls per request pays in money as well as latency. Check your provider's current data transfer pricing and measure cross-region bytes before and after the move.</p>
+
+<h2>Example</h2>
+<p><strong>A two-region simulation in Go.</strong> Real cross-region lag can't be reproduced deterministically on a laptop, so this is a small in-memory model: each region has its own copy of the data, writes ship to the other region after <code>Lag</code> (300 ms), and a forwarded write costs <code>RTT</code> (80 ms). The operation is a shopping-cart "add item", a read-modify-write, which is exactly the kind of update LWW handles badly. The core:</p>
+<pre><code>// World holds the regions, a simulated clock and the replication queue.
+type World struct {
+	Now      time.Duration
+	Lag      time.Duration // async replication delay between regions
+	RTT      time.Duration // cross-region round trip, paid by forwarded writes
+	Regions  map[string]*Region
+	Home     map[string]string // key -&gt; owning region; empty means "any region writes" (LWW)
+	inflight []msg
+}
+
+func NewWorld(lag, rtt time.Duration, names ...string) *World {
+	w := &amp;World{Lag: lag, RTT: rtt, Regions: map[string]*Region{}, Home: map[string]string{}}
+	for _, n := range names {
+		w.Regions[n] = &amp;Region{Name: n, data: map[string]Version{}}
+	}
+	return w
+}
+
+var ErrRegionDown = errors.New("region down")
+
+// AddItem is a read-modify-write: read the cart in a region, append, write back.
+// It returns the latency the caller saw.
+func (w *World) AddItem(region, key, item string) (time.Duration, error) {
+	at, latency := region, time.Duration(0)
+	if home, ok := w.Home[key]; ok &amp;&amp; home != region {
+		at, latency = home, w.RTT // forward the write to the key's home region
+	}
+	r := w.Regions[at]
+	if r.Down {
+		return latency, ErrRegionDown
+	}
+	v := r.data[key]
+	nv := Version{Items: append(slices.Clone(v.Items), item), TS: w.Now + r.Skew, Origin: at}
+	r.data[key] = nv
+	for name := range w.Regions { // ship the change to every other region, later
+		if name != at {
+			w.inflight = append(w.inflight, msg{to: name, key: key, v: nv, at: w.Now + w.Lag})
+		}
+	}
+	return latency, nil
+}
+
+// Read returns the cart as the given region sees it right now.
+func (w *World) Read(region, key string) []string { return w.Regions[region].data[key].Items }
+
+// Advance moves time forward and applies replication that has arrived.
+// Conflicts are resolved by last-writer-wins on TS (ties: origin name).
+func (w *World) Advance(d time.Duration) {
+	w.Now += d
+	var left []msg
+	for _, m := range w.inflight {
+		if m.at &gt; w.Now || w.Regions[m.to].Down || w.Regions[m.v.Origin].Down {
+			left = append(left, m)
+			continue
+		}
+		r := w.Regions[m.to]
+		cur, ok := r.data[m.key]
+		if !ok || m.v.TS &gt; cur.TS || (m.v.TS == cur.TS &amp;&amp; m.v.Origin &gt; cur.Origin) {
+			r.data[m.key] = m.v
+		}
+	}
+	w.inflight = left
+}
+
+// Evacuate moves a failed region's keys to target. Changes it had not
+// shipped yet are gone with it; they are dropped and counted.
+func (w *World) Evacuate(region, target string) (lost int) {
+	for k, h := range w.Home {
+		if h == region {
+			w.Home[k] = target
+		}
+	}
+	var left []msg
+	for _, m := range w.inflight {
+		if m.v.Origin == region {
+			lost++ // ponytail: one message per (change, peer); with 2 regions that is one per change
+			continue
+		}
+		left = append(left, m)
+	}
+	w.inflight = left
+	return lost
+}</code></pre>
+<p><strong>Stale read.</strong> A user adds a book in <code>eu</code>; their next request lands in <code>us</code>. Pinned output of <code>Example_staleRead</code>:</p>
+<pre><code>t=0ms    eu=[book] us=[]
+t=100ms  eu=[book] us=[] &lt;- us read is stale
+t=300ms  eu=[book] us=[book]</code></pre>
+<p><strong>Conflict: LWW vs a home region.</strong> Both examples run the same two writes. <code>us</code>'s clock runs 50 ms fast (<a href="#clock-skew">clock skew</a>):</p>
+<pre><code>// Active-active, any region takes writes, last-writer-wins on timestamps.
+// us's clock runs 50 ms fast, which decides the winner.
+func Example_lastWriterWins() {
+	w := NewWorld(300*time.Millisecond, 80*time.Millisecond, "eu", "us")
+	w.Regions["us"].Skew = 50 * time.Millisecond
+
+	w.AddItem("us", "cart:42", "pen") // stamped 0+50 = 50ms
+	w.Advance(20 * time.Millisecond)
+	w.AddItem("eu", "cart:42", "book") // stamped 20ms, really happened later
+	fmt.Println("before replication:", w.Snapshot("cart:42"))
+	w.Advance(time.Second)
+	fmt.Println("after replication: ", w.Snapshot("cart:42"), "&lt;- book lost")
+	// Output:
+	// before replication: eu=[book] us=[pen]
+	// after replication:  eu=[pen] us=[pen] &lt;- book lost
+}
+
+// Same writes, but cart:42 has a home region. us forwards its write to eu,
+// which applies both read-modify-writes in order.
+func Example_homeRegion() {
+	w := NewWorld(300*time.Millisecond, 80*time.Millisecond, "eu", "us")
+	w.Regions["us"].Skew = 50 * time.Millisecond
+	w.Home["cart:42"] = "eu"
+
+	lat, _ := w.AddItem("us", "cart:42", "pen")
+	fmt.Println("us write latency:", lat)
+	w.Advance(20 * time.Millisecond)
+	lat, _ = w.AddItem("eu", "cart:42", "book")
+	fmt.Println("eu write latency:", lat)
+	w.Advance(time.Second)
+	fmt.Println("after replication:", w.Snapshot("cart:42"), "&lt;- nothing lost")
+	// Output:
+	// us write latency: 80ms
+	// eu write latency: 0s
+	// after replication: eu=[pen book] us=[pen book] &lt;- nothing lost
+}</code></pre>
+<p>With LWW, the book was added <em>later</em> in real time but carries the earlier timestamp, so it is dropped in both regions, and nothing reports an error. With <code>eu</code> as the cart's home region, the <code>us</code> write pays 80 ms to be forwarded, and both items survive because one region applies them in order.</p>
+<p><strong>Region evacuation.</strong> The home region fails 100 ms after accepting a write it hadn't shipped yet:</p>
+<pre><code>// eu fails 100 ms after a write it has not shipped yet. Ownership of its
+// keys moves to us; the unshipped change is the data lost (the RPO).
+func Example_evacuation() {
+	w := NewWorld(300*time.Millisecond, 80*time.Millisecond, "eu", "us")
+	w.Home["cart:42"] = "eu"
+	w.AddItem("eu", "cart:42", "book")
+	w.Advance(time.Second) // book reaches us
+	w.AddItem("eu", "cart:42", "lamp")
+	w.Advance(100 * time.Millisecond)
+	w.Regions["eu"].Down = true // the region fails
+
+	_, err := w.AddItem("us", "cart:42", "mug")
+	fmt.Println("us write forwarded to eu:", err)
+
+	lost := w.Evacuate("eu", "us")
+	fmt.Println("evacuate eu -&gt; us, unshipped changes lost:", lost)
+	lat, err := w.AddItem("us", "cart:42", "mug")
+	fmt.Println("us write, now local:", lat, err)
+	fmt.Println(w.Snapshot("cart:42"), "&lt;- lamp only ever existed in eu")
+	// Output:
+	// us write forwarded to eu: region down
+	// evacuate eu -&gt; us, unshipped changes lost: 1
+	// us write, now local: 0s &lt;nil&gt;
+	// eu=[book lamp] us=[book mug] &lt;- lamp only ever existed in eu
+}</code></pre>
+<p>Until the evacuation, writes for <code>eu</code>-homed keys fail even though <code>us</code> is healthy, so evacuation must be fast and practiced. After it, <code>us</code> owns the key and writes are local. The lamp is the regional RPO: it exists only in the dead region. All four examples pass under <code>go test</code> with their pinned <code>// Output:</code> blocks.</p>
+<p><strong>Hypothetical scenario with numbers.</strong> A SaaS product with 60% of customers in Europe and 40% in North America runs active-active in two regions, each tenant homed in its nearer region, async replication with a typical lag of 0.5 s, and each region at no more than 45% of capacity so either can take everything. When one region's database fails, the team evacuates: they flip the tenant-to-region map and shift traffic, which takes 6 minutes including the decision. Tenants homed there lose writes from the last ~0.5 s before the failure, and their latency rises from ~20 ms to ~100 ms until failback. No capacity had to be launched, because it was already running.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Active-active with naive LWW.</strong> Read-modify-write data (carts, balances, counters, inventory) silently loses updates, as the simulation shows. Use a home region per key, CRDTs, or a database with synchronous cross-region consensus for that data.</li>
+  <li><strong>Hidden global dependencies.</strong> Two healthy regions don't help if both call one auth service, one secrets store, one config database or one DNS provider in a single region. List every dependency on the request path and ask where it runs.</li>
+  <li><strong>Untested evacuation.</strong> Teams find out during the outage that the second region lacks capacity, a feature flag, a secret or an IAM role. Evacuate regions on purpose, on a schedule (see <a href="#chaos-engineering">Chaos Engineering</a>).</li>
+  <li><strong>Chatty cross-region calls.</strong> A request that makes five sequential calls to another region adds five long round trips. Keep each request's work in one region; replicate data instead of calling for it.</li>
+  <li><strong>Scaling up during the failure.</strong> Relying on autoscaling or provisioning APIs to absorb an evacuated region's traffic depends on the control plane at its worst moment. Pre-provision the headroom (static stability).</li>
+  <li><strong>Ignoring replication lag.</strong> Lag is your regional RPO and the window for stale reads and conflicts. Measure it, alert on it, and know what happens to writes inside it.</li>
+  <li><strong>Residency as an afterthought.</strong> Backups, logs, analytics copies and support tools also hold personal data. Placement rules have to cover them, not just the primary database.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Go multi-region for availability, latency or residency, and accept the cost: double infrastructure, cross-region transfer fees and harder operations.</li>
+  <li>Cross-region replication is async: expect stale reads, an RPO equal to the lag, and conflicts if more than one region writes the same data.</li>
+  <li>Prefer one home region per key over last-writer-wins for anything read-modify-write.</li>
+  <li>Make evacuation boring: cells, pre-provisioned headroom, no single-region dependencies, and regular drills.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#failover">Failover</a> · <a href="#disaster-recovery">Disaster Recovery</a> · <a href="#replication">Replication</a> · <a href="#eventual-consistency">Eventual Consistency</a> · <a href="#clock-skew">Clock Skew</a> · <a href="#load-balancing">Load Balancing</a></p>
+`;
+
