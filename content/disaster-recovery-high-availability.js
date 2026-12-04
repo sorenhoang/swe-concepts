@@ -1085,3 +1085,310 @@ func Example_evacuation() {
 <p><strong>Related:</strong> <a href="#failover">Failover</a> · <a href="#disaster-recovery">Disaster Recovery</a> · <a href="#replication">Replication</a> · <a href="#eventual-consistency">Eventual Consistency</a> · <a href="#clock-skew">Clock Skew</a> · <a href="#load-balancing">Load Balancing</a></p>
 `;
 
+CONTENT["chaos-engineering"] = `
+<p class="tldr"><strong>TL;DR</strong>: Chaos engineering is running <strong>controlled experiments</strong> that inject real-world failures (a slow dependency, a killed instance, a lost zone) to check that your system keeps its <strong>steady state</strong>. It is a fire drill for software: you find out whether the exits work on a calm Tuesday, with the fire brigade standing by, instead of during the real fire.</p>
+
+<h2>The problem it solves</h2>
+<p>You added <a href="#timeouts">timeouts</a>, <a href="#retries">retries</a>, <a href="#circuit-breakers">circuit breakers</a>, <a href="#failover">failover</a> and a fallback page. All of it is code that runs only when something breaks, so it almost never runs. Unit tests use mocks, not a TCP connection that hangs or a pool that fills up. The first real test is usually an outage.</p>
+<p>Chaos engineering turns that around: state "healthy" as a number, predict it survives a fault, inject the fault on purpose with a small blast radius and a kill switch, and watch. Either your confidence now rests on evidence, or you found a weakness before your customers did.</p>
+<p>The idea grew up at Netflix after its move to AWS. Its 2011 blog post "The Netflix Simian Army" described <strong>Chaos Monkey</strong> (randomly terminates instances in production, so every service must survive losing one), <strong>Latency Monkey</strong> (adds artificial delays to client-server calls) and <strong>Chaos Gorilla</strong> (simulates the loss of a whole availability zone). Netflix open-sourced Chaos Monkey in July 2012.</p>
+
+<h2>How it works</h2>
+<p>The <a href="https://principlesofchaos.org/">Principles of Chaos Engineering</a> define it as "the discipline of experimenting on a system in order to build confidence in the system's capability to withstand turbulent conditions in production". The key word is <em>experimenting</em>: this is the scientific method, not random breakage.</p>
+<ol>
+  <li><strong>Define steady state</strong> as a measurable output that shows normal behaviour. Prefer business or user-facing metrics (orders per minute, success rate, p99 latency) over CPU graphs, because they tell you whether users noticed.</li>
+  <li><strong>Hypothesise</strong> that steady state will continue in both the <em>control group</em> (no fault) and the <em>experiment group</em> (fault injected).</li>
+  <li><strong>Introduce variables that reflect real-world events</strong>: servers crash, disks fail, network connections are severed, a dependency gets slow.</li>
+  <li><strong>Try to disprove the hypothesis</strong> by looking for a difference in steady state between the two groups.</li>
+</ol>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Experiment loop: define steady state, hypothesise, inject a fault, compare experiment to control. No difference raises confidence; a difference is a weakness to fix. A stop condition watches the injection and aborts it. Repeat continuously.">
+  <defs><marker id="arr-chaos-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="40" width="165" height="70" rx="8"/>
+  <text x="102" y="64" text-anchor="middle" class="title">1. Steady state</text>
+  <text x="102" y="82" text-anchor="middle" class="small">a measurable output:</text>
+  <text x="102" y="97" text-anchor="middle" class="small">ok rate, p99, orders/min</text>
+  <rect class="box" x="210" y="40" width="165" height="70" rx="8"/>
+  <text x="292" y="64" text-anchor="middle" class="title">2. Hypothesis</text>
+  <text x="292" y="82" text-anchor="middle" class="small">it holds in control and</text>
+  <text x="292" y="97" text-anchor="middle" class="small">in experiment groups</text>
+  <rect class="box accent" x="400" y="40" width="165" height="70" rx="8"/>
+  <text x="482" y="64" text-anchor="middle" class="title">3. Inject a fault</text>
+  <text x="482" y="82" text-anchor="middle" class="small">a real-world event,</text>
+  <text x="482" y="97" text-anchor="middle" class="small">small blast radius</text>
+  <rect class="box" x="590" y="40" width="170" height="70" rx="8"/>
+  <text x="675" y="64" text-anchor="middle" class="title">4. Compare</text>
+  <text x="675" y="82" text-anchor="middle" class="small">experiment vs control:</text>
+  <text x="675" y="97" text-anchor="middle" class="small">any difference?</text>
+  <path class="line" d="M185 75 H208" marker-end="url(#arr-chaos-1)"/>
+  <path class="line" d="M375 75 H398" marker-end="url(#arr-chaos-1)"/>
+  <path class="line" d="M565 75 H588" marker-end="url(#arr-chaos-1)"/>
+  <rect class="box bad" x="400" y="190" width="170" height="70" rx="8"/>
+  <text x="485" y="214" text-anchor="middle" class="title">difference found</text>
+  <text x="485" y="232" text-anchor="middle" class="small">a weakness: fix it,</text>
+  <text x="485" y="247" text-anchor="middle" class="small">then rerun the experiment</text>
+  <rect class="box ok" x="590" y="190" width="170" height="70" rx="8"/>
+  <text x="675" y="214" text-anchor="middle" class="title">no difference</text>
+  <text x="675" y="232" text-anchor="middle" class="small">confidence up: widen the</text>
+  <text x="675" y="247" text-anchor="middle" class="small">blast radius, automate it</text>
+  <path class="line bad" d="M630 110 L520 188" marker-end="url(#arr-chaos-1)"/>
+  <path class="line ok" d="M700 110 V188" marker-end="url(#arr-chaos-1)"/>
+  <rect class="box bad" x="130" y="190" width="235" height="70" rx="8"/>
+  <text x="247" y="214" text-anchor="middle" class="title">stop condition (guardrail)</text>
+  <text x="247" y="232" text-anchor="middle" class="small">watched during steps 3 and 4</text>
+  <text x="247" y="247" text-anchor="middle" class="small">breached: abort, remove the fault</text>
+  <path class="line bad dashed" d="M300 190 V150 H450 V113" marker-end="url(#arr-chaos-1)"/>
+  <text x="375" y="143" text-anchor="middle" class="small">abort</text>
+  <path class="line dashed" d="M675 260 V300 H60 V113" marker-end="url(#arr-chaos-1)"/>
+  <path class="line dashed" d="M485 260 V300"/>
+  <text x="400" y="318" text-anchor="middle" class="small">repeat: run it again after every change, ideally automatically</text>
+</svg>
+<figcaption>The experiment loop. A run where nothing breaks is still a result: it is evidence, not just hope.</figcaption>
+</figure>
+
+<p>The principles add five practices on top of the loop: <strong>build the hypothesis around steady-state behaviour</strong> (what users get, not how it works inside); <strong>vary real-world events</strong>, weighted by likelihood and damage; <strong>run experiments in production</strong>, because staging has different traffic, data and configuration (you earn this step by step); <strong>automate experiments to run continuously</strong>, since a fixed weakness can return with the next deploy; and <strong>minimise blast radius</strong>.</p>
+
+<h3>Fault types and the tools that inject them</h3>
+<table>
+  <tr><th>Fault</th><th>Real event it mimics</th><th>What it tests</th><th>How to inject it</th></tr>
+  <tr><td><strong>Latency</strong></td><td>slow dependency, GC pause, saturated link</td><td><a href="#timeouts">timeouts</a>, pool sizing, <a href="#tail-latency">tail latency</a> amplification</td><td>Toxiproxy <code>latency</code>; Chaos Mesh NetworkChaos delay; Litmus <code>pod-network-latency</code>; Gremlin Latency; FIS <code>aws:ecs:task-network-latency</code>, <code>aws:eks:pod-network-latency</code></td></tr>
+  <tr><td><strong>Errors</strong></td><td>dependency returns 5xx, throttling</td><td><a href="#retries">retries</a> with backoff, fallbacks, error budgets</td><td>Chaos Mesh HTTPChaos; Litmus <code>pod-http-status-code</code>; FIS <code>aws:fis:inject-api-internal-error</code> (AWS API calls); in-process fault flags</td></tr>
+  <tr><td><strong>Kill</strong></td><td>crashed process, terminated VM or pod</td><td>redundancy, <a href="#health-checks">health checks</a>, restart, <a href="#failover">failover</a></td><td>Chaos Monkey; Chaos Mesh PodChaos <code>pod-kill</code>; Litmus <code>pod-delete</code>; Gremlin Shutdown, Process Killer; FIS <code>aws:ec2:terminate-instances</code>, <code>aws:rds:failover-db-cluster</code>; <code>docker kill</code></td></tr>
+  <tr><td><strong>Resource exhaustion</strong></td><td>CPU hog neighbour, memory leak, full disk</td><td>limits, <a href="#autoscaling">autoscaling</a>, <a href="#backpressure">backpressure</a>, alerting</td><td>Chaos Mesh StressChaos; Litmus <code>pod-cpu-hog</code>, <code>disk-fill</code>; Gremlin CPU, Memory, Disk; FIS <code>aws:eks:pod-cpu-stress</code></td></tr>
+  <tr><td><strong>Network partition / loss</strong></td><td>dropped route, firewall change, AZ link loss</td><td>quorum, <a href="#leader-election">leader election</a>, split-brain handling (<a href="#network-partitions">partitions</a>)</td><td>Toxiproxy <code>timeout</code> (blackhole), <code>reset_peer</code>; Chaos Mesh NetworkChaos partition; Litmus <code>pod-network-partition</code>; Gremlin Blackhole, Packet Loss; FIS <code>aws:network:disrupt-connectivity</code></td></tr>
+  <tr><td><strong>Dependency outage</strong></td><td>database, cache, third-party API or DNS gone</td><td>graceful degradation, <a href="#circuit-breakers">circuit breakers</a>, cached fallbacks</td><td>Toxiproxy <code>down</code> (disable the proxy); Chaos Mesh DNSChaos; Litmus <code>pod-dns-error</code>; Gremlin DNS</td></tr>
+  <tr><td><strong>Clock</strong></td><td>NTP failure, <a href="#clock-skew">clock skew</a>, leap events</td><td>token expiry, leases, ordering by timestamp</td><td>Chaos Mesh TimeChaos; Gremlin Time Travel (hosts only); inject a clock interface in Go code</td></tr>
+</table>
+<p><strong>Toxiproxy</strong> (Shopify) is a TCP proxy with an HTTP API and a Go client, ideal for tests and CI. <strong>Chaos Mesh</strong> and <strong>LitmusChaos</strong> are open-source, Kubernetes-native tools driven by custom resources; both are CNCF incubating projects (since Feb and Jan 2022). <strong>Gremlin</strong> is a commercial platform with an agent for hosts, containers and Kubernetes. <strong>AWS Fault Injection Service (FIS)</strong> runs experiment templates of actions, targets and stop conditions against AWS resources.</p>
+
+<h3>Blast radius and stop conditions</h3>
+<p><strong>Blast radius</strong> is how much of the system (and how many users) an experiment can hurt if the hypothesis is wrong. You grow it in steps, and every step must pass before the next one runs. A <strong>stop condition</strong> is an automatic abort: a threshold on the same steady-state metrics, checked continuously, that removes the fault the moment users start to suffer. Make it looser than your SLO (a small dip is expected) but far tighter than "customers complained". AWS FIS, for example, wires stop conditions to CloudWatch alarms; a stopped experiment cannot be resumed.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 320" role="img" aria-label="Blast radius grows in five steps: local test with Toxiproxy, staging, one production instance or one percent of traffic, one availability zone or cell, and a region evacuation game day. Each promotion needs the hypothesis to hold; a stop condition breach aborts back to the last safe step.">
+  <defs><marker id="arr-chaos-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <path class="line" d="M20 270 H760"/>
+  <rect class="box ok" x="20" y="225" width="135" height="45" rx="6"/>
+  <text x="87" y="244" text-anchor="middle" class="title">1. local / CI</text>
+  <text x="87" y="260" text-anchor="middle" class="small">Toxiproxy, in tests</text>
+  <rect class="box ok" x="170" y="190" width="135" height="80" rx="6"/>
+  <text x="237" y="212" text-anchor="middle" class="title">2. staging</text>
+  <text x="237" y="228" text-anchor="middle" class="small">real infra, fake users</text>
+  <rect class="box accent" x="320" y="150" width="135" height="120" rx="6"/>
+  <text x="387" y="172" text-anchor="middle" class="title">3. prod canary</text>
+  <text x="387" y="188" text-anchor="middle" class="small">1 instance or 1%</text>
+  <text x="387" y="202" text-anchor="middle" class="small">of traffic</text>
+  <rect class="box accent" x="470" y="105" width="135" height="165" rx="6"/>
+  <text x="537" y="127" text-anchor="middle" class="title">4. one AZ / cell</text>
+  <text x="537" y="143" text-anchor="middle" class="small">a share of all users</text>
+  <rect class="box bad" x="620" y="55" width="140" height="215" rx="6"/>
+  <text x="690" y="77" text-anchor="middle" class="title">5. region</text>
+  <text x="690" y="93" text-anchor="middle" class="small">evacuation, as a</text>
+  <text x="690" y="107" text-anchor="middle" class="small">planned game day</text>
+  <path class="line ok" d="M100 215 Q140 170 190 182" marker-end="url(#arr-chaos-2)"/>
+  <path class="line ok" d="M250 180 Q290 130 340 142" marker-end="url(#arr-chaos-2)"/>
+  <path class="line ok" d="M400 140 Q440 85 490 97" marker-end="url(#arr-chaos-2)"/>
+  <path class="line ok" d="M550 95 Q590 38 640 47" marker-end="url(#arr-chaos-2)"/>
+  <text x="250" y="110" text-anchor="middle" class="small">promote only if the hypothesis held</text>
+  <text x="537" y="218" text-anchor="middle" class="small">breach: abort,</text>
+  <text x="537" y="234" text-anchor="middle" class="small">back to step 3</text>
+  <path class="line bad dashed" d="M595 252 H458" marker-end="url(#arr-chaos-2)"/>
+  <text x="390" y="292" text-anchor="middle" class="small">users at risk if the hypothesis is wrong grow from left to right</text>
+  <text x="390" y="310" text-anchor="middle" class="small">every step runs the same hypothesis with the same stop conditions</text>
+</svg>
+<figcaption>Expanding the blast radius. Each step needs a stop condition, an owner who can pull it, and a rollback that is faster than the damage.</figcaption>
+</figure>
+
+<h3>Game days</h3>
+<p>A <strong>game day</strong> is a scheduled, people-in-the-room chaos experiment, usually for big faults that are hard to automate: "the primary database dies", "we lose one AZ", "evacuate region A". Beyond the software, it tests the humans and the process: do the <a href="#alerts">alerts</a> fire and reach the right <a href="#on-call">on-call</a> engineer, are the runbooks correct, can people find the dashboards, does the <a href="#disaster-recovery">disaster recovery</a> plan meet its RTO? Name an owner, someone with authority to abort, and a scribe for the timeline. Announce it, agree the stop conditions in advance, and write it up like a blameless <a href="#postmortems">postmortem</a>.</p>
+
+<h2>Example</h2>
+<p>A Go price service calls a pricing API. Between them sits <strong>Toxiproxy</strong>, a TCP proxy in Docker that can add faults ("toxics") on command. The experiment drives 8 concurrent users at the service, checks steady state once per second, and injects two faults in turn: <strong>+600 ms latency</strong>, then a <strong>cut</strong> (a blackhole: data stops and the connection never closes). We run it against two versions of the service: a <em>naive</em> one (default <code>http.Client</code>: no timeout, no fallback) and a <em>hardened</em> one (150 ms budget, then the last good price, marked degraded).</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 190" role="img" aria-label="Experiment setup: the Go experiment sends load to the price service, which calls the pricing API through Toxiproxy in Docker. The experiment adds and removes toxics through the Toxiproxy API and checks steady state every second.">
+  <defs><marker id="arr-chaos-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="20" y="60" width="160" height="70" rx="8"/>
+  <text x="100" y="84" text-anchor="middle" class="title">Go experiment</text>
+  <text x="100" y="102" text-anchor="middle" class="small">8 users, 1 s windows</text>
+  <text x="100" y="117" text-anchor="middle" class="small">stop condition check</text>
+  <rect class="box" x="230" y="60" width="160" height="70" rx="8"/>
+  <text x="310" y="84" text-anchor="middle" class="title">price service</text>
+  <text x="310" y="102" text-anchor="middle" class="small">naive, or 150 ms</text>
+  <text x="310" y="117" text-anchor="middle" class="small">timeout + fallback</text>
+  <rect class="box bad" x="440" y="60" width="150" height="70" rx="8"/>
+  <text x="515" y="84" text-anchor="middle" class="title">Toxiproxy</text>
+  <text x="515" y="102" text-anchor="middle" class="small">Docker, port 26000</text>
+  <text x="515" y="117" text-anchor="middle" class="small">toxics: latency, cut</text>
+  <rect class="box" x="640" y="60" width="120" height="70" rx="8"/>
+  <text x="700" y="84" text-anchor="middle" class="title">pricing API</text>
+  <text x="700" y="102" text-anchor="middle" class="small">~5 ms per call</text>
+  <path class="line" d="M180 95 H228" marker-end="url(#arr-chaos-3)"/>
+  <text x="204" y="86" text-anchor="middle" class="small">GET</text>
+  <path class="line" d="M390 95 H438" marker-end="url(#arr-chaos-3)"/>
+  <path class="line" d="M590 95 H638" marker-end="url(#arr-chaos-3)"/>
+  <path class="line dashed" d="M100 60 V30 H515 V58" marker-end="url(#arr-chaos-3)"/>
+  <text x="310" y="22" text-anchor="middle" class="small">add / remove toxics (HTTP API, port 18474)</text>
+  <text x="390" y="165" text-anchor="middle" class="small">steady state: at least 99% answers 200 and p99 below 300 ms; stop: over 5% errors or p99 over 500 ms in any window</text>
+</svg>
+<figcaption>Only the proxy hop is faulty, so the experiment tests the service's behaviour, not the network of the laptop.</figcaption>
+</figure>
+<p>The service. <code>http.Client.Timeout</code> is the per-call budget; the default client has none, so the naive version waits as long as the dependency does.</p>
+<pre><code>// PriceService serves GET /price by calling a dependency (the pricing API).
+type PriceService struct {
+	DepURL   string
+	Client   *http.Client // its Timeout is the per-call budget
+	Fallback bool         // serve the last good price when the dependency fails
+	last     atomic.Int64 // last good price (cents)
+}
+
+func (s *PriceService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	price, err := s.fetch(r)
+	if err == nil {
+		s.last.Store(price)
+		json.NewEncoder(w).Encode(map[string]any{"price": price})
+		return
+	}
+	if s.Fallback &amp;&amp; s.last.Load() &gt; 0 {
+		// Degraded, not down: a slightly stale price beats an error page.
+		json.NewEncoder(w).Encode(map[string]any{"price": s.last.Load(), "degraded": true})
+		return
+	}
+	http.Error(w, "pricing unavailable", http.StatusBadGateway)
+}
+
+// hardened: 150 ms budget per call + fallback. naive: no timeout, no fallback.
+func hardened(dep string) *PriceService {
+	return &amp;PriceService{DepURL: dep, Client: &amp;http.Client{Timeout: 150 * time.Millisecond}, Fallback: true}
+}
+
+func naive(dep string) *PriceService {
+	return &amp;PriceService{DepURL: dep, Client: &amp;http.Client{}}
+}</code></pre>
+<p>The experiment: steady-state thresholds, the faults, and a loop that checks the stop condition after every window. The <code>defer</code> removes the toxics even when the run aborts, so a failed experiment never leaves the fault behind. Not shown: <code>fetch</code> (one GET plus JSON decode), <code>clearToxics</code>, <code>measure</code> (one second of load, then the p99), and <code>main</code>, which starts the pricing API, creates the proxy with <code>tp.CreateProxy("pricing", "0.0.0.0:26000", "host.docker.internal:&lt;port&gt;")</code>, and runs the experiment against each version.</p>
+<pre><code>// Steady state (the hypothesis): &gt;= 99% of requests answer 200, p99 &lt; 300 ms.
+// Stop condition (abort): any 1 s window with &gt; 5% errors or p99 &gt; 500 ms.
+const (
+	sloSuccess = 0.99
+	sloP99     = 300 * time.Millisecond
+	stopErrors = 0.05
+	stopP99    = 500 * time.Millisecond
+)
+
+// window holds one second of measurements.
+type window struct {
+	n, errs, degraded int
+	p99               time.Duration
+}
+
+// A fault is one experiment step: add toxics to the proxy (nil = baseline).
+type fault struct {
+	name   string
+	inject func(p *toxiproxy.Proxy) error
+}
+
+var faults = []fault{
+	{"baseline (no fault)", nil},
+	{"latency +600ms", func(p *toxiproxy.Proxy) error {
+		_, err := p.AddToxic("slow", "latency", "downstream", 1.0,
+			toxiproxy.Attributes{"latency": 600})
+		return err
+	}},
+	{"cut (blackhole)", func(p *toxiproxy.Proxy) error {
+		// timeout=0: data stops and the connection is never closed,
+		// like a dropped route or a dead host behind a firewall.
+		_, err := p.AddToxic("cut", "timeout", "downstream", 1.0,
+			toxiproxy.Attributes{"timeout": 0})
+		return err
+	}},
+}
+
+// Experiment runs each fault for 3 windows, checks the stop condition after
+// every window and the hypothesis after every step. Faults are always removed.
+func Experiment(svcURL string, proxy *toxiproxy.Proxy) {
+	defer clearToxics(proxy) // even on abort or panic
+	for _, f := range faults {
+		if f.inject != nil {
+			if err := f.inject(proxy); err != nil {
+				fmt.Println("inject failed, aborting:", err)
+				return
+			}
+		}
+		fmt.Printf("  step: %s&#92;n", f.name)
+		held := true
+		for range 3 {
+			w := measure(svcURL)
+			fmt.Printf("    %v&#92;n", w)
+			if w.okRate() &lt; 1-stopErrors || w.p99 &gt; stopP99 {
+				fmt.Println("  STOP CONDITION hit: aborting, removing faults")
+				return
+			}
+			held = held &amp;&amp; w.okRate() &gt;= sloSuccess &amp;&amp; w.p99 &lt; sloP99
+		}
+		fmt.Printf("    hypothesis held: %v&#92;n", held)
+		clearToxics(proxy)
+	}
+}</code></pre>
+<p>Running it (Toxiproxy started first; one laptop run, output as printed):</p>
+<pre><code># Toxiproxy in Docker: API on 18474, the proxied port on 26000
+$ docker run -d --name swe-dr-c-toxiproxy --label swe-concepts=dr-c &#92;
+    -p 127.0.0.1:18474:8474 -p 127.0.0.1:26000:26000 ghcr.io/shopify/toxiproxy:2.13.0
+$ curl -s localhost:18474/version
+{"version": "2.13.0"}
+
+$ go vet ./... &amp;&amp; go run .
+experiment: naive (no timeout, no fallback)
+  step: baseline (no fault)
+    1307 req  ok 100.0%  degraded   0.0%  p99   10ms
+    1336 req  ok 100.0%  degraded   0.0%  p99    8ms
+    1327 req  ok 100.0%  degraded   0.0%  p99    9ms
+    hypothesis held: true
+  step: latency +600ms
+      16 req  ok 100.0%  degraded   0.0%  p99  611ms
+  STOP CONDITION hit: aborting, removing faults
+experiment: hardened (150ms timeout + fallback)
+  step: baseline (no fault)
+    1318 req  ok 100.0%  degraded   0.0%  p99    9ms
+    1330 req  ok 100.0%  degraded   0.0%  p99    8ms
+    1316 req  ok 100.0%  degraded   0.0%  p99    9ms
+    hypothesis held: true
+  step: latency +600ms
+      56 req  ok 100.0%  degraded 100.0%  p99  153ms
+      56 req  ok 100.0%  degraded 100.0%  p99  154ms
+      56 req  ok 100.0%  degraded 100.0%  p99  154ms
+    hypothesis held: true
+  step: cut (blackhole)
+      56 req  ok 100.0%  degraded 100.0%  p99  152ms
+      56 req  ok 100.0%  degraded 100.0%  p99  155ms
+      56 req  ok 100.0%  degraded 100.0%  p99  153ms
+    hypothesis held: true</code></pre>
+<pre><code># after the run: the deferred cleanup removed every toxic and the proxy
+$ curl -s localhost:18474/proxies
+{}</code></pre>
+<p>What the run shows:</p>
+<ul>
+  <li><strong>Naive service: the stop condition did its job.</strong> With +600 ms on the dependency, the first window had a p99 of 611 ms, above the 500 ms abort line. The experiment removed the fault and never ran the cut. Without a timeout, the cut would have hung every request until the users' 2 s limit. Finding: add a timeout and a fallback, then rerun.</li>
+  <li><strong>Hardened service: the hypothesis held</strong> for both faults: 100% answers, p99 about 150 ms, all of them served from the fallback.</li>
+  <li><strong>Read past "held".</strong> Throughput fell from about 1,300 to 56 requests per second, because each of the 8 users now waits the full 150 ms budget (8 / 0.15 s is about 53). A <a href="#circuit-breakers">circuit breaker</a> would skip the dead dependency and answer at once. And every answer was degraded: the SLO counted a stale price as success. Whether that is acceptable for an hour is a business decision the experiment surfaced.</li>
+</ul>
+<p><strong>Real-world scenario (hypothetical).</strong> A checkout service calls a fraud-scoring API with a 2 s timeout and 3 retries. A game day adds 1.5 s of latency to that API for 5% of checkout pods. Hypothesis: checkout success stays above 99.5%. Within two minutes success on those pods drops to 97% and the stop condition aborts: each slow call holds a goroutine and a pooled connection for up to 8 s (4 attempts × 2 s), the pool of 50 connections fills, and requests that never touch fraud scoring start queueing too. The fix: a 300 ms budget, one retry, a breaker, and "approve, review later" for small orders. The rerun holds at 99.8% and joins the weekly automated suite.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Chaos without observability.</strong> If you cannot see steady state per second, you cannot tell whether the fault hurt anyone, and you cannot abort in time. Get <a href="#slis">SLIs</a>, dashboards and alerts first; chaos engineering is a consumer of <a href="#observability">observability</a>, not a substitute.</li>
+  <li><strong>Starting in production with no abort.</strong> Begin in tests and staging, then a canary in production with an automatic stop condition, a named person who can pull it, and a fault that is removed by default (time-limited) rather than by someone remembering.</li>
+  <li><strong>Experiments that only confirm what you know.</strong> Killing one stateless pod behind a load balancer every day proves little after the first week. Target the parts you are unsure about: the database failover, the cache going cold, the slow (not dead) dependency, two faults at once.</li>
+  <li><strong>Forgetting to clean up faults.</strong> A latency toxic, an iptables rule or a CPU hog left behind after a crashed script becomes a real incident. Put removal in a <code>defer</code> or a finally block, give every fault a duration, and check for leftovers at the end of the run.</li>
+  <li><strong>Treating "held" as the end.</strong> The example passed its SLO while throughput fell 95% and every answer was stale. Read all the metrics, not only the one in the hypothesis.</li>
+</ul>
+
+<div class="callout warn"><strong>The abort path is part of the experiment.</strong> Test that your stop condition fires and that fault removal works (for example on a deliberately weak build, as the naive run above did) before you rely on them in production.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Chaos engineering is the scientific method for resilience: steady state, hypothesis, real-world fault, look for a difference.</li>
+  <li>Measure user-facing metrics, and treat both outcomes as results: evidence of resilience, or a weakness found cheaply.</li>
+  <li>Grow the blast radius in steps, each guarded by an automatic stop condition and a fault that cleans itself up.</li>
+  <li>Automate experiments that passed, and use game days to test the people, alerts and runbooks too.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#timeouts">Timeouts</a> · <a href="#circuit-breakers">Circuit Breakers</a> · <a href="#failover">Failover</a> · <a href="#slos">SLOs</a> · <a href="#production-incidents">Production Incidents</a> · <a href="#real-world-resilience-playbook">Real-World Resilience Playbook</a></p>
+`;
