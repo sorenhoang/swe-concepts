@@ -1087,3 +1087,228 @@ func post(h http.Handler, label, path string, hdr ...string) {
 <p><strong>Related:</strong> <a href="#cors">CORS</a> · <a href="#xss">XSS</a> · <a href="#oauth">OAuth</a> · <a href="#idempotency">Idempotency</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
 
+CONTENT["sql-injection"] = `
+<p class="tldr"><strong>TL;DR</strong>: SQL injection happens when user input is pasted into the text of a SQL statement, so the database parses part of the input as SQL code. A quote in a name field closes your string and the rest becomes your query. The fix is to never mix the two: send the SQL with <strong>placeholders</strong> and the values separately, use <strong>allowlists</strong> for the parts placeholders can't hold (column names, sort order), and connect with a <strong>least-privilege</strong> database user so a missed bug can't read or drop everything. Think of a bank form with fixed boxes versus a note where the customer can write "and also open the vault".</p>
+
+<h2>The problem it solves</h2>
+<p>A database receives one string and parses it into code. If your program builds that string with <code>fmt.Sprintf</code> or <code>+</code>, the boundary between "query I wrote" and "value the user typed" exists only in your head. An attacker who can type a quote, a comment marker (<code>--</code>) or a semicolon can change what the query <em>means</em>: return every row, read another table, change data, or on some setups run commands on the database host.</p>
+<p>It is one of the oldest and best-understood web bugs. OWASP's Top 10 groups it under <strong>Injection</strong> (A03 in the 2021 list, A05 in the 2025 list; the category also covers XSS and command injection). It keeps appearing because a single string-built query in a forgotten admin page is enough.</p>
+
+<h2>How it works</h2>
+<p>The same lookup, built two ways. With string building, the attacker's quote closes the string literal and <code>OR '1'='1'</code> becomes part of the <code>WHERE</code> clause, which is now true for every row. With a placeholder, the database parses <code>WHERE name = ?</code> first, then receives the value as data. Whatever the value contains, it is only ever compared to <code>name</code>.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 370" role="img" aria-label="String building: template plus attacker input produce SQL text where OR '1'='1' is code, returning all rows. Parameterized: SQL with a placeholder is parsed first and the input is bound as a value, returning zero rows.">
+  <defs><marker id="arr-sqli-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="24" class="title">string building: fmt.Sprintf("… WHERE name = '%s'", input)</text>
+  <rect class="box" x="20" y="44" width="230" height="50" rx="6"/>
+  <text x="135" y="66" text-anchor="middle">WHERE name = '%s'</text>
+  <text x="135" y="84" text-anchor="middle" class="small">code, written by you</text>
+  <rect class="box bad" x="20" y="108" width="230" height="50" rx="6"/>
+  <text x="135" y="130" text-anchor="middle">' OR '1'='1</text>
+  <text x="135" y="148" text-anchor="middle" class="small">data, typed by the attacker</text>
+  <path class="line" d="M250 69 L286 84" marker-end="url(#arr-sqli-1)"/>
+  <path class="line bad" d="M250 133 L286 118" marker-end="url(#arr-sqli-1)"/>
+  <rect class="box" x="290" y="44" width="220" height="114" rx="6"/>
+  <rect class="box muted" x="302" y="56" width="62" height="26" rx="4"/><text x="333" y="74" text-anchor="middle">WHERE</text><rect class="box muted" x="370" y="56" width="50" height="26" rx="4"/><text x="395" y="74" text-anchor="middle">name</text><rect class="box muted" x="426" y="56" width="26" height="26" rx="4"/><text x="439" y="74" text-anchor="middle">=</text><rect class="box accent" x="458" y="56" width="36" height="26" rx="4"/><text x="476" y="74" text-anchor="middle">&#39;&#39;</text><rect class="box bad" x="302" y="92" width="40" height="26" rx="4"/><text x="322" y="110" text-anchor="middle">OR</text><rect class="box bad" x="348" y="92" width="36" height="26" rx="4"/><text x="366" y="110" text-anchor="middle">&#39;1&#39;</text><rect class="box bad" x="390" y="92" width="26" height="26" rx="4"/><text x="403" y="110" text-anchor="middle">=</text><rect class="box bad" x="422" y="92" width="36" height="26" rx="4"/><text x="440" y="110" text-anchor="middle">&#39;1&#39;</text>
+  <text x="400" y="140" text-anchor="middle" class="small">one string: the quote closed the literal,</text>
+  <text x="400" y="153" text-anchor="middle" class="small">OR '1'='1' is now SQL</text>
+  <path class="line bad" d="M510 101 H566" marker-end="url(#arr-sqli-1)"/>
+  <text x="538" y="92" text-anchor="middle" class="small">parse</text>
+  <rect class="box bad" x="570" y="76" width="190" height="50" rx="6"/>
+  <text x="665" y="98" text-anchor="middle">3 rows: every user</text>
+  <text x="665" y="116" text-anchor="middle" class="small">name = '' OR true</text>
+  <path class="line dashed" d="M20 184 H760" style="stroke: var(--line)"/>
+  <text x="20" y="214" class="title">parameterized: db.Query("… WHERE name = ?", input)</text>
+  <rect class="box" x="20" y="234" width="230" height="50" rx="6"/>
+  <text x="135" y="256" text-anchor="middle">WHERE name = ?</text>
+  <text x="135" y="274" text-anchor="middle" class="small">SQL text: contains no data</text>
+  <rect class="box bad" x="20" y="298" width="230" height="50" rx="6"/>
+  <text x="135" y="320" text-anchor="middle">' OR '1'='1</text>
+  <text x="135" y="338" text-anchor="middle" class="small">sent separately, as a value</text>
+  <path class="line" d="M250 259 L286 274" marker-end="url(#arr-sqli-1)"/>
+  <path class="line" d="M250 323 L286 308" marker-end="url(#arr-sqli-1)"/>
+  <rect class="box accent" x="290" y="234" width="220" height="114" rx="6"/>
+  <text x="400" y="258" text-anchor="middle" class="title">database</text>
+  <text x="400" y="280" text-anchor="middle" class="small">1. parse SQL, plan with a slot ?1</text>
+  <text x="400" y="300" text-anchor="middle" class="small">2. bind ?1 = the whole input string</text>
+  <text x="400" y="320" text-anchor="middle" class="small">3. compare name to that string</text>
+  <text x="400" y="338" text-anchor="middle" class="small">(the value is never parsed)</text>
+  <path class="line ok" d="M510 291 H566" marker-end="url(#arr-sqli-1)"/>
+  <rect class="box ok" x="570" y="266" width="190" height="50" rx="6"/>
+  <text x="665" y="288" text-anchor="middle">0 rows</text>
+  <text x="665" y="306" text-anchor="middle" class="small">nobody is named that</text>
+</svg>
+<figcaption>Injection is a parsing problem: the fix is to keep data out of the text the parser reads, not to clean the data.</figcaption>
+</figure>
+
+<p><strong>Why escaping isn't the fix.</strong> "Just double the quotes" works only for one context: a quoted string, in one SQL dialect, with one character set. It does nothing for a number (<code>WHERE id = 0 OR 1=1</code> has no quotes to escape), for an identifier, or for a <code>LIKE</code> pattern; and dialects differ (MySQL also treats backslash as an escape character by default). With placeholders there is no context to get wrong. In Go's <code>database/sql</code>, any query method that takes <code>args ...any</code> does this: the driver either uses a server-side prepared statement or sends the values in a protocol field separate from the SQL text. Placeholder syntax depends on the driver: <code>?</code> for MySQL and SQLite, <code>$1, $2</code> for Postgres (pgx, lib/pq).</p>
+
+<p><strong>Variants.</strong> All of them start with the same bug; they differ in how the attacker gets data back:</p>
+<ul>
+  <li><strong>In-band</strong>: the result appears in the response. A tautology (<code>' OR '1'='1</code>) returns extra rows; <code>UNION SELECT</code> appends rows from another table if the column count matches.</li>
+  <li><strong>Error-based</strong>: the page shows database error messages, and the attacker crafts queries whose errors contain data.</li>
+  <li><strong>Blind</strong>: nothing is shown, but the response differs. <em>Boolean</em>: the page changes when a condition is true. <em>Time-based</em>: the query sleeps when it is true (<code>pg_sleep(5)</code> in Postgres, <code>SLEEP(5)</code> in MySQL). One bit per request is slow but fully automatable.</li>
+  <li><strong>Stacked queries</strong>: a <code>;</code> adds a second statement (<code>DELETE</code>, <code>DROP</code>). Whether this works depends on the driver.</li>
+  <li><strong>Second-order</strong>: the payload is stored safely, then a <em>later</em> query (a report, a batch job) reads it back and string-builds SQL with it, trusting "data from our own database".</li>
+</ul>
+
+<table>
+  <tr><th>Technique</th><th>Example input</th><th>What the attacker gets</th><th>Defense</th></tr>
+  <tr><td>Tautology (in-band)</td><td><code>' OR '1'='1</code></td><td>every row the query can reach</td><td>placeholders</td></tr>
+  <tr><td>UNION (in-band)</td><td><code>' UNION SELECT id, label, value FROM secrets --</code></td><td>rows from another table</td><td>placeholders; least privilege on other tables</td></tr>
+  <tr><td>Error-based</td><td>input that makes a cast or function fail with data in the message</td><td>data inside error text</td><td>placeholders; generic error responses, details only in logs</td></tr>
+  <tr><td>Boolean blind</td><td><code>CASE WHEN (SELECT substr(value,1,1) …)='e' THEN … END</code></td><td>one bit per request, via a visible difference</td><td>placeholders; allowlists for identifiers</td></tr>
+  <tr><td>Time-based blind</td><td><code>'; SELECT pg_sleep(5) --</code></td><td>one bit per request, via latency</td><td>placeholders; statement timeouts limit the damage</td></tr>
+  <tr><td>Stacked queries</td><td><code>name; DELETE FROM users</code></td><td>writes, deletes, DDL</td><td>placeholders; drivers that reject multiple statements; no DELETE/DDL grants</td></tr>
+  <tr><td>Second-order</td><td>a username like <code>x' OR '1'='1</code>, used later by a report job</td><td>whatever the later query can reach</td><td>placeholders <em>everywhere</em>, including for data read from your own DB</td></tr>
+  <tr><td>Identifier / ORDER BY</td><td><code>?sort=(CASE WHEN … THEN id ELSE -id END)</code></td><td>blind reads; stacked statements</td><td>allowlist map from input to fixed column names</td></tr>
+</table>
+
+<h3>What placeholders can't bind</h3>
+<p>A placeholder stands for a <strong>value</strong>. It can't stand for a table or column name, a keyword like <code>ASC</code>/<code>DESC</code>, or a variable-length list. Those are exactly where string building creeps back in:</p>
+<ul>
+  <li><strong>Sort column and direction</strong>: map the user's choice to a fixed string from a Go map (<code>"newest" → "id DESC"</code>); reject everything else. Never "validate" with a regex and paste the input.</li>
+  <li><strong><code>IN (…)</code> lists</strong>: generate one placeholder per value and pass the values as args.</li>
+  <li><strong><code>LIKE</code> patterns</strong>: bind the pattern as a value, but escape <code>%</code> and <code>_</code> in the user's part (with an <code>ESCAPE</code> clause), or a search for <code>%</code> matches every row.</li>
+  <li><strong>Numbers</strong>: parse them with <code>strconv.Atoi</code> at the boundary and bind the <code>int</code>.</li>
+</ul>
+<pre><code>// ByIDs handles IN lists: one placeholder per value, never a joined string.
+func ByIDs(db *sql.DB, ids []int) ([]User, error) {
+	if len(ids) == 0 {
+		return []User{}, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") // "?,?,?"
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return scan(db.Query("SELECT id, name, email FROM users WHERE id IN ("+ph+")", args...))
+}</code></pre>
+<p><strong>ORMs and query builders</strong> use placeholders for normal filters, but all of them have raw escape hatches. GORM's security docs say <code>db.Where("name = ?", x)</code> is safe, while <code>db.Where(fmt.Sprintf(...))</code> is not, and that methods such as <code>Order</code>, <code>Select</code>, <code>Group</code>, <code>Raw</code> and <code>Exec</code> do not escape their string inputs. Code generators like sqlc produce parameterized calls from SQL files, which removes the temptation. Grep for <code>Sprintf</code> near <code>SELECT</code> and for raw-query methods in review.</p>
+
+<h3>Least privilege: the blast radius</h3>
+<p>Placeholders stop the bug; database permissions decide how bad a missed one is. If the app connects as the table owner or a superuser, one injectable query can read every table, drop them, or in Postgres run OS commands (<code>COPY … TO PROGRAM</code> needs superuser or the <code>pg_execute_server_program</code> role). A role with only the grants the app needs turns most of those into "permission denied".</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 318" role="img" aria-label="The same injectable query run as an owner or superuser can read all tables, modify data, drop tables and run OS commands; run as a least-privilege role it can still read the users table but everything else is denied.">
+  <text x="30" y="40" class="title">one injectable query can…</text>
+  <text x="405" y="40" text-anchor="middle" class="title">app connects as owner</text>
+  <text x="405" y="58" text-anchor="middle" class="small">or superuser</text>
+  <text x="645" y="40" text-anchor="middle" class="title">least-privilege role</text>
+  <text x="645" y="58" text-anchor="middle" class="small">SELECT, INSERT, UPDATE on its tables</text>
+  <text x="30" y="90">read the users table</text><rect class="box bad" x="300" y="70" width="210" height="32" rx="6"/><text x="405" y="91" text-anchor="middle">yes</text><rect class="box accent" x="540" y="70" width="210" height="32" rx="6"/><text x="645" y="91" text-anchor="middle">yes: still a breach</text><text x="30" y="134">read the secrets table</text><rect class="box bad" x="300" y="114" width="210" height="32" rx="6"/><text x="405" y="135" text-anchor="middle">yes</text><rect class="box ok" x="540" y="114" width="210" height="32" rx="6"/><text x="645" y="135" text-anchor="middle">permission denied</text><text x="30" y="178">change data in any table</text><rect class="box bad" x="300" y="158" width="210" height="32" rx="6"/><text x="405" y="179" text-anchor="middle">yes</text><rect class="box ok" x="540" y="158" width="210" height="32" rx="6"/><text x="645" y="179" text-anchor="middle">only granted tables</text><text x="30" y="222">DROP TABLE, ALTER</text><rect class="box bad" x="300" y="202" width="210" height="32" rx="6"/><text x="405" y="223" text-anchor="middle">yes</text><rect class="box ok" x="540" y="202" width="210" height="32" rx="6"/><text x="645" y="223" text-anchor="middle">permission denied</text><text x="30" y="266">run OS commands (Postgres</text><text x="30" y="281" class="small">COPY … TO PROGRAM)</text><rect class="box bad" x="300" y="246" width="210" height="32" rx="6"/><text x="405" y="267" text-anchor="middle">superuser: yes</text><rect class="box ok" x="540" y="246" width="210" height="32" rx="6"/><text x="645" y="267" text-anchor="middle">permission denied</text>
+  <text x="390" y="308" text-anchor="middle" class="small">Least privilege limits the damage; it does not fix the bug: the app's own data still leaks.</text>
+</svg>
+<figcaption>Second line of defense: give the runtime role only what the app uses, and run migrations with a separate role.</figcaption>
+</figure>
+<pre><code>-- Postgres: the app logs in as a role that owns nothing and can do little.
+CREATE ROLE app_rw LOGIN PASSWORD 'example-db-password';
+GRANT SELECT, INSERT, UPDATE ON users, orders TO app_rw;
+-- no grant on secrets, no DELETE, no DDL; migrations use a separate role</code></pre>
+
+<h2>Example</h2>
+<p>A user directory on SQLite through the pure-Go driver <code>modernc.org/sqlite</code> (v1.64.0), with a <code>users</code> table and a <code>secrets</code> table holding a fake token. The vulnerable and fixed lookups differ by one line:</p>
+<pre><code>// FindVulnerable glues user input into the SQL text. Never do this.
+func FindVulnerable(db *sql.DB, name string) ([]User, error) {
+	q := fmt.Sprintf("SELECT id, name, email FROM users WHERE name = '%s'", name)
+	return scan(db.Query(q))
+}
+
+// FindSafe sends the SQL and the value separately; the value is never parsed as SQL.
+func FindSafe(db *sql.DB, name string) ([]User, error) {
+	return scan(db.Query("SELECT id, name, email FROM users WHERE name = ?", name))
+}</code></pre>
+<pre><code>// Search serves GET /users?name=… using the given finder.
+func Search(db *sql.DB, find finder) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		users, err := find(db, r.URL.Query().Get("name"))
+		if err != nil {
+			// Log the detail server-side; never echo database errors to the client.
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(users)
+	}
+}</code></pre>
+<p>Each payload goes through the HTTP handler (via <code>httptest</code>) twice, once per finder. Real output, pinned in an <code>Example</code> test:</p>
+<pre><code>$ go test -run Example_search -v   # output pinned in the Example
+name=alice
+  vulnerable 200 [{"id":1,"name":"alice","email":"alice@example.com"}]
+  safe       200 [{"id":1,"name":"alice","email":"alice@example.com"}]
+name=' OR '1'='1
+  vulnerable 200 [{"id":1,"name":"alice","email":"alice@example.com"},{"id":2,"name":"bob","email":"bob@example.com"},{"id":3,"name":"carol","email":"carol@example.com"}]
+  safe       200 []
+name=' UNION SELECT id, label, value FROM secrets --
+  vulnerable 200 [{"id":1,"name":"payments-api","email":"example-api-token"}]
+  safe       200 []</code></pre>
+<p>The tautology dumps every user; the <code>UNION</code> returns the secrets table through the user API, the token in the <code>email</code> field. The parameterized version returns an empty list for both: nobody is called <code>' OR '1'='1</code>.</p>
+<p><strong>Escaping is not enough.</strong> This lookup doubles quotes, which is what "escape the input" usually means. The value sits in a numeric context, so there are no quotes to break out of:</p>
+<pre><code>// ByIDEscaped "escapes" quotes, but the value sits in a numeric context with no quotes.
+func ByIDEscaped(db *sql.DB, id string) ([]User, error) {
+	id = strings.ReplaceAll(id, "'", "''")
+	return scan(db.Query("SELECT id, name, email FROM users WHERE id = " + id))
+}</code></pre>
+<pre><code>id=2          1 rows [bob]
+id=0 OR 1=1   3 rows [alice bob carol]</code></pre>
+<p><strong>Sorting by user input.</strong> <code>ORDER BY ?</code> would sort by a constant, so people paste the column name. The fix is a map from allowed input to fixed SQL:</p>
+<pre><code>// ListSortedVulnerable puts the sort column straight into ORDER BY.
+func ListSortedVulnerable(db *sql.DB, sortBy string) ([]User, error) {
+	return scan(db.Query("SELECT id, name, email FROM users ORDER BY " + sortBy))
+}
+
+// Placeholders bind values, not identifiers: map user input to known column names.
+var sortColumns = map[string]string{"name": "name", "email": "email", "newest": "id DESC"}
+
+var ErrBadSort = errors.New("invalid sort field")
+
+func ListSortedSafe(db *sql.DB, sortBy string) ([]User, error) {
+	col, ok := sortColumns[sortBy]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrBadSort, sortBy)
+	}
+	return scan(db.Query("SELECT id, name, email FROM users ORDER BY " + col))
+}</code></pre>
+<pre><code>func Example_orderBy() {
+	db, _ := Open()
+	defer db.Close()
+	// Blind: the row order answers a yes/no question about the secrets table.
+	probe := func(c string) string {
+		return "(CASE WHEN (SELECT substr(value,1,1) FROM secrets)='" + c + "' THEN id ELSE -id END)"
+	}
+	stacked := "name; DELETE FROM users"
+	// … one Println per case below
+}</code></pre>
+<pre><code>safe, newest:          3 rows [carol bob alice]
+safe, probe 'e':       error: invalid sort field: "(CASE WHEN (SELECT substr(value,1,1) FROM secrets)='e' THEN id ELSE -id END)"
+safe, stacked:         error: invalid sort field: "name; DELETE FROM users"
+vulnerable, probe 'a': 3 rows [carol bob alice]
+vulnerable, probe 'e': 3 rows [alice bob carol]
+vulnerable, stacked:   0 rows []
+users table afterwards: 0 rows []</code></pre>
+<p>Three things to notice. The probe never shows data, but the row order flips when the guess about the secret's first character is right: a <strong>boolean blind</strong> leak through a sort parameter. The "stacked" input deleted every user: this driver ran both statements from a single <code>Query</code> call. Drivers differ (the MySQL driver refuses multiple statements unless the DSN sets <code>multiStatements=true</code>), but don't rely on that. The allowlist rejects both inputs before any SQL exists.</p>
+
+<p><strong>Real-world incident.</strong> In October 2015 an attacker used SQL injection against legacy web pages TalkTalk (a UK telecom) had inherited from an acquisition, and accessed personal data of 156,959 customers. The UK Information Commissioner's Office fined TalkTalk £400,000 in October 2016, noting that SQL injection had been well understood for more than ten years, and that the same vulnerability had already been exploited in July and September 2015 without anyone noticing (<a href="https://ico.org.uk/about-the-ico/media-centre/talktalk-cyber-attack-how-the-ico-investigation-unfolded">ICO</a>).</p>
+<p><strong>Scenario (hypothetical): how fast a blind leak is.</strong> A sort parameter like the one above leaks one bit per request. A 32-character hex API key has 16 options per character, so a binary search needs 4 requests per character: 128 requests in total. At a polite 10 requests per second that is about 13 seconds, quiet enough to hide in normal traffic. A <a href="#waf">WAF</a> may flag the <code>CASE WHEN</code>, but the allowlist makes the question moot.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong><code>fmt.Sprintf</code> or <code>+</code> in a query.</strong> Even "just this internal admin page" or "the value is an int". Make it a review rule: SQL text contains only constants and placeholders; every value goes in <code>args</code>.</li>
+  <li><strong>Sorting, filtering or selecting columns by user input.</strong> Placeholders can't bind identifiers, so this is where injection survives in "parameterized" codebases. Map input to fixed strings; never paste a validated string.</li>
+  <li><strong><code>LIKE</code> wildcards.</strong> A bound <code>%</code> is not injection but still matches every row and can force a full scan on a large table. Escape <code>%</code> and <code>_</code> in user input and cap the result size.</li>
+  <li><strong>Dynamic SQL in stored procedures.</strong> "We only call stored procedures" is not a defense if the procedure concatenates its arguments into <code>EXEC</code> / <code>EXECUTE</code>. Bind parameters inside the procedure too.</li>
+  <li><strong>Trusting your own database (second-order).</strong> A value that was inserted safely is still attacker-controlled when a report job reads it back. Placeholders everywhere, not just at the HTTP edge.</li>
+  <li><strong>Leaking errors and queries.</strong> Returning database errors to the client enables error-based injection. Logging full SQL with bound values can put passwords and tokens in your logs. Return a generic error; log the query shape and an error id (<a href="#logging">logging</a>).</li>
+  <li><strong>One all-powerful DB user.</strong> The app runs as the owner, so a single bug becomes "read every table and drop them". Use a runtime role with minimal grants, a separate migration role, and a <code>statement_timeout</code> (<a href="#iam">IAM</a>, <a href="#secrets-management">secrets management</a>).</li>
+</ul>
+<div class="callout warn"><strong>"Parameterized" is a property of every query, not of the codebase.</strong> One <code>ORDER BY " + sort</code> or one raw ORM call makes the rest irrelevant. Search the code for string-built SQL; don't assume the ORM covers it.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>SQL injection is code/data confusion: the database parses user input as SQL. Escaping patches one context; placeholders remove the confusion.</li>
+  <li>Placeholders bind values only. Identifiers, sort directions and lists need allowlists or generated placeholders.</li>
+  <li>Blind and second-order variants leak data with no visible error and from "trusted" stored data, so fix every query, not just the obvious ones.</li>
+  <li>Least-privilege DB roles and generic error responses limit what a missed bug can do.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#xss">XSS</a> · <a href="#waf">WAF</a> · <a href="#ssrf">SSRF</a> · <a href="#iam">IAM</a> · <a href="#logging">Logging</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
