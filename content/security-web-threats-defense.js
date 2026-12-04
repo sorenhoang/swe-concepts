@@ -856,3 +856,234 @@ api: POST /me Origin=http://127.0.0.1:8712</code></pre>
 <p><strong>Related:</strong> <a href="#csrf">CSRF</a> · <a href="#xss">XSS</a> · <a href="#api-gateways">API Gateways</a> · <a href="#cdn">CDN</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
 
+CONTENT["csrf"] = `
+<p class="tldr"><strong>TL;DR</strong>: Cross-Site Request Forgery tricks a logged-in user's browser into sending a request your site cannot tell apart from a real one, because the browser attaches the user's cookies automatically. It is a forged letter on real company paper: the signature (the cookie) is genuine, the author is not. Defend by checking where the request came from (<code>Sec-Fetch-Site</code> / <code>Origin</code>, or a token only your pages know) and by setting <code>SameSite</code> on session cookies.</p>
+
+<h2>The problem it solves</h2>
+<p>Cookies are <strong>ambient credentials</strong>: the browser sends them with every request to a site, no matter which page started the request. HTML has always let any page submit a form, load an image or follow a link to any other site. Put those together and a page on <code>evil.example</code> can make your browser send <code>POST https://bank.example/transfer</code> <em>with your bank session cookie</em>. The bank sees a valid session and a well-formed request, so it moves the money.</p>
+<p>The attacker never sees the response (the same-origin policy still hides it), and does not need to. The damage is the side effect: a transfer, a changed email address (then a password reset), a new admin user, a deleted repository. CSRF only works against <strong>cookie-based</strong> (or other ambient) authentication: HTTP Basic auth cached by the browser, client TLS certificates, and IP-based trust on an intranet are ambient too. A bearer token that your JavaScript adds to an <code>Authorization</code> header is not sent automatically, so token-only APIs are not CSRF targets (they have other problems, like token theft by <a href="#xss">XSS</a>).</p>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 440" role="img" aria-label="CSRF sequence. Alice logs in to bank.example and gets a session cookie. Later she opens evil.example, which returns a page with a hidden auto-submitting form. Her browser posts the transfer to bank.example with her session cookie; the bank sees a valid cookie and moves the money.">
+  <defs><marker id="arr-csrf-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="40" y="14" width="180" height="44" rx="8"/>
+  <text x="130" y="33" text-anchor="middle" class="title">Alice's browser</text>
+  <text x="130" y="50" text-anchor="middle" class="small">cookie jar</text>
+  <rect class="box bad" x="300" y="14" width="180" height="44" rx="8"/>
+  <text x="390" y="41" text-anchor="middle" class="title">evil.example</text>
+  <rect class="box accent" x="560" y="14" width="180" height="44" rx="8"/>
+  <text x="650" y="41" text-anchor="middle" class="title">bank.example</text>
+  <path d="M130 58 V430" style="stroke: var(--line)"/>
+  <path d="M390 58 V430" style="stroke: var(--line)"/>
+  <path d="M650 58 V430" style="stroke: var(--line)"/>
+  <text x="390" y="88" text-anchor="middle">1. POST /login (user and password)</text>
+  <path class="line" d="M132 98 H646" marker-end="url(#arr-csrf-1)"/>
+  <text x="390" y="124" text-anchor="middle">Set-Cookie: session=alice-session</text>
+  <path class="line" d="M648 134 H134" marker-end="url(#arr-csrf-1)"/>
+  <text x="260" y="172" text-anchor="middle">2. GET / (a link in a chat)</text>
+  <path class="line" d="M132 182 H386" marker-end="url(#arr-csrf-1)"/>
+  <text x="260" y="208" text-anchor="middle">page with hidden form</text>
+  <path class="line bad" d="M388 218 H134" marker-end="url(#arr-csrf-1)"/>
+  <text x="260" y="236" text-anchor="middle" class="small">form.submit() runs on load</text>
+  <text x="390" y="276" text-anchor="middle">3. POST /transfer  to=mallory&amp;amount=1000</text>
+  <path class="line bad" d="M132 286 H646" marker-end="url(#arr-csrf-1)"/>
+  <text x="390" y="304" text-anchor="middle" class="small">Cookie: session=alice-session (added by the browser)</text>
+  <text x="390" y="320" text-anchor="middle" class="small">Origin: https://evil.example   Sec-Fetch-Site: cross-site</text>
+  <text x="390" y="356" text-anchor="middle">200 ok</text>
+  <path class="line" d="M648 366 H134" marker-end="url(#arr-csrf-1)"/>
+  <rect class="box bad" x="200" y="384" width="380" height="40" rx="8"/>
+  <text x="390" y="409" text-anchor="middle">valid cookie, so the bank moved the money</text>
+</svg>
+<figcaption>The cookie proves <em>who</em> the user is, not <em>which page</em> sent the request. The two headers on step 3 are what the defenses below look at.</figcaption>
+</figure>
+<p>The attack page is a few lines of HTML. No JavaScript is even needed if the user clicks a button:</p>
+<pre><code>&lt;!-- served by https://evil.example; the victim only has to open the page --&gt;
+&lt;form action="https://bank.example/transfer" method="POST"&gt;
+  &lt;input type="hidden" name="to" value="mallory"&gt;
+  &lt;input type="hidden" name="amount" value="1000"&gt;
+&lt;/form&gt;
+&lt;script&gt;document.forms[0].submit()&lt;/script&gt;</code></pre>
+<p>Every defense answers one question: <em>did this request come from my own pages?</em> They differ in what evidence they use.</p>
+<ul>
+  <li><strong><code>SameSite</code> cookies</strong> tell the browser not to attach the cookie to cross-site requests at all. <code>Strict</code>: never cross-site. <code>Lax</code>: only on top-level navigations with safe methods (clicking a link, which is a <code>GET</code>). <code>None</code>: always (and requires <code>Secure</code>). Chrome began treating cookies without the attribute as <code>Lax</code> in Chrome 80 (February 2020), paused the rollout in April 2020, and resumed it in July 2020; it reached all Chrome 80+ users by August 2020. Other browsers have not all made it the default, so set it yourself.</li>
+  <li><strong>Fetch Metadata</strong>: every modern browser sends <code>Sec-Fetch-Site</code> with one of <code>same-origin</code>, <code>same-site</code>, <code>cross-site</code> or <code>none</code> (typed URL, bookmark). Pages cannot set or change it. Reject unsafe methods unless it is <code>same-origin</code> or <code>none</code>.</li>
+  <li><strong>Origin / Referer check</strong>: browsers send <code>Origin</code> on cross-origin requests and on <code>POST</code>s. Compare it with your own origin. This is the fallback for browsers that predate Fetch Metadata.</li>
+  <li><strong>Synchronizer token</strong>: the server puts a random per-session value in each form; the attacker's page cannot read your page, so it cannot know the token.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 360" role="img" aria-label="Grid showing whether the session cookie for bank.example is attached to requests started by another page. Rows: link click (top-level GET), top-level form POST, img, iframe or fetch, and a request from a same-site subdomain. Columns: Strict, Lax, None with Secure, and not set in Chrome. Strict blocks all cross-site rows; Lax allows only the link click; None allows everything; not set behaves like Lax except a POST within two minutes of the cookie being set. Same-site subdomain requests carry the cookie in every column.">
+  <text x="135" y="44" text-anchor="middle" class="title">request started by another page</text>
+  <rect class="box accent" x="260" y="20" width="120" height="44" rx="6"/>
+  <text x="320" y="47" text-anchor="middle" class="title">Strict</text>
+  <rect class="box accent" x="390" y="20" width="120" height="44" rx="6"/>
+  <text x="450" y="47" text-anchor="middle" class="title">Lax</text>
+  <rect class="box accent" x="520" y="20" width="120" height="44" rx="6"/>
+  <text x="580" y="47" text-anchor="middle" class="title">None; Secure</text>
+  <rect class="box accent" x="650" y="20" width="120" height="44" rx="6"/>
+  <text x="710" y="38" text-anchor="middle" class="title">not set</text>
+  <text x="710" y="55" text-anchor="middle" class="small">Chrome: Lax*</text>
+
+  <text x="20" y="98" class="title">cross-site</text>
+  <text x="20" y="128">link click (top-level GET)</text>
+  <rect class="box ok" x="260" y="106" width="120" height="36" rx="6"/><text x="320" y="129" text-anchor="middle">not sent</text>
+  <rect class="box bad" x="390" y="106" width="120" height="36" rx="6"/><text x="450" y="129" text-anchor="middle">sent</text>
+  <rect class="box bad" x="520" y="106" width="120" height="36" rx="6"/><text x="580" y="129" text-anchor="middle">sent</text>
+  <rect class="box bad" x="650" y="106" width="120" height="36" rx="6"/><text x="710" y="129" text-anchor="middle">sent</text>
+
+  <text x="20" y="174">form POST (top-level)</text>
+  <rect class="box ok" x="260" y="152" width="120" height="36" rx="6"/><text x="320" y="175" text-anchor="middle">not sent</text>
+  <rect class="box ok" x="390" y="152" width="120" height="36" rx="6"/><text x="450" y="175" text-anchor="middle">not sent</text>
+  <rect class="box bad" x="520" y="152" width="120" height="36" rx="6"/><text x="580" y="175" text-anchor="middle">sent</text>
+  <rect class="box bad" x="650" y="152" width="120" height="36" rx="6"/><text x="710" y="168" text-anchor="middle" class="small">sent if cookie is</text><text x="710" y="182" text-anchor="middle" class="small">under 2 min old</text>
+
+  <text x="20" y="220">img / iframe / fetch</text>
+  <rect class="box ok" x="260" y="198" width="120" height="36" rx="6"/><text x="320" y="221" text-anchor="middle">not sent</text>
+  <rect class="box ok" x="390" y="198" width="120" height="36" rx="6"/><text x="450" y="221" text-anchor="middle">not sent</text>
+  <rect class="box bad" x="520" y="198" width="120" height="36" rx="6"/><text x="580" y="221" text-anchor="middle">sent</text>
+  <rect class="box ok" x="650" y="198" width="120" height="36" rx="6"/><text x="710" y="221" text-anchor="middle">not sent</text>
+
+  <path class="line dashed" d="M20 250 H770"/>
+  <text x="20" y="276" class="title">same-site</text>
+  <text x="20" y="306">from blog.bank.example</text>
+  <rect class="box bad" x="260" y="284" width="120" height="36" rx="6"/><text x="320" y="307" text-anchor="middle">sent</text>
+  <rect class="box bad" x="390" y="284" width="120" height="36" rx="6"/><text x="450" y="307" text-anchor="middle">sent</text>
+  <rect class="box bad" x="520" y="284" width="120" height="36" rx="6"/><text x="580" y="307" text-anchor="middle">sent</text>
+  <rect class="box bad" x="650" y="284" width="120" height="36" rx="6"/><text x="710" y="307" text-anchor="middle">sent</text>
+  <text x="390" y="346" text-anchor="middle" class="small">* Chrome's "Lax+POST" exception for cookies with no SameSite attribute. Red = the forged request carries the session.</text>
+</svg>
+<figcaption>What <code>SameSite</code> stops. "Site" means scheme + registrable domain, so a compromised or user-content subdomain is <em>same-site</em> and gets the cookie under every setting.</figcaption>
+</figure>
+
+<p>The defenses side by side (based on the OWASP CSRF Prevention Cheat Sheet, which recommends your framework's built-in protection first, and treats <code>SameSite</code> as defense in depth rather than a full fix):</p>
+<table>
+  <tr><th>Defense</th><th>How it decides</th><th>Strengths</th><th>Gaps</th></tr>
+  <tr><td><strong><code>SameSite=Lax</code>/<code>Strict</code></strong></td><td>Browser withholds the cookie on cross-site requests</td><td>One attribute; protects every endpoint at once</td><td>No help against same-site subdomains; <code>Lax</code> still sends on top-level <code>GET</code>; useless when you need <code>None</code> (embedded widgets, some SSO)</td></tr>
+  <tr><td><strong>Fetch Metadata</strong> (<code>Sec-Fetch-Site</code>)</td><td>Reject unsafe methods unless <code>same-origin</code> or <code>none</code></td><td>Stateless, no form changes; covers subdomains; built into Go 1.25+</td><td>Old browsers do not send it, so pair it with an <code>Origin</code> check</td></tr>
+  <tr><td><strong>Origin / Referer check</strong></td><td>Compare the header with your own origin</td><td>Stateless, simple</td><td>Must decide what to do when both are missing or <code>null</code>; proxies can change <code>Host</code></td></tr>
+  <tr><td><strong>Synchronizer token</strong></td><td>Random token in the session, echoed in each form or header</td><td>Works in every browser; classic framework default</td><td>Server state; must be in every form and AJAX call; leaks if put in URLs</td></tr>
+  <tr><td><strong>Signed double-submit cookie</strong></td><td>Token in a cookie <em>and</em> in the request; HMAC binds it to the session</td><td>Stateless version of the token</td><td>The unsigned version breaks if an attacker can set cookies (e.g. from a subdomain)</td></tr>
+  <tr><td><strong>Custom header</strong> (JSON APIs)</td><td>Require e.g. <code>X-Requested-With</code> or <code>Content-Type: application/json</code></td><td>A cross-origin page cannot add it without a CORS preflight</td><td>Only as strong as your <a href="#cors">CORS</a> policy; breaks if the server also accepts form bodies</td></tr>
+</table>
+<p><strong>Login CSRF</strong> is the variant people forget. The attacker submits <em>your</em> login form with <em>their</em> username and password, so the victim's browser is now signed in as the attacker. Whatever the victim does next (saves a card, uploads documents, types search history) lands in the attacker's account. Protect the login and signup forms exactly like any other <code>POST</code>, even though there is no session yet.</p>
+<p><strong>CSRF vs CORS.</strong> They are easy to mix up and they point in opposite directions. <a href="#cors">CORS</a> decides whether another origin may <em>read</em> your responses in a browser; it is a way to loosen a default. CSRF protection decides whether a request from another origin may <em>change state</em>; it is a check you add. A strict CORS policy does not stop a form <code>POST</code>, and a permissive one (reflecting any origin with credentials) breaks custom-header CSRF defenses.</p>
+
+<h2>Example</h2>
+<p>A bank handler that trusts the cookie alone, and the fix: Go 1.25 added <code>http.CrossOriginProtection</code> to the standard library. It allows <code>GET</code>, <code>HEAD</code> and <code>OPTIONS</code>; for other methods it rejects <code>Sec-Fetch-Site</code> values other than <code>same-origin</code> and <code>none</code>; without that header it compares the <code>Origin</code> host with the <code>Host</code> header; and requests with neither header are allowed, as non-browser clients. You can add exact trusted origins and bypass patterns.</p>
+<pre><code>// NewBank returns a handler that trusts the session cookie alone.
+func NewBank(transfers *[]string) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /transfer", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("session"); err != nil || c.Value != "alice-session" {
+			http.Error(w, "login required", http.StatusUnauthorized)
+			return
+		}
+		*transfers = append(*transfers, r.FormValue("to")+":"+r.FormValue("amount"))
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("POST /webhooks/payments", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "webhook accepted") // authenticated by an HMAC signature, not a cookie
+	})
+	return mux
+}
+
+// Protect is the fix: Go 1.25+ cross-origin protection in front of the whole mux.
+func Protect(h http.Handler) (http.Handler, error) {
+	cop := http.NewCrossOriginProtection()
+	if err := cop.AddTrustedOrigin("https://admin.bank.example"); err != nil {
+		return nil, err
+	}
+	cop.AddInsecureBypassPattern("POST /webhooks/")
+	return cop.Handler(h), nil
+}</code></pre>
+<p>The test helper builds the request a browser would send, cookie included:</p>
+<pre><code>// post sends a form POST to bank.example with alice's cookie attached,
+// as a browser would, plus whatever headers the scenario adds.
+func post(h http.Handler, label, path string, hdr ...string) {
+	r := httptest.NewRequest("POST", "https://bank.example"+path,
+		strings.NewReader("to=mallory&amp;amount=1000"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(&amp;http.Cookie{Name: "session", Value: "alice-session"})
+	for i := 0; i &lt; len(hdr); i += 2 {
+		r.Header.Set(hdr[i], hdr[i+1])
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	fmt.Printf("%-30s -&gt; %d %s&#92;n", label, w.Code, strings.TrimSpace(w.Body.String()))
+}</code></pre>
+<p>The attack on the vulnerable version. The forged form <code>POST</code> succeeds:</p>
+<pre><code>func Example_vulnerable() {
+	var transfers []string
+	bank := NewBank(&amp;transfers)
+	// evil.example auto-submits a hidden form; the browser adds alice's cookie.
+	post(bank, "evil.example form", "/transfer",
+		"Sec-Fetch-Site", "cross-site", "Origin", "https://evil.example")
+	fmt.Println("transfers:", transfers)
+	// Output:
+	// evil.example form              -&gt; 200 ok
+	// transfers: [mallory:1000]
+}</code></pre>
+<p>The same attack and eight other cases against the protected version:</p>
+<pre><code>func Example_protected() {
+	var transfers []string
+	h, err := Protect(NewBank(&amp;transfers))
+	if err != nil {
+		panic(err)
+	}
+	const sfs, t = "Sec-Fetch-Site", "/transfer"
+	post(h, "evil.example form", t, sfs, "cross-site", "Origin", "https://evil.example")
+	post(h, "blog.bank.example (subdomain)", t, sfs, "same-site", "Origin", "https://blog.bank.example")
+	post(h, "bank.example itself", t, sfs, "same-origin", "Origin", "https://bank.example")
+	post(h, "typed URL / bookmark", t, sfs, "none")
+	post(h, "old browser, evil Origin", t, "Origin", "https://evil.example")
+	post(h, "old browser, own Origin", t, "Origin", "https://bank.example")
+	post(h, "curl (no browser headers)", t)
+	post(h, "trusted admin origin", t, sfs, "cross-site", "Origin", "https://admin.bank.example")
+	post(h, "webhook bypass pattern", "/webhooks/payments", sfs, "cross-site", "Origin", "https://evil.example")
+	fmt.Println("transfers:", len(transfers))
+	// Output:
+	// evil.example form              -&gt; 403 cross-origin request detected from Sec-Fetch-Site header
+	// blog.bank.example (subdomain)  -&gt; 403 cross-origin request detected from Sec-Fetch-Site header
+	// bank.example itself            -&gt; 200 ok
+	// typed URL / bookmark           -&gt; 200 ok
+	// old browser, evil Origin       -&gt; 403 cross-origin request detected, and/or browser is out of date: Sec-Fetch-Site is missing, and Origin does not match Host
+	// old browser, own Origin        -&gt; 200 ok
+	// curl (no browser headers)      -&gt; 200 ok
+	// trusted admin origin           -&gt; 200 ok
+	// webhook bypass pattern         -&gt; 200 webhook accepted
+	// transfers: 5
+}</code></pre>
+<p>Read the output carefully. The forged form gets a 403, and so does the <em>same-site</em> subdomain, which <code>SameSite</code> cookies would have let through. An old browser with a foreign <code>Origin</code> is caught by the fallback. A request with no browser headers at all is allowed: that is curl or another server, which has no victim's cookies to abuse, though OWASP's cheat sheet is stricter here and rejects missing headers. The trusted origin and the webhook bypass pass on purpose, so keep those lists short and give bypassed routes their own authentication (here, a signature). Both <code>Example</code> tests pass with <code>go test</code> on Go 1.27.1; the outputs are pinned.</p>
+<p><strong>"It is a JSON API, so it is safe."</strong> Only if the server insists on <code>Content-Type: application/json</code>. Many JSON decoders ignore the header, and a plain form can send a body that parses as JSON with no preflight:</p>
+<pre><code>&lt;!-- a "JSON" body sent by a plain HTML form: no preflight, cookies attached --&gt;
+&lt;form action="https://bank.example/api/transfer" method="POST" enctype="text/plain"&gt;
+  &lt;input name='{"to":"mallory","amount":1000,"x":"' value='"}'&gt;
+&lt;/form&gt;
+&lt;!-- body on the wire: {"to":"mallory","amount":1000,"x":"="} --&gt;</code></pre>
+<p>Rejecting non-JSON content types, or wrapping the API in <code>CrossOriginProtection</code>, closes this.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> A SaaS admin panel uses a session cookie with <code>SameSite=None</code> because it is embedded in a partner portal, and <code>POST /settings/email</code> has no CSRF check. An attacker emails 200 admins a link to a page that changes the account email to theirs; 9 admins open it while logged in. The attacker then uses "forgot password" on 9 accounts. Fix: wrap the mux in <code>CrossOriginProtection</code> with the partner portal as the one trusted origin, set <code>SameSite=Lax</code> on the main session cookie and use a separate, limited cookie for the embed, and require re-authentication to change the account email.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong><code>GET</code> with side effects.</strong> <code>GET /delete?id=7</code> or <code>GET /logout</code> can be triggered by an <code>&lt;img&gt;</code> tag, and <code>Lax</code> cookies ride along on top-level <code>GET</code> navigations. Every CSRF defense (including Go's) lets safe methods through. Use <code>POST</code> for anything that changes state.</li>
+  <li><strong><code>SameSite=None</code> with nothing else.</strong> Needed for third-party embeds and some SSO flows, and it turns off the browser's protection completely. Add Fetch Metadata or tokens, and scope the <code>None</code> cookie to as little as possible.</li>
+  <li><strong>Relying on <code>SameSite</code> alone.</strong> It does not cover same-site attackers: a forum on <code>forum.example.com</code>, user-uploaded HTML on a subdomain, or a subdomain takeover. Treat it as a second layer.</li>
+  <li><strong>Token only in a cookie.</strong> A CSRF token that is only checked as a cookie proves nothing, because the browser sends cookies on forged requests too. The token must come back in a form field or header, compared to the session or a signed cookie.</li>
+  <li><strong>"It is a JSON API."</strong> True only if you reject <code>text/plain</code> and form content types; otherwise a plain form can post a JSON-shaped body with the cookie, no preflight.</li>
+  <li><strong>Forgetting login, logout and signup.</strong> Login CSRF needs no existing session, and these forms often sit outside the middleware that protects the rest of the app.</li>
+  <li><strong>Over-broad bypasses.</strong> A trusted origin or bypass pattern added for one webhook ends up covering <code>/api/</code>. Bypassed routes must authenticate in a way that is not ambient (signatures, bearer tokens).</li>
+</ul>
+<div class="callout warn"><strong>XSS beats every CSRF defense.</strong> Script running on your own origin sends <code>same-origin</code> requests, can read tokens from the page and carries the cookies. CSRF protection assumes your pages are not compromised; see <a href="#xss">XSS</a>.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>CSRF exists because browsers attach cookies to requests no matter which site started them; the server must check where a state-changing request came from.</li>
+  <li>In Go 1.25+, wrap your handler in <code>http.CrossOriginProtection</code>: it uses <code>Sec-Fetch-Site</code>, falls back to <code>Origin</code> vs <code>Host</code>, and allows safe methods.</li>
+  <li>Set <code>SameSite=Lax</code> (or <code>Strict</code>) on session cookies as a second layer, and keep side effects off <code>GET</code>.</li>
+  <li>CORS is not CSRF protection: it limits reading, not sending. Protect login forms and JSON APIs too.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#cors">CORS</a> · <a href="#xss">XSS</a> · <a href="#oauth">OAuth</a> · <a href="#idempotency">Idempotency</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
+
