@@ -287,3 +287,294 @@ rows=100000 max_id=100000 md5=b38451f23641…     dump: identical to last night<
 
 <p><strong>Related:</strong> <a href="#disaster-recovery">Disaster Recovery</a> · <a href="#replication">Replication</a> · <a href="#failover">Failover</a> · <a href="#encryption-at-rest">Encryption at Rest</a> · <a href="#database-migrations">Database Migrations</a> · <a href="#real-world-dr-playbook">Real-World DR Playbook</a></p>
 `;
+CONTENT["failover"] = `
+<p class="tldr"><strong>TL;DR</strong>: Failover is moving work from a component that died to a standby that can take its place, without a human in the loop. Think of a co-pilot taking the controls: it only works if someone notices the pilot is out, everyone agrees who is flying now, the co-pilot is ready, and the old pilot doesn't grab the stick again. In systems those four steps are <strong>detect, decide, promote, redirect</strong>, and the hard parts are deciding safely (no split brain) and getting clients to follow.</p>
+
+<h2>The problem it solves</h2>
+<p>Disks die, kernels panic, hosts get rebooted for patches, zones lose power. If one database primary is the only path to your data, its failure is your outage, and it lasts until a person wakes up and fixes it. A spare that nobody switches to doesn't help either. Failover is the <em>mechanism</em> that turns a spare into availability: it notices the failure, picks a replacement, makes it ready, and sends traffic to it, in seconds instead of a person's response time.</p>
+<p>Things that commonly fail over:</p>
+<table>
+  <tr><th>Component</th><th>Failure is detected by</th><th>What takes over</th><th>Typical tooling</th></tr>
+  <tr><td>Stateless app instance</td><td>load balancer <a href="#health-checks">health checks</a></td><td>the other instances already running</td><td>any LB, Kubernetes Services + <a href="#liveness-readiness-probes">readiness probes</a></td></tr>
+  <tr><td>Database primary</td><td>an HA manager watching the primary</td><td>a <a href="#replication">replica</a>, promoted to primary</td><td>Patroni, managed services (RDS Multi-AZ, Cloud SQL HA)</td></tr>
+  <tr><td>Load balancer / proxy</td><td>a peer pair exchanging heartbeats</td><td>the peer, which takes over a virtual IP</td><td>keepalived (VRRP), cloud-managed LBs</td></tr>
+  <tr><td>Whole zone or region</td><td>health checks from outside the region</td><td>a second zone or region</td><td>DNS failover, global LBs (see <a href="#multi-region-deployment">Multi-Region Deployment</a>)</td></tr>
+</table>
+<p>Stateless tiers are easy. The hard case is <strong>stateful</strong>: exactly one database node may accept writes, and everyone must agree which.</p>
+
+<h2>How it works</h2>
+<h3>Active-passive vs active-active</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Left, active-passive: clients go through a VIP or DNS name to the primary, which takes all traffic and streams changes to an idle standby. Right, active-active: a load balancer splits traffic 50/50 across nodes A and B; each must be able to take 100 percent if the other fails.">
+  <defs><marker id="arr-fo-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="190" y="24" text-anchor="middle" class="title">active-passive</text>
+  <text x="590" y="24" text-anchor="middle" class="title">active-active</text>
+  <path class="line dashed" d="M390 10 V320" style="stroke: var(--line)"/>
+
+  <rect class="box" x="115" y="40" width="150" height="34" rx="6"/><text x="190" y="62" text-anchor="middle">clients</text>
+  <rect class="box accent" x="115" y="104" width="150" height="34" rx="6"/><text x="190" y="126" text-anchor="middle">VIP / DNS name</text>
+  <rect class="box ok" x="25" y="190" width="150" height="54" rx="8"/><text x="100" y="212" text-anchor="middle" class="title">primary</text><text x="100" y="232" text-anchor="middle" class="small">100% of traffic</text>
+  <rect class="box muted" x="210" y="190" width="150" height="54" rx="8"/><text x="285" y="212" text-anchor="middle" class="title">standby</text><text x="285" y="232" text-anchor="middle" class="small">idle, replicating</text>
+  <path class="line" d="M190 74 V102" marker-end="url(#arr-fo-1)"/>
+  <path class="line" d="M170 138 L110 188" marker-end="url(#arr-fo-1)"/>
+  <path class="line dashed" d="M210 138 L270 188" marker-end="url(#arr-fo-1)"/>
+  <text x="275" y="160" class="small">after failover</text>
+  <path class="line accent dashed" d="M175 217 H208" marker-end="url(#arr-fo-1)"/>
+  <text x="192" y="268" text-anchor="middle" class="small">changes stream to the standby</text>
+  <text x="192" y="296" text-anchor="middle" class="small">simple, no write conflicts;</text>
+  <text x="192" y="312" text-anchor="middle" class="small">you pay for capacity that sits idle</text>
+
+  <rect class="box" x="515" y="40" width="150" height="34" rx="6"/><text x="590" y="62" text-anchor="middle">clients</text>
+  <rect class="box accent" x="515" y="104" width="150" height="34" rx="6"/><text x="590" y="126" text-anchor="middle">load balancer</text>
+  <rect class="box ok" x="425" y="190" width="150" height="54" rx="8"/><text x="500" y="212" text-anchor="middle" class="title">node A</text><text x="500" y="232" text-anchor="middle" class="small">50% of traffic</text>
+  <rect class="box ok" x="610" y="190" width="150" height="54" rx="8"/><text x="685" y="212" text-anchor="middle" class="title">node B</text><text x="685" y="232" text-anchor="middle" class="small">50% of traffic</text>
+  <path class="line" d="M590 74 V102" marker-end="url(#arr-fo-1)"/>
+  <path class="line" d="M570 138 L510 188" marker-end="url(#arr-fo-1)"/>
+  <path class="line" d="M610 138 L675 188" marker-end="url(#arr-fo-1)"/>
+  <text x="592" y="268" text-anchor="middle" class="small">failover = stop sending to the dead node</text>
+  <text x="592" y="296" text-anchor="middle" class="small">no idle capacity, but each node must</text>
+  <text x="592" y="312" text-anchor="middle" class="small">absorb 100% alone (run at under 50%)</text>
+</svg>
+<figcaption>Active-passive is the normal shape for a database primary. Active-active is the normal shape for stateless services; for writable data it needs conflict handling (see <a href="#multi-region-deployment">Multi-Region Deployment</a>).</figcaption>
+</figure>
+<p>A <em>hot</em> standby is running and up to date (a streaming replica); a <em>cold</em> one must be started or restored first. The hotter, the faster the failover. In active-active, the catch is capacity: two nodes at 70% each can't absorb each other's load.</p>
+
+<h3>The four steps</h3>
+<p>Every failover, by Patroni, a cloud provider or a load balancer, runs the same steps:</p>
+<ol>
+  <li><strong>Detect.</strong> Health checks or heartbeats fail. To avoid reacting to one dropped packet, you need several failures in a row: with a 5 s interval and a threshold of 3, detection takes about 15 s.</li>
+  <li><strong>Decide.</strong> Someone must be <em>sure</em> the old node is gone before naming a new one, which is a <a href="#leader-election">leader election</a> problem. Patroni keeps a leader key with a TTL in a consensus store (etcd, Consul, ZooKeeper or Kubernetes); if the primary stops renewing it, the key expires (default <code>ttl</code> 30 s) and replicas race to take it. Replicas lagging more than <code>maximum_lag_on_failover</code> bytes may not run.</li>
+  <li><strong>Promote.</strong> The chosen replica replays the WAL it already received, leaves recovery and starts a new timeline. In Postgres that's <code>SELECT pg_promote()</code> (or <code>pg_ctl promote</code>). Usually seconds, longer if the replica was far behind.</li>
+  <li><strong>Redirect.</strong> Clients must find the new primary: a DNS record changes, a virtual IP moves, a proxy switches backend, or clients try the next host in their list. Then every client has to drop dead connections and reconnect.</li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 290" role="img" aria-label="Failover timeline as four consecutive segments: detect (several missed health checks, about 15 seconds), decide (lease or leader key expiry, up to the TTL, for example 30 seconds), promote (replay remaining WAL, seconds), redirect (DNS TTL plus client reconnect, seconds to minutes). Below, the demo on this page: kill at 2.6 s, scripted 4 s for detect and decide, promote under a second, client reconnects at 7.0 s, 4.4 s of errors.">
+  <defs><marker id="arr-fo-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="28" class="title">typical managed failover</text>
+  <rect class="box bad" x="20" y="44" width="160" height="56" rx="6"/><text x="100" y="66" text-anchor="middle" class="title">detect</text><text x="100" y="86" text-anchor="middle" class="small">3 missed checks x 5 s</text>
+  <rect class="box accent" x="180" y="44" width="250" height="56" rx="6"/><text x="305" y="66" text-anchor="middle" class="title">decide</text><text x="305" y="86" text-anchor="middle" class="small">wait for the lease / leader key to expire</text>
+  <rect class="box ok" x="430" y="44" width="90" height="56" rx="6"/><text x="475" y="66" text-anchor="middle" class="title">promote</text><text x="475" y="86" text-anchor="middle" class="small">replay WAL</text>
+  <rect class="box accent" x="520" y="44" width="240" height="56" rx="6"/><text x="640" y="66" text-anchor="middle" class="title">redirect</text><text x="640" y="86" text-anchor="middle" class="small">DNS TTL, pools reconnect</text>
+  <text x="100" y="122" text-anchor="middle" class="small">tuned by interval x threshold</text>
+  <text x="305" y="122" text-anchor="middle" class="small">dominates when TTLs are long</text>
+  <text x="475" y="122" text-anchor="middle" class="small">grows with lag</text>
+  <text x="640" y="122" text-anchor="middle" class="small">dominates when clients cache DNS</text>
+  <path class="line" d="M20 140 H758" marker-end="url(#arr-fo-2)"/>
+  <text x="20" y="158" class="small">primary dies</text><text x="760" y="158" text-anchor="end" class="small">writes succeed again</text>
+
+  <text x="20" y="200" class="title">the demo below (laptop, Docker)</text>
+  <path class="line" d="M20 250 H758" marker-end="url(#arr-fo-2)"/>
+  <rect class="box ok" x="20" y="216" width="150" height="24" rx="4"/><text x="95" y="233" text-anchor="middle" class="small">writes OK, 0 to 2.6 s</text>
+  <rect class="box bad" x="170" y="216" width="300" height="24" rx="4"/><text x="320" y="233" text-anchor="middle" class="small">errors: 4 s scripted "detect + decide"</text>
+  <rect class="box accent" x="470" y="216" width="60" height="24" rx="4"/><text x="500" y="233" text-anchor="middle" class="small">promote</text>
+  <rect class="box ok" x="530" y="216" width="228" height="24" rx="4"/><text x="644" y="233" text-anchor="middle" class="small">reconnected at 7.0 s</text>
+  <text x="320" y="272" text-anchor="middle" class="small">4.4 s of failed writes; almost all of it was the decision delay</text>
+</svg>
+<figcaption>Downtime is the sum of four steps. Shrinking one (faster promotion) doesn't help if another (a 300 s DNS TTL cached by clients) dominates.</figcaption>
+</figure>
+<p>For calibration, the managed services publish their numbers. AWS documents that an <strong>RDS Multi-AZ DB instance</strong> failover typically takes 60 to 120 seconds, and longer with large transactions or a long recovery; a <strong>Multi-AZ DB cluster</strong> (one writer, two readable standbys) typically fails over in under 35 seconds. In both cases RDS repoints the instance's DNS record, so applications must reconnect, and AWS warns JVM users to keep the DNS cache TTL at 60 seconds or less.</p>
+
+<h3>Split brain and fencing</h3>
+<p>The dangerous failure isn't "the primary died". It's "the primary <em>looks</em> dead but isn't": a <a href="#network-partitions">network partition</a>, a long GC or I/O pause, an overloaded host. If the system promotes a replica while the old primary is still accepting writes from some clients, you now have <strong>two primaries</strong>. Each accepts writes the other never sees. That's split brain, and merging the two histories afterwards is manual and often lossy.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 260" role="img" aria-label="Without fencing: a partition separates old primary A from the manager; B is promoted; clients on A's side keep writing to A while others write to B; histories diverge. With fencing: before promoting B, the manager makes sure A cannot write: power it off (STONITH), revoke its lease so it demotes itself, or a watchdog reboots it.">
+  <defs><marker id="arr-fo-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="190" y="24" text-anchor="middle" class="title">without fencing</text>
+  <text x="590" y="24" text-anchor="middle" class="title">with fencing</text>
+  <path class="line dashed" d="M390 10 V250" style="stroke: var(--line)"/>
+  <rect class="box bad" x="25" y="70" width="130" height="50" rx="8"/><text x="90" y="92" text-anchor="middle" class="title">A: primary</text><text x="90" y="110" text-anchor="middle" class="small">still writing</text>
+  <rect class="box bad" x="225" y="70" width="130" height="50" rx="8"/><text x="290" y="92" text-anchor="middle" class="title">B: primary</text><text x="290" y="110" text-anchor="middle" class="small">just promoted</text>
+  <path class="line bad dashed" d="M190 50 V140"/><text x="190" y="44" text-anchor="middle" class="small">partition</text>
+  <rect class="box" x="25" y="160" width="130" height="30" rx="6"/><text x="90" y="180" text-anchor="middle" class="small">some clients</text>
+  <rect class="box" x="225" y="160" width="130" height="30" rx="6"/><text x="290" y="180" text-anchor="middle" class="small">other clients</text>
+  <path class="line" d="M90 160 V122" marker-end="url(#arr-fo-3)"/>
+  <path class="line" d="M290 160 V122" marker-end="url(#arr-fo-3)"/>
+  <text x="190" y="220" text-anchor="middle" class="small">two histories, both "committed";</text>
+  <text x="190" y="236" text-anchor="middle" class="small">someone has to merge them by hand</text>
+
+  <rect class="box muted" x="425" y="70" width="130" height="50" rx="8"/><text x="490" y="92" text-anchor="middle" class="title">A: fenced</text><text x="490" y="110" text-anchor="middle" class="small">cannot write</text>
+  <rect class="box ok" x="625" y="70" width="130" height="50" rx="8"/><text x="690" y="92" text-anchor="middle" class="title">B: primary</text><text x="690" y="110" text-anchor="middle" class="small">promoted second</text>
+  <path class="line ok" d="M557 95 H623" marker-end="url(#arr-fo-3)"/><text x="590" y="88" text-anchor="middle" class="small">then</text>
+  <text x="590" y="160" text-anchor="middle" class="small">fence first, using one of:</text>
+  <text x="590" y="182" text-anchor="middle" class="small">STONITH: power off A via its BMC or cloud API</text>
+  <text x="590" y="200" text-anchor="middle" class="small">lease: A demotes itself when it can't renew</text>
+  <text x="590" y="218" text-anchor="middle" class="small">watchdog: A's host reboots before its lease ends</text>
+  <text x="590" y="236" text-anchor="middle" class="small">storage / network: revoke A's disk or IP</text>
+</svg>
+<figcaption>Fencing means "make sure the old leader can't act" before trusting a new one. Electing B safely is only half the job.</figcaption>
+</figure>
+<p>Two ideas prevent it. Decide by <strong>quorum</strong>: the manager needs a majority of a consensus store (three or five etcd nodes) to take the leader key, so a node cut off from the majority can't promote anything (see <a href="#cap-theorem">CAP</a>). And <strong>fence</strong> the old primary. STONITH ("shoot the other node in the head") powers it off. Patroni stops Postgres when it can't renew its leader key, and can use a Linux watchdog as a backstop: if Patroni itself hangs, the watchdog resets the machine, by default 5 s before the key's TTL runs out.</p>
+
+<h3>Redirecting clients</h3>
+<table>
+  <tr><th>Method</th><th>How clients find the new primary</th><th>Speed</th><th>Catch</th></tr>
+  <tr><td>DNS record update</td><td>the name now resolves to the new node (how RDS does it)</td><td>TTL + client caching: seconds to minutes</td><td>clients and runtimes that cache DNS longer than the TTL; pooled connections keep pointing at the old IP</td></tr>
+  <tr><td>Virtual / floating IP</td><td>the new node claims the same IP (VRRP with keepalived, or a cloud API call)</td><td>seconds</td><td>usually limited to one subnet or zone</td></tr>
+  <tr><td>Proxy in front</td><td>HAProxy (polling each node's Patroni REST API) or a cloud proxy such as RDS Proxy routes to whichever node is primary</td><td>seconds; the proxy can hold or retry connections</td><td>the proxy itself needs HA</td></tr>
+  <tr><td>Client-side host list</td><td>the driver tries each host and keeps the one that accepts writes (<code>target_session_attrs=read-write</code> in libpq and pgx)</td><td>next connect attempt</td><td>every client must be configured with all hosts; adding a node means a config change</td></tr>
+  <tr><td>Service discovery</td><td>clients look up "primary" in Consul, etcd or Kubernetes (e.g. a Service whose endpoint is the leader)</td><td>watch or poll interval</td><td>another moving part; clients must re-resolve</td></tr>
+</table>
+<p>Whatever the method, connections to the dead node don't heal: they hang or fail on the next query. Clients need <a href="#timeouts">timeouts</a>, must discard broken connections, and should <a href="#retries">retry</a> with backoff. A write whose reply was lost may or may not have committed, so retried writes must be <a href="#idempotency">idempotent</a>.</p>
+
+<h3>Failback</h3>
+<p>The old primary may hold WAL the new one never received, on the old timeline. Before it rejoins it must be <strong>rebuilt</strong> as a replica of the new primary: re-cloned with <code>pg_basebackup</code>, or rewound with <code>pg_rewind</code>, which discards its divergent changes. Moving back is then a planned <em>switchover</em> in a quiet hour; many teams simply let the new primary stay.</p>
+
+<h2>Example</h2>
+<p><strong>A real Postgres failover on a laptop.</strong> Two Postgres 17 containers: <code>pg1</code> is the primary and <code>pg2</code> a streaming replica cloned with <code>pg_basebackup -R</code>. These are the commands that were run:</p>
+<pre><code># Two Postgres 17 containers on one network: pg1 = primary, pg2 = streaming replica.
+docker network create --label swe-concepts=dr-b swe-dr-b-net
+docker run -d --name swe-dr-b-pg1 --label swe-concepts=dr-b --network swe-dr-b-net &#92;
+  -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=example-db-password -e POSTGRES_DB=app &#92;
+  postgres:17-alpine
+sleep 5
+# Allow replication connections from the Docker network, then reload.
+docker exec swe-dr-b-pg1 sh -c 'echo "host replication all all scram-sha-256" &gt;&gt; /var/lib/postgresql/data/pg_hba.conf'
+docker exec swe-dr-b-pg1 psql -U postgres -c "SELECT pg_reload_conf()"
+docker exec swe-dr-b-pg1 psql -U postgres -d app -c "CREATE TABLE orders (id bigserial PRIMARY KEY, at timestamptz DEFAULT now())"
+# The replica clones the primary with pg_basebackup -R (writes standby.signal + primary_conninfo).
+docker run -d --name swe-dr-b-pg2 --label swe-concepts=dr-b --network swe-dr-b-net &#92;
+  -p 127.0.0.1:55433:5432 -e PGPASSWORD=example-db-password --user postgres &#92;
+  --entrypoint sh postgres:17-alpine -c '
+    pg_basebackup -h swe-dr-b-pg1 -U postgres -D /var/lib/postgresql/data -R -X stream &amp;&amp;
+    chmod 700 /var/lib/postgresql/data &amp;&amp; exec postgres'
+sleep 10
+docker exec swe-dr-b-pg2 psql -U postgres -c "SELECT pg_is_in_recovery()"
+docker exec swe-dr-b-pg1 psql -U postgres -c "SELECT client_addr, state, sync_state FROM pg_stat_replication"</code></pre>
+<p>The last two queries confirm <code>pg2</code> is a standby (<code>pg_is_in_recovery = t</code>) and the primary sees it <code>streaming</code>, <code>async</code>.</p>
+<p>The Go client lists <strong>both hosts</strong> and asks pgx for a writable session. pgx tries the hosts in order and rejects any that is read-only, so the client follows the primary without DNS or a proxy. The loop inserts a row every 100 ms, throws away broken connections, reconnects, and prints each new kind of error once:</p>
+<pre><code>// Command writer inserts one order every 100 ms and fails over to whichever
+// host is writable. Run it, then kill the primary and promote the replica.
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Both hosts are listed; target_session_attrs=read-write makes pgx skip any
+// host that is still a read-only standby. connect_timeout bounds each try.
+const dsn = "postgres://postgres:example-db-password@127.0.0.1:55432,127.0.0.1:55433/app" +
+	"?target_session_attrs=read-write&amp;connect_timeout=2&amp;sslmode=disable"
+
+func main() {
+	start := time.Now()
+	since := func() string { return fmt.Sprintf("t=%4.1fs", time.Since(start).Seconds()) }
+	var conn *pgx.Conn
+	var acked int64  // inserts the database confirmed
+	var lastID int64 // highest id the client saw committed
+	var downSince time.Time
+	lastErr := ""
+
+	for time.Since(start) &lt; 15*time.Second {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := func() error {
+			if conn == nil { // (re)connect: pgx tries each host in order
+				c, err := pgx.Connect(ctx, dsn)
+				if err != nil {
+					return err
+				}
+				conn = c
+				fmt.Printf("%s connected to %s&#92;n", since(), c.PgConn().Conn().RemoteAddr())
+			}
+			return conn.QueryRow(ctx, "INSERT INTO orders DEFAULT VALUES RETURNING id").Scan(&amp;lastID)
+		}()
+		cancel()
+
+		if err != nil {
+			if conn != nil { // a broken connection is never reused
+				conn.Close(context.Background())
+				conn = nil
+			}
+			if downSince.IsZero() {
+				downSince = time.Now()
+			}
+			if msg := short(err); msg != lastErr { // print each new kind of error once
+				fmt.Printf("%s write failed: %s&#92;n", since(), msg)
+				lastErr = msg
+			}
+			time.Sleep(250 * time.Millisecond) // ponytail: fixed pause; use backoff with jitter in real code
+			continue
+		}
+		acked++
+		if !downSince.IsZero() {
+			fmt.Printf("%s writes back after %.1fs of errors&#92;n", since(), time.Since(downSince).Seconds())
+			downSince, lastErr = time.Time{}, ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	fmt.Printf("acked inserts: %d, last id seen: %d&#92;n", acked, lastID)
+	if conn != nil {
+		conn.Close(context.Background())
+	}
+}
+
+// short keeps one line per error so the log stays readable.
+func short(err error) string {
+	return strings.Join(strings.Fields(err.Error()), " ")
+}</code></pre>
+<p>While it runs, a script plays the HA manager. It kills the primary after 3 s, waits 4 s to stand in for detection and the decision, then promotes the replica:</p>
+<pre><code># Started 3 s after the writer: the primary dies, 4 s pass for "detect + decide",
+# then the replica is promoted.
+sleep 3;  echo "--- docker kill swe-dr-b-pg1";  docker kill swe-dr-b-pg1 &gt;/dev/null
+sleep 4;  echo "--- pg_promote() on swe-dr-b-pg2"
+docker exec swe-dr-b-pg2 psql -U postgres -tAc "SELECT pg_promote()"</code></pre>
+<p>Real output from one laptop run (the long connect error is wrapped and trimmed with …):</p>
+<pre><code>t= 0.0s connected to 127.0.0.1:55432
+--- docker kill swe-dr-b-pg1
+t= 2.6s write failed: FATAL: terminating connection due to unexpected postmaster exit (SQLSTATE 57P01)
+t= 2.9s write failed: failed to connect to &#96;user=postgres database=app&#96;:
+         127.0.0.1:55432 … connect: connection refused
+         127.0.0.1:55433 … ValidateConnect failed: read only connection
+--- pg_promote() on swe-dr-b-pg2
+t
+t= 7.0s connected to 127.0.0.1:55433
+t= 7.0s writes back after 4.4s of errors
+acked inserts: 103, last id seen: 111
+$ docker exec swe-dr-b-pg2 psql -U postgres -d app -c "SELECT count(*) AS rows, max(id) FROM orders"
+ rows | max 
+------+-----
+  103 | 111
+(1 row)</code></pre>
+<p>What happened, in order:</p>
+<ul>
+  <li><strong>The in-flight connection died</strong> (<code>57P01</code>), then reconnects failed two ways: <code>pg1</code> refused, and <code>pg2</code> answered but pgx rejected it as <code>read only</code>. The client never wrote to a standby.</li>
+  <li><strong>4.4 s of failed writes</strong>, 4 s of it the scripted decision delay. Promotion plus reconnect took under half a second. Real setups are the same: the timers dominate, not the database.</li>
+  <li><strong>No acknowledged write was lost</strong>: 103 rows on <code>pg2</code>, the same 103 the client saw acknowledged. That's a tiny load, not a guarantee. With async replication, commits the replica hadn't received are gone; synchronous replication (<code>synchronous_standby_names</code>) closes the gap at the cost of write latency.</li>
+  <li><strong>The ids jumped</strong> from 25 to 34 (max id 111). Postgres WAL-logs sequences ahead in batches, so a promoted replica skips values. Ids are not gap-free.</li>
+</ul>
+<p><strong>Then the split brain.</strong> Nothing fenced <code>pg1</code>. Starting it again, as a well-meaning restart policy or an on-call engineer might, gives this (real output):</p>
+<pre><code>$ bash splitbrain.sh
+swe-dr-b-pg1: in_recovery=f rows=25
+swe-dr-b-pg2: in_recovery=f rows=103</code></pre>
+<p>Both nodes are primaries (<code>in_recovery=f</code>) with different data. Running the client again printed <code>connected to 127.0.0.1:55432</code>: it wrote to the <em>old</em> primary, first in its list. That's why HA managers fence the old node and rebuild it as a replica before it returns.</p>
+<p><strong>Hypothetical scenario.</strong> A checkout API on Postgres has a synchronous replica in another zone, managed by Patroni (<code>ttl</code> 30 s). The primary's host loses power. The leader key expires within 30 s, the replica promotes in about 2 s, and HAProxy (check every 2 s, 2 failures) moves traffic within 4 s more: about 36 s of failed writes. At 400 writes/s that's roughly 14,000 failed requests, retried by clients with idempotency keys; no committed order is lost because the replica was synchronous. The next improvement is a shorter <code>ttl</code>, traded against more false failovers, not a faster database.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Health checks too sensitive.</strong> One GC pause triggers a failover, which causes errors, then fails back: flapping. Require several consecutive failures and a cool-down.</li>
+  <li><strong>Health checks too slow or shallow.</strong> 60 s &times; 5 failures is five minutes before anything happens. "Port open" misses a primary with a full disk; check a real query.</li>
+  <li><strong>DNS TTLs that clients ignore.</strong> A 30 s TTL does nothing for a process that resolved once at startup, or a pool full of connections to the old IP. Test what your runtime and pool do.</li>
+  <li><strong>No fencing.</strong> Promoting without stopping the old primary is how you get split brain, as the demo showed. Use a quorum-based manager, not a script that pings and promotes.</li>
+  <li><strong>A standby that can't take the load.</strong> A smaller instance "because it's only the replica", or one already busy with reads, falls over right after failover. Size it like the primary.</li>
+  <li><strong>Async replication data loss.</strong> What the replica hadn't received is gone. Alert on replication lag; go synchronous where losing acknowledged writes is unacceptable.</li>
+  <li><strong>Never tested.</strong> An unexercised path fails when needed: wrong replica credentials, a missing <code>pg_hba</code> line, clients pinned to an IP. Run switchovers on purpose (see <a href="#chaos-engineering">Chaos Engineering</a>).</li>
+</ul>
+
+<div class="callout warn"><strong>A failed-over primary must not come back as a primary.</strong> Restart policies, auto-healing VMs and helpful humans all try to "fix" the old node. Unless it's rebuilt as a replica of the new primary (<code>pg_rewind</code> or a fresh clone), you get two writable databases and diverging data.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Failover = detect + decide + promote + redirect. Downtime is their sum, and the timers (check intervals, lease TTLs, DNS TTLs) usually dominate.</li>
+  <li>Deciding safely needs quorum, and promoting safely needs fencing; otherwise a partition produces split brain.</li>
+  <li>Clients are half of failover: timeouts, discarding broken connections, reconnect with retries, and idempotent writes.</li>
+  <li>Async replicas can lose recent commits on failover; and an untested failover path is a guess, not a plan.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#replication">Replication</a> · <a href="#leader-election">Leader Election</a> · <a href="#network-partitions">Network Partitions</a> · <a href="#health-checks">Health Checks</a> · <a href="#disaster-recovery">Disaster Recovery</a> · <a href="#multi-region-deployment">Multi-Region Deployment</a></p>
+`;
+
