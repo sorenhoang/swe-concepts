@@ -317,3 +317,315 @@ real 0.0s</code></pre>
 
 <p><strong>Related:</strong> <a href="#build-caching">Build Caching</a> · <a href="#feature-flags">Feature Flags</a> · <a href="#canary-releases">Canary Releases</a> · <a href="#rollbacks">Rollbacks</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#real-world-release-pipeline">Real-World Release Pipeline</a></p>
 `;
+CONTENT["build-caching"] = `
+<p class="tldr"><strong>TL;DR</strong>: Most of a build repeats work that was done before: downloading the same modules, compiling the same packages, running tests whose inputs did not change. A build cache stores those results under a <strong>key</strong> computed from their inputs and reuses them when the key matches. Like a chef's mise en place: chop once, reuse all day, and throw it out when the ingredients change. The hard parts are choosing the key, keeping untrusted code from writing to the cache, and making sure the cache is cheaper than the work it saves.</p>
+
+<h2>The problem it solves</h2>
+<p>A fresh CI runner starts with nothing. Every run downloads every dependency, compiles the standard library and every package, rebuilds every Docker layer, and reruns every test, even if the commit changed one line in one file. On the small Go service from the <a href="#ci-cd">CI/CD</a> page that is 15 s cold versus 0.2 s warm; on a real monorepo it is the difference between a 4-minute and a 40-minute pipeline. Slow pipelines mean batched changes, slower feedback and more expensive runners.</p>
+
+<h2>How it works</h2>
+<p><strong>What is cacheable.</strong> Anything that is a pure function of its inputs:</p>
+<ul>
+  <li><strong>Dependencies</strong>: downloaded modules or packages, keyed by the lockfile (<code>go.sum</code>, <code>package-lock.json</code>).</li>
+  <li><strong>Compile outputs</strong>: compiled packages or object files, keyed by source, compiler version and flags.</li>
+  <li><strong>Image layers</strong>: each Dockerfile step, keyed by the instruction and the files it copies (see <a href="#docker">Docker</a> for layer ordering and cache mounts).</li>
+  <li><strong>Test results</strong>: a passing result can be reused if the test binary and everything it read are identical.</li>
+</ul>
+<p><strong>The cache key</strong> is a hash of every input that can change the output. Hit: restore the stored output and skip the work. Miss: do the work, then save the output under that key. CI caches add <strong>restore keys</strong>, a fallback list of key prefixes: if the exact key misses, restore the newest entry that starts with a prefix, so you begin from "mostly right" and only redo the difference.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Inputs (OS, arch, go.sum hash, commit) are hashed into a cache key. Exact hit: restore and skip the work. Miss: try restore-keys prefixes; a partial hit restores the newest matching entry and redoes only what changed; a full miss starts cold. After the job, a trusted run saves a new entry under the exact key.">
+  <defs><marker id="arr-bc-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="30" width="190" height="96" rx="8"/>
+  <text x="115" y="52" text-anchor="middle" class="title">inputs</text>
+  <text x="115" y="72" text-anchor="middle" class="small">runner OS + arch</text>
+  <text x="115" y="88" text-anchor="middle" class="small">hash of go.sum</text>
+  <text x="115" y="104" text-anchor="middle" class="small">commit SHA (newest wins)</text>
+  <path class="line" d="M210 78 H258" marker-end="url(#arr-bc-1)"/>
+  <rect class="box accent" x="260" y="44" width="230" height="68" rx="8"/>
+  <text x="375" y="68" text-anchor="middle" class="title">cache key</text>
+  <text x="375" y="90" text-anchor="middle" class="small">go-Linux-X64-9c1e…-3f9c2e1</text>
+  <path class="line" d="M490 78 H558" marker-end="url(#arr-bc-1)"/>
+  <rect class="box ok" x="560" y="30" width="200" height="96" rx="8"/>
+  <text x="660" y="54" text-anchor="middle" class="title">exact hit</text>
+  <text x="660" y="76" text-anchor="middle" class="small">restore, skip the work</text>
+  <text x="660" y="94" text-anchor="middle" class="small">(no save: entries are</text>
+  <text x="660" y="110" text-anchor="middle" class="small">immutable once written)</text>
+  <path class="line bad dashed" d="M375 112 V158" marker-end="url(#arr-bc-1)"/>
+  <text x="385" y="140" class="small">miss</text>
+  <rect class="box" x="260" y="160" width="230" height="68" rx="8"/>
+  <text x="375" y="184" text-anchor="middle" class="title">restore-keys</text>
+  <text x="375" y="204" text-anchor="middle" class="small">prefixes, in order; newest match</text>
+  <path class="line" d="M490 194 H558" marker-end="url(#arr-bc-1)"/>
+  <rect class="box accent" x="560" y="160" width="200" height="68" rx="8"/>
+  <text x="660" y="184" text-anchor="middle" class="title">partial hit</text>
+  <text x="660" y="204" text-anchor="middle" class="small">restore, redo only the diff</text>
+  <path class="line" d="M260 194 H212" marker-end="url(#arr-bc-1)"/>
+  <rect class="box bad" x="20" y="160" width="190" height="68" rx="8"/>
+  <text x="115" y="184" text-anchor="middle" class="title">full miss</text>
+  <text x="115" y="204" text-anchor="middle" class="small">cold build, full price</text>
+  <path class="line" d="M115 228 V262" marker-end="url(#arr-bc-1)"/>
+  <path class="line" d="M660 228 V262" marker-end="url(#arr-bc-1)"/>
+  <rect class="box ok" x="20" y="264" width="740" height="50" rx="8"/>
+  <text x="390" y="285" text-anchor="middle" class="title">after the job: save under the exact key</text>
+  <text x="390" y="303" text-anchor="middle" class="small">only from trusted runs (pushes to main), so PR code can never write what main will restore</text>
+</svg>
+<figcaption>The key decides correctness (a wrong hit ships stale output); restore-keys decide how often you start warm.</figcaption>
+</figure>
+
+<h3>Go's two caches</h3>
+<p>Go has caching built in, so CI only needs to keep two directories between runs:</p>
+<ul>
+  <li><strong><code>GOMODCACHE</code></strong> (default <code>$GOPATH/pkg/mod</code>): downloaded, checksum-verified module source. Files are read-only, which is why <code>rm -rf</code> on it fails; use <code>go clean -modcache</code>.</li>
+  <li><strong><code>GOCACHE</code></strong> (default: <code>go-build</code> under the OS user cache dir; <code>go env GOCACHE</code> prints it): compiled packages, keyed by a hash of source, dependencies, compiler and flags, plus cached test results. <code>go help cache</code> says it "correctly accounts for changes to Go source files, compilers, compiler options", so you should never need to clean it. The exception: it does not detect changes to C libraries used through cgo. Go deletes entries that have not been used recently.</li>
+</ul>
+<p><strong>Test result caching.</strong> In package-list mode (<code>go test ./...</code>), a passing package prints <code>(cached)</code> instead of running when the test binary is identical and every flag is in the cacheable set (<code>-run</code>, <code>-v</code>, <code>-short</code>, <code>-timeout</code>, <code>-cpu</code>, <code>-parallel</code>, <code>-failfast</code>, <code>-skip</code>, <code>-coverprofile</code> and a few more). Tests that open files inside the module or read environment variables only match when those files and variables are unchanged. Any other test flag disables caching; <code>-count=1</code> is the idiomatic way to do it on purpose.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 250" role="img" aria-label="Go test cache key: the test binary hash, the cacheable flags, env vars the test read, and files in the module the test opened. Changing any of these reruns the test; changing a comment that does not change the binary does not.">
+  <defs><marker id="arr-bc-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="20" width="170" height="54" rx="8"/>
+  <text x="105" y="43" text-anchor="middle">test binary hash</text><text x="105" y="61" text-anchor="middle" class="small">code + deps + build flags</text>
+  <rect class="box" x="20" y="84" width="170" height="54" rx="8"/>
+  <text x="105" y="107" text-anchor="middle">cacheable flags</text><text x="105" y="125" text-anchor="middle" class="small">-run, -v, -short, …</text>
+  <rect class="box" x="20" y="148" width="170" height="54" rx="8"/>
+  <text x="105" y="171" text-anchor="middle">env vars it read</text><text x="105" y="189" text-anchor="middle" class="small">os.Getenv, LookupEnv</text>
+  <rect class="box" x="20" y="212" width="170" height="30" rx="8"/>
+  <text x="105" y="232" text-anchor="middle">files it opened</text>
+  <path class="line" d="M190 47 L298 118" marker-end="url(#arr-bc-2)"/>
+  <path class="line" d="M190 111 L298 124" marker-end="url(#arr-bc-2)"/>
+  <path class="line" d="M190 175 L298 132" marker-end="url(#arr-bc-2)"/>
+  <path class="line" d="M190 227 L298 138" marker-end="url(#arr-bc-2)"/>
+  <ellipse class="box accent" cx="380" cy="128" rx="80" ry="34"/>
+  <text x="380" y="125" text-anchor="middle" class="title">test cache key</text>
+  <text x="380" y="143" text-anchor="middle" class="small">all equal → (cached)</text>
+  <path class="line" d="M460 128 H498" marker-end="url(#arr-bc-2)"/>
+  <rect class="box ok" x="500" y="20" width="260" height="46" rx="8"/>
+  <text x="630" y="40" text-anchor="middle">comment-only edit: still (cached)</text><text x="630" y="57" text-anchor="middle" class="small">same compiled test binary</text>
+  <rect class="box bad" x="500" y="76" width="260" height="46" rx="8"/>
+  <text x="630" y="96" text-anchor="middle">code change: reruns</text><text x="630" y="113" text-anchor="middle" class="small">that package and its importers</text>
+  <rect class="box bad" x="500" y="132" width="260" height="46" rx="8"/>
+  <text x="630" y="152" text-anchor="middle">env var or testdata change: reruns</text><text x="630" y="169" text-anchor="middle" class="small">only the test that read it</text>
+  <rect class="box muted" x="500" y="188" width="260" height="46" rx="8"/>
+  <text x="630" y="208" text-anchor="middle">-count=1 or other flags: never cached</text><text x="630" y="225" text-anchor="middle" class="small">every package reruns</text>
+</svg>
+<figcaption>All four outcomes are real runs from the example below.</figcaption>
+</figure>
+
+<h3>Docker layers and remote caches</h3>
+<p>BuildKit reuses a layer when its instruction and inputs match, and <code>RUN --mount=type=cache</code> keeps Go's caches between builds without baking them into the image (both covered on the <a href="#docker">Docker</a> page). A fresh CI runner has no local BuildKit cache, so you <strong>export</strong> it with <code>--cache-to</code> and <strong>import</strong> it with <code>--cache-from</code>. Backends include <code>inline</code> (inside the image), <code>registry</code> (a separate cache image), <code>local</code>, <code>gha</code> (the GitHub Actions cache) and experimental <code>s3</code>/<code>azblob</code>. <code>mode=min</code> (default) exports only the layers of the final image; <code>mode=max</code> also exports intermediate stages, such as the build stage of a multi-stage Dockerfile: more hits, more storage.</p>
+<pre><code>docker buildx build -t ghcr.io/acme/greeter:3f9c2e1 --push &#92;
+  --cache-from type=registry,ref=ghcr.io/acme/greeter:buildcache &#92;
+  --cache-to   type=registry,ref=ghcr.io/acme/greeter:buildcache,mode=max .</code></pre>
+
+<p><strong>Remote and distributed caches</strong> share results across every developer and CI machine, keyed by a hash of each task's inputs:</p>
+<ul>
+  <li><strong>Bazel</strong>: an action cache (action hash → result) plus a content-addressable store of output files, over HTTP or gRPC. Hits depend on actions being reproducible.</li>
+  <li><strong>Gradle</strong>: the build cache keys each cacheable task's outputs by its inputs; local or remote (<code>HttpBuildCache</code>); off by default, enabled with <code>--build-cache</code> or <code>org.gradle.caching=true</code>.</li>
+  <li><strong>Nx</strong>: hashes source files, config, dependency versions and flags per task; remote caching via Nx Cloud or self-hosted storage.</li>
+  <li><strong>Turborepo</strong>: shares task outputs; Vercel offers a managed remote cache, and any server implementing its Remote Caching API can be self-hosted.</li>
+</ul>
+
+<h3>Cold vs warm</h3>
+<figure class="diagram">
+<svg viewBox="0 0 780 260" role="img" aria-label="Timeline of the greeter pipeline steps on a laptop. Cold caches: vet 3.9 s, test with race 7.6 s, build 3.6 s, total 15.1 s. Warm caches: total 0.2 s.">
+  <text x="20" y="80" class="title">cold</text><text x="20" y="98" class="small">empty caches</text>
+  <rect class="box bad" x="150" y="60" width="148" height="30" rx="4"/><text x="224" y="79" text-anchor="middle" class="small">vet 3.9 s</text>
+  <rect class="box bad" x="298" y="60" width="289" height="30" rx="4"/><text x="443" y="79" text-anchor="middle" class="small">test -race 7.6 s</text>
+  <rect class="box bad" x="587" y="60" width="137" height="30" rx="4"/><text x="655" y="79" text-anchor="middle" class="small">build 3.6 s</text>
+  <rect class="box ok" x="150" y="150" width="4" height="30" rx="4"/><text x="160" y="169" class="small">vet 0.1 s, test (cached) 0.1 s, build 0.0 s: total 0.2 s</text>
+  <text x="20" y="170" class="title">warm</text><text x="20" y="188" class="small">caches restored</text>
+  <text x="723" y="52" text-anchor="end" class="small">total 15.1 s</text>
+  <path class="line" d="M150 220 H740"/>
+  <path class="line" d="M150 220 V226"/><text x="150" y="240" text-anchor="middle" class="small">0 s</text>
+  <path class="line" d="M264 220 V226"/><text x="264" y="240" text-anchor="middle" class="small">3 s</text>
+  <path class="line" d="M378 220 V226"/><text x="378" y="240" text-anchor="middle" class="small">6 s</text>
+  <path class="line" d="M492 220 V226"/><text x="492" y="240" text-anchor="middle" class="small">9 s</text>
+  <path class="line" d="M606 220 V226"/><text x="606" y="240" text-anchor="middle" class="small">12 s</text>
+  <path class="line" d="M720 220 V226"/><text x="720" y="240" text-anchor="middle" class="small">15 s</text>
+  <text x="20" y="20" class="small">Same commands as the CI job; real laptop timings from the CI/CD page. Restoring the cache costs time too: here it holds 113 MB.</text>
+</svg>
+<figcaption>Most of a cold Go pipeline is compiling the standard library and dependencies into an empty <code>GOCACHE</code>. With caches restored, only changed packages recompile and unchanged tests print (cached).</figcaption>
+</figure>
+
+<table>
+  <tr><th>Cache</th><th>Typical key</th><th>Invalidated by</th><th>Typical win</th></tr>
+  <tr><td><strong>Module / package downloads</strong> (<code>GOMODCACHE</code>, npm, pip)</td><td>OS + hash of the lockfile (<code>go.sum</code>)</td><td>Adding, removing or bumping a dependency</td><td>No network fetch; big for npm-sized trees, small for few deps</td></tr>
+  <tr><td><strong>Compile outputs</strong> (<code>GOCACHE</code>)</td><td>OS + arch + lockfile hash (+ commit, restore by prefix); Go keys each package internally</td><td>Source, toolchain version, build flags, GOOS/GOARCH</td><td>Only changed packages recompile; often the biggest win</td></tr>
+  <tr><td><strong>Test results</strong> (Go, Bazel, Nx, Turborepo)</td><td>Test binary + flags + files and env read</td><td>Code change in the package or its deps, testdata, env vars, uncacheable flags</td><td>Unchanged packages skip their tests entirely</td></tr>
+  <tr><td><strong>Docker layers</strong> (BuildKit)</td><td>Instruction + its inputs + the layer below</td><td>Any change at or above a step invalidates every step after it</td><td>Skip base pulls and dependency steps</td></tr>
+  <tr><td><strong>Remote build cache</strong> (Bazel, Gradle, Nx, Turborepo)</td><td>Hash of each task's declared inputs</td><td>Any declared input; undeclared inputs cause wrong hits</td><td>Reuse work done by any teammate or CI run</td></tr>
+</table>
+
+<h3>Hermetic and reproducible builds</h3>
+<p>A cache can only be trusted if the same inputs really give the same output. A <strong>hermetic</strong> build uses only declared inputs: no reading the clock, the network, <code>$HOME</code> or whatever happens to be installed. A <strong>reproducible</strong> build produces bit-identical output from the same source. Go's toolchains have been perfectly reproducible since Go 1.21 (Russ Cox, "Perfectly Reproducible, Verified Go Toolchains", 2023). For your own binaries the same post recommends <code>-trimpath</code>, which removes the checkout directory from the binary, and <code>CGO_ENABLED=0</code> to keep the host C toolchain out of the inputs. The example shows <code>-trimpath</code> making two checkouts produce the same bytes.</p>
+
+<h2>Example</h2>
+<p>A small module, <code>example.com/shop</code>, with three packages and one dependency (<code>golang.org/x/text</code>): <code>price</code> formats amounts, <code>config</code> reads an env var, <code>catalog</code> loads a JSON file its test reads from <code>testdata/</code>. The config package:</p>
+<pre><code>// Currency returns SHOP_CURRENCY, or EUR when it is unset.
+func Currency() string {
+	if c := os.Getenv("SHOP_CURRENCY"); c != "" {
+		return c
+	}
+	return "EUR"
+}</code></pre>
+<p><strong>Cold, then warm.</strong> The script points <code>GOCACHE</code> and <code>GOMODCACHE</code> at new, empty directories (so it starts like a fresh CI runner and never touches the real caches), then runs each command twice. One laptop run, times rounded:</p>
+<pre><code>$ go env GOCACHE GOMODCACHE
+$TMPDIR/swe-cicd-a/gocache
+$TMPDIR/swe-cicd-a/gomodcache
+
+$ go mod download -x
+# get https://proxy.golang.org/golang.org/x/text/@v/v0.44.0.mod
+# get https://proxy.golang.org/golang.org/x/text/@v/v0.44.0.mod: 200 OK (0.180s)
+# get https://proxy.golang.org/golang.org/x/text/@v/v0.44.0.info
+# get https://proxy.golang.org/golang.org/x/text/@v/v0.44.0.info: 200 OK (0.059s)
+# get https://proxy.golang.org/golang.org/x/text/@v/v0.44.0.zip
+# get https://proxy.golang.org/golang.org/x/text/@v/v0.44.0.zip: 200 OK (0.057s)
+real 1.1s
+
+$ go build -o /dev/null .
+real 1.9s
+
+$ go build -o /dev/null .
+real 0.1s
+
+$ go test ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	0.105s
+ok  	example.com/shop/config	0.102s
+ok  	example.com/shop/price	0.103s
+real 1.0s
+
+$ go test ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	(cached)
+ok  	example.com/shop/config	(cached)
+ok  	example.com/shop/price	(cached)
+real 0.0s</code></pre>
+<p>The cold <code>go build</code> spends its 1.9 s compiling the standard library and <code>x/text</code>; the warm one takes 0.1 s. The second <code>go test</code> runs nothing at all.</p>
+<p><strong>What invalidates the test cache.</strong> Four changes, one at a time, then <code>-count=1</code>:</p>
+<pre><code># append a comment line to price/price.go
+$ go test ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	(cached)
+ok  	example.com/shop/config	(cached)
+ok  	example.com/shop/price	(cached)
+real 0.1s
+
+# real change: add a negative-amount branch to Format in price/price.go
+$ go test ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	(cached)
+ok  	example.com/shop/config	(cached)
+ok  	example.com/shop/price	0.102s
+real 0.2s
+
+# no file changes; only an environment variable the config test reads
+$ SHOP_CURRENCY=USD go test ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	(cached)
+ok  	example.com/shop/config	0.095s
+ok  	example.com/shop/price	(cached)
+real 0.2s
+
+# add a product to catalog/testdata/products.json
+$ go test ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	0.111s
+ok  	example.com/shop/config	(cached)
+ok  	example.com/shop/price	(cached)
+real 0.2s
+
+$ go test -count=1 ./...
+?   	example.com/shop	[no test files]
+ok  	example.com/shop/catalog	0.111s
+ok  	example.com/shop/config	0.107s
+ok  	example.com/shop/price	0.106s
+real 0.2s
+
+$ du -sh $TMPDIR/swe-cicd-a/gocache $TMPDIR/swe-cicd-a/gomodcache
+ 77M	$TMPDIR/swe-cicd-a/gocache
+ 36M	$TMPDIR/swe-cicd-a/gomodcache</code></pre>
+<ul>
+  <li>The <strong>comment</strong> stayed <code>(cached)</code>: the source changed, but the compiled test binary did not, and that is what the key uses.</li>
+  <li>The <strong>code change</strong> reran only <code>price</code>. Packages that import it would rerun too; here nothing does except <code>main</code>, which has no tests.</li>
+  <li><strong><code>SHOP_CURRENCY</code></strong> reran only <code>config</code>, the only test that called <code>os.Getenv</code>. The <strong>testdata</strong> edit reran only <code>catalog</code>.</li>
+  <li><strong><code>-count=1</code></strong> reran everything. The two cache directories already hold 113 MB for this tiny module.</li>
+</ul>
+<p><strong>Reproducible output.</strong> The same source copied to two directories and built with and without <code>-trimpath</code> (first 16 hex digits of the SHA-256):</p>
+<pre><code>$ go build  (same source copied to two directories)
+743682de77921517  app-a
+e096d3ef0569fa9e  app-b
+
+$ go build -trimpath (same source copied to two directories)
+b70257ad3ac23ed9  app-a
+b70257ad3ac23ed9  app-b</code></pre>
+<p>Without <code>-trimpath</code> the checkout path is embedded and the binaries differ; with it they are identical.</p>
+
+<p><strong>The CI side.</strong> <code>actions/setup-go</code> caches Go modules and build outputs by default, keyed on a hash of <code>go.mod</code> in the repo root (point <code>cache-dependency-path</code> at <code>go.sum</code> or several files to change that), which is what the <a href="#ci-cd">CI/CD</a> example uses. When you need control, use <code>actions/cache</code> directly. This workflow (actionlint-clean, not run on GitHub) restores on every run but saves only on pushes to <code>main</code>:</p>
+<pre><code>name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # we manage the cache ourselves below
+      - id: paths
+        run: |
+          echo "gocache=$(go env GOCACHE)" &gt;&gt; "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" &gt;&gt; "$GITHUB_OUTPUT"
+      # Every run may restore: exact key first, then the newest prefix match.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            &#36;{{ steps.paths.outputs.gocache }}
+            &#36;{{ steps.paths.outputs.gomodcache }}
+          key: go-&#36;{{ runner.os }}-&#36;{{ runner.arch }}-&#36;{{ hashFiles('**/go.sum') }}-&#36;{{ github.sha }}
+          restore-keys: |
+            go-&#36;{{ runner.os }}-&#36;{{ runner.arch }}-&#36;{{ hashFiles('**/go.sum') }}-
+            go-&#36;{{ runner.os }}-&#36;{{ runner.arch }}-
+      - run: go test ./...
+      # Only trusted pushes to main write the cache; PR code never does.
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            &#36;{{ steps.paths.outputs.gocache }}
+            &#36;{{ steps.paths.outputs.gomodcache }}
+          key: go-&#36;{{ runner.os }}-&#36;{{ runner.arch }}-&#36;{{ hashFiles('**/go.sum') }}-&#36;{{ github.sha }}</code></pre>
+<p>How <code>actions/cache</code> matches: exact <code>key</code> first, then each <code>restore-keys</code> prefix in order, taking the newest entry; the current branch is searched before the default branch. An entry cannot be changed once saved, which is why the key ends with the commit SHA: each push to <code>main</code> saves a fresh entry and the prefix match picks it up. Caches made on a PR are scoped to that PR's merge ref. The default limit is 10 GB per repository, and entries unused for 7 days are evicted.</p>
+
+<p><strong>Real-world scenario (hypothetical).</strong> A Go monorepo with 600 packages takes 14 minutes in CI from cold. Caching <code>GOMODCACHE</code> and <code>GOCACHE</code> brings a typical one-package change to 3 minutes, of which 40 s is restoring a 2 GB cache. Six months later the cache is 9 GB, takes 3 minutes to restore and hits rarely, because the key includes <code>go.sum</code> and dependencies change daily. They add a weekly cache reset, restore by an OS + arch prefix, and drop the <code>gha</code> Docker cache for images that rebuild in under a minute anyway.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Poisoned caches from untrusted code.</strong> If a workflow that runs untrusted input (a fork PR under <code>pull_request_target</code>, an issue-comment bot) can <em>write</em> a cache entry in the default-branch scope, a later release workflow restores attacker-controlled files. Adnan Khan's 2024 research ("The Monsters in Your Build Cache") showed this against real projects. Save caches only from trusted pushes; in June 2026 GitHub started issuing read-only cache tokens to untrusted triggers that run in the default-branch scope.</li>
+  <li><strong>Keys too broad.</strong> A key that ignores an input (the OS, the Go version, a code generator) restores stale output. Go's own <code>GOCACHE</code> is safe here because Go checks every input itself, but a cached <code>node_modules</code> or <code>bin/</code> directory is not.</li>
+  <li><strong>Keys too narrow.</strong> Keying on the commit SHA with no restore-keys misses on every run. Exact key specific, restore-keys general.</li>
+  <li><strong>Caching across OS and arch.</strong> Compiled outputs and native modules from Linux x64 are useless or harmful on arm64 or macOS. Put <code>runner.os</code> and <code>runner.arch</code> in every key.</li>
+  <li><strong>A cache bigger than the work it saves.</strong> Restoring and saving takes time and storage. Measure restore time against the cold step; drop caches that are slower than rebuilding, and prune ones that grow forever.</li>
+  <li><strong><code>-count=1</code> everywhere.</strong> Often added to "fix" a test that depends on something Go cannot see (a database, the network, the clock). It throws away all test caching. Mark only those tests, or fix them to declare their inputs.</li>
+  <li><strong>Undeclared inputs.</strong> A test that reads a file outside the module, or a Bazel/Nx task that reads an undeclared file, gets a cache hit when it should rerun. Make builds hermetic, then trust the cache.</li>
+</ul>
+<div class="callout warn"><strong>A cache is part of your supply chain.</strong> Whatever writes to it can change what your release builds contain. Treat cache write access like push access to <code>main</code>.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Cache pure functions of their inputs, keyed by a hash of those inputs: dependencies, compile outputs, layers, test results.</li>
+  <li>For Go, keep <code>GOMODCACHE</code> and <code>GOCACHE</code> between runs: 15 s cold became 0.2 s warm here, and unchanged packages print (cached).</li>
+  <li>Exact key specific (OS, arch, lockfile), restore-keys general; only trusted runs save.</li>
+  <li>Hermetic, reproducible builds (<code>-trimpath</code>, no hidden inputs) are what make a cache safe to trust.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#ci-cd">CI/CD</a> · <a href="#docker">Docker</a> · <a href="#dependency-hell">Dependency Hell</a> · <a href="#real-world-release-pipeline">Real-World Release Pipeline</a> · <a href="#caching">Caching</a></p>
+`;
