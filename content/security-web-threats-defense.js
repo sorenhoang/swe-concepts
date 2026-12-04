@@ -558,3 +558,301 @@ hardened=true
 
 <p><strong>Related:</strong> <a href="#rate-limiting">Rate Limiting</a> · <a href="#cdn">CDN</a> · <a href="#waf">WAF</a> · <a href="#timeouts">Timeouts</a> · <a href="#autoscaling">Autoscaling</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
+CONTENT["cors"] = `
+<p class="tldr"><strong>TL;DR</strong>: Browsers let a page <em>send</em> requests almost anywhere, but by default they will not let its JavaScript <em>read</em> a response from another origin. CORS is how a server says "this other origin may read my responses" using <code>Access-Control-Allow-*</code> headers. Think of a receptionist who passes your letter to anyone, but only hands the reply back to people on the visitor list. CORS loosens the browser's rule; it never protects your server.</p>
+
+<h2>The problem it solves</h2>
+<p>You are logged in to your bank in one tab and open a random blog in another. The blog's JavaScript can call <code>fetch("https://bank.example/api/accounts")</code>, and the browser attaches your bank cookies to it. If the blog could also read the answer, every site you visit could read your email, your bank balance and your company wiki. The <strong>same-origin policy</strong> (SOP) stops that: scripts may only read responses from their own origin.</p>
+<p>An <strong>origin</strong> is the triple <em>scheme + host + port</em> (RFC 6454). Paths do not matter. Compared with <code>https://app.example.com</code>:</p>
+<ul>
+  <li><code>https://app.example.com/other/page</code>: same origin.</li>
+  <li><code>http://app.example.com</code>: different (scheme).</li>
+  <li><code>https://api.example.com</code>: different (host), even though it is the same <em>site</em>.</li>
+  <li><code>https://app.example.com:8443</code>: different (port).</li>
+</ul>
+<p>Modern apps break this rule on purpose: a single-page app on <code>app.example.com</code> calls an API on <code>api.example.com</code>, or a partner's dashboard calls your public API. CORS (part of the WHATWG Fetch standard) is the opt-in: the server lists who may read, the browser enforces it. Note the split of duties. <strong>The browser is the one doing the blocking.</strong> curl, a Go client, or an attacker's script on their own server ignore CORS completely.</p>
+
+<h2>How it works</h2>
+<p>Every cross-origin <code>fetch()</code> or <code>XMLHttpRequest</code> carries an <code>Origin</code> header that the page cannot fake. The browser then sorts the request into one of two kinds:</p>
+<ul>
+  <li><strong>Simple request</strong>: method <code>GET</code>, <code>HEAD</code> or <code>POST</code>; only CORS-safelisted headers (<code>Accept</code>, <code>Accept-Language</code>, <code>Content-Language</code>, <code>Content-Type</code>, plus a simple <code>Range</code>); and a <code>Content-Type</code> of <code>application/x-www-form-urlencoded</code>, <code>multipart/form-data</code> or <code>text/plain</code>. These are requests an HTML form could already send before CORS existed, so the browser sends them straight away and checks the response afterwards.</li>
+  <li><strong>Preflighted request</strong>: anything else, for example <code>PUT</code>/<code>DELETE</code>, an <code>Authorization</code> header, or <code>Content-Type: application/json</code>. The browser first sends an <code>OPTIONS</code> request asking for permission, and only sends the real request if the answer allows the origin, method and headers.</li>
+</ul>
+<figure class="diagram">
+<svg viewBox="0 0 780 450" role="img" aria-label="Sequence diagram. Simple request: browser sends GET with Origin header, server answers with Access-Control-Allow-Origin, browser lets JS read. Preflighted request: browser sends OPTIONS with Access-Control-Request-Method and Headers, server answers 204 with Allow headers and Max-Age, then the browser sends the real DELETE and gets the response.">
+  <defs><marker id="arr-cors-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="50" y="14" width="220" height="44" rx="8"/>
+  <text x="160" y="33" text-anchor="middle" class="title">browser</text>
+  <text x="160" y="50" text-anchor="middle" class="small">page: https://app.example.com</text>
+  <rect class="box accent" x="510" y="14" width="220" height="44" rx="8"/>
+  <text x="620" y="33" text-anchor="middle" class="title">server</text>
+  <text x="620" y="50" text-anchor="middle" class="small">https://api.example.com</text>
+  <path d="M160 58 V440" style="stroke: var(--line)"/>
+  <path d="M620 58 V440" style="stroke: var(--line)"/>
+  <text x="390" y="88" text-anchor="middle" class="title">1. simple request</text>
+  <text x="390" y="112" text-anchor="middle">GET /me + Origin: https://app.example.com</text>
+  <path class="line" d="M162 122 H616" marker-end="url(#arr-cors-1)"/>
+  <text x="390" y="150" text-anchor="middle">200 + Access-Control-Allow-Origin: https://app.example.com</text>
+  <path class="line ok" d="M618 160 H164" marker-end="url(#arr-cors-1)"/>
+  <text x="390" y="180" text-anchor="middle" class="small">browser compares ACAO with the page origin, then hands the body to JS</text>
+  <text x="390" y="218" text-anchor="middle" class="title">2. preflighted request (DELETE + Authorization)</text>
+  <text x="390" y="244" text-anchor="middle">OPTIONS /items?id=7</text>
+  <path class="line accent dashed" d="M162 254 H616" marker-end="url(#arr-cors-1)"/>
+  <text x="390" y="272" text-anchor="middle" class="small">Origin, Request-Method: DELETE, Request-Headers: authorization</text>
+  <text x="390" y="300" text-anchor="middle">204 No Content</text>
+  <path class="line accent dashed" d="M618 310 H164" marker-end="url(#arr-cors-1)"/>
+  <text x="390" y="328" text-anchor="middle" class="small">Allow-Origin, Allow-Methods, Allow-Headers, Max-Age: 7200</text>
+  <text x="390" y="358" text-anchor="middle">DELETE /items?id=7 + Authorization: Bearer ...</text>
+  <path class="line" d="M162 368 H616" marker-end="url(#arr-cors-1)"/>
+  <text x="390" y="396" text-anchor="middle">200 + Access-Control-Allow-Origin: https://app.example.com</text>
+  <path class="line ok" d="M618 406 H164" marker-end="url(#arr-cors-1)"/>
+  <text x="390" y="428" text-anchor="middle" class="small">cached for Max-Age: the next DELETE skips OPTIONS</text>
+</svg>
+<figcaption>Simple requests go out at once and are checked on the way back. Everything else asks first with an OPTIONS preflight (dashed).</figcaption>
+</figure>
+
+<p><strong>Credentials.</strong> By default a cross-origin <code>fetch</code> sends no cookies. With <code>credentials: "include"</code> (or <code>xhr.withCredentials = true</code>) it does, and then the rules get strict: the response must name the exact origin in <code>Access-Control-Allow-Origin</code> (the wildcard <code>*</code> is rejected) and must include <code>Access-Control-Allow-Credentials: true</code>. With credentials, <code>*</code> in <code>Allow-Headers</code>, <code>Allow-Methods</code> and <code>Expose-Headers</code> is treated as a literal header name, not a wildcard. Even without credentials, <code>*</code> in <code>Allow-Headers</code> does not cover <code>Authorization</code>: you must list it.</p>
+<p><strong>Caching and <code>Vary</code>.</strong> Two caches matter. The browser caches preflight results per origin and URL for <code>Access-Control-Max-Age</code> seconds, but caps it: Chromium at 7200 s (2 hours) since v76, Firefox at 86400 s (24 hours); the default without the header is 5 seconds. Second, if your response header depends on the request's <code>Origin</code>, any CDN or shared cache must know that, or it will serve <code>app.example.com</code>'s grant to a page from <code>partner.example</code> (which then fails), or the reverse. Send <code>Vary: Origin</code> on every response that might carry a CORS header, including the ones where you decided not to grant.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 510" role="img" aria-label="Decision flow in the browser. Is it a simple request? Yes: send with Origin header. No: send preflight; if the preflight does not grant origin, method and headers, the real request is never sent. Otherwise the server runs the handler, then the browser checks Access-Control-Allow-Origin: match lets JS read the body, no match gives a TypeError but the side effects already happened.">
+  <defs><marker id="arr-cors-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="250" y="14" width="280" height="42" rx="8"/>
+  <text x="390" y="40" text-anchor="middle">JS calls fetch() on another origin</text>
+  <path class="line" d="M390 56 V84" marker-end="url(#arr-cors-2)"/>
+  <rect class="box" x="220" y="86" width="340" height="56" rx="8"/>
+  <text x="390" y="108" text-anchor="middle" class="title">simple request?</text>
+  <text x="390" y="128" text-anchor="middle" class="small">GET/HEAD/POST, safelisted headers and Content-Type</text>
+  <path class="line" d="M220 114 H160 V178" marker-end="url(#arr-cors-2)"/>
+  <text x="196" y="106" text-anchor="middle" class="small">yes</text>
+  <path class="line" d="M560 114 H620 V178" marker-end="url(#arr-cors-2)"/>
+  <text x="584" y="106" text-anchor="middle" class="small">no</text>
+  <rect class="box" x="30" y="180" width="260" height="46" rx="8"/>
+  <text x="160" y="208" text-anchor="middle">send request with Origin</text>
+  <rect class="box" x="490" y="180" width="260" height="46" rx="8"/>
+  <text x="620" y="208" text-anchor="middle">send OPTIONS preflight</text>
+  <path class="line" d="M620 226 V264" marker-end="url(#arr-cors-2)"/>
+  <rect class="box" x="490" y="266" width="260" height="56" rx="8"/>
+  <text x="620" y="290" text-anchor="middle">grants this origin,</text>
+  <text x="620" y="308" text-anchor="middle">method and headers?</text>
+  <path class="line bad" d="M620 322 V358" marker-end="url(#arr-cors-2)"/>
+  <text x="634" y="344" class="small">no</text>
+  <rect class="box bad" x="490" y="360" width="260" height="56" rx="8"/>
+  <text x="620" y="384" text-anchor="middle">blocked: the real request</text>
+  <text x="620" y="402" text-anchor="middle">is never sent</text>
+  <path class="line" d="M490 294 H292" marker-end="url(#arr-cors-2)"/>
+  <text x="390" y="286" text-anchor="middle" class="small">yes</text>
+  <path class="line" d="M160 226 V264" marker-end="url(#arr-cors-2)"/>
+  <rect class="box" x="30" y="266" width="260" height="56" rx="8"/>
+  <text x="160" y="290" text-anchor="middle">server runs the handler</text>
+  <text x="160" y="308" text-anchor="middle" class="small">side effects happen here</text>
+  <path class="line" d="M160 322 V358" marker-end="url(#arr-cors-2)"/>
+  <rect class="box" x="30" y="360" width="260" height="56" rx="8"/>
+  <text x="160" y="384" text-anchor="middle">ACAO matches the origin?</text>
+  <text x="160" y="402" text-anchor="middle" class="small">plus ACAC: true if credentials</text>
+  <path class="line ok" d="M90 416 V452" marker-end="url(#arr-cors-2)"/>
+  <text x="78" y="438" text-anchor="end" class="small">yes</text>
+  <path class="line bad" d="M270 416 V452" marker-end="url(#arr-cors-2)"/>
+  <text x="282" y="438" class="small">no</text>
+  <rect class="box ok" x="10" y="454" width="160" height="44" rx="8"/>
+  <text x="90" y="481" text-anchor="middle">JS reads the body</text>
+  <rect class="box bad" x="190" y="454" width="230" height="44" rx="8"/>
+  <text x="305" y="481" text-anchor="middle">TypeError, body hidden</text>
+  <rect class="box muted" x="450" y="440" width="300" height="58" rx="8"/>
+  <text x="600" y="463" text-anchor="middle" class="small">a "simple" request from any origin</text>
+  <text x="600" y="481" text-anchor="middle" class="small">always reaches your handler</text>
+</svg>
+<figcaption>What the browser decides. CORS can stop JavaScript from <em>reading</em>; for simple requests it never stops the request from <em>arriving</em>.</figcaption>
+</figure>
+
+<p>The server-side headers, in one place:</p>
+<table>
+  <tr><th>Header</th><th>Sent on</th><th>Meaning</th><th>Common mistake</th></tr>
+  <tr><td><code>Access-Control-Allow-Origin</code></td><td>preflight and actual</td><td>The one origin allowed to read, or <code>*</code> for anyone (no credentials)</td><td>Echoing the request's <code>Origin</code> back unchecked; listing several origins in one header (only one value is allowed)</td></tr>
+  <tr><td><code>Access-Control-Allow-Credentials</code></td><td>preflight and actual</td><td><code>true</code> lets credentialed requests read the response</td><td>Combining with a reflected origin: any site reads user data</td></tr>
+  <tr><td><code>Access-Control-Allow-Methods</code></td><td>preflight</td><td>Methods allowed beyond the simple ones</td><td>Forgetting it, so every <code>PUT</code>/<code>DELETE</code> fails in the browser only</td></tr>
+  <tr><td><code>Access-Control-Allow-Headers</code></td><td>preflight</td><td>Request headers the page may set</td><td>Assuming <code>*</code> covers <code>Authorization</code> (it does not)</td></tr>
+  <tr><td><code>Access-Control-Max-Age</code></td><td>preflight</td><td>Seconds to cache this preflight</td><td>Setting 86400 and expecting Chrome to honour it (capped at 7200)</td></tr>
+  <tr><td><code>Access-Control-Expose-Headers</code></td><td>actual</td><td>Extra response headers JS may read (beyond a small safelist like <code>Content-Type</code>)</td><td>Wondering why <code>X-Request-Id</code> or <code>Link</code> is <code>null</code> in JS</td></tr>
+  <tr><td><code>Vary: Origin</code></td><td>every response</td><td>Tells caches the response depends on <code>Origin</code></td><td>Missing it behind a CDN: one origin's grant served to another</td></tr>
+</table>
+<p>Two extra cases to know. <strong>The <code>null</code> origin</strong>: sandboxed iframes, <code>file:</code> pages and some redirects send <code>Origin: null</code>. An attacker can produce it on purpose with a sandboxed iframe, so never put <code>"null"</code> on an allowlist. <strong>Local network requests</strong>: Chrome's Private Network Access plan (CORS-style preflights before a public site may call a device on your LAN or <code>localhost</code>) was put on hold; Chrome now uses a user permission prompt called Local Network Access instead, launched in Chrome 142.</p>
+
+<h2>Example</h2>
+<p>An allowlist middleware with exact string matching. It answers preflights itself, adds <code>Vary</code> every time, and only grants origins on the list:</p>
+<pre><code>// Policy is an exact-match allowlist. Origins are "scheme://host[:port]".
+type Policy struct {
+	Origins     map[string]bool
+	Methods     string // e.g. "GET, POST, DELETE"
+	Headers     string // e.g. "Content-Type, Authorization"
+	MaxAge      int    // seconds; browsers cap it (Chromium 7200, Firefox 86400)
+	Credentials bool
+}
+
+func (p Policy) Handler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		// The answer depends on Origin, so caches must key on it.
+		h.Add("Vary", "Origin")
+		origin := r.Header.Get("Origin")
+		allowed := origin != "" &amp;&amp; p.Origins[origin] // exact match; "null" is never listed
+
+		if r.Method == http.MethodOptions &amp;&amp; r.Header.Get("Access-Control-Request-Method") != "" {
+			h.Add("Vary", "Access-Control-Request-Method")
+			h.Add("Vary", "Access-Control-Request-Headers")
+			if allowed {
+				h.Set("Access-Control-Allow-Origin", origin)
+				h.Set("Access-Control-Allow-Methods", p.Methods)
+				h.Set("Access-Control-Allow-Headers", p.Headers)
+				h.Set("Access-Control-Max-Age", strconv.Itoa(p.MaxAge))
+				if p.Credentials {
+					h.Set("Access-Control-Allow-Credentials", "true")
+				}
+			}
+			// A preflight never reaches the real handler.
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if allowed {
+			h.Set("Access-Control-Allow-Origin", origin)
+			if p.Credentials {
+				h.Set("Access-Control-Allow-Credentials", "true")
+			}
+		}
+		next.ServeHTTP(w, r) // runs for disallowed origins too: CORS only hides the response
+	})
+}</code></pre>
+<p>A preflight from the app and one from an attacker. Both get a 204 (a preflight is not an error), but only the listed origin gets permission headers, so the browser blocks the attacker's real request before it is sent:</p>
+<pre><code>func Example_preflight() {
+	h := policy.Handler(api)
+	send(h, "OPTIONS", "https://app.example.com",
+		"Access-Control-Request-Method", "DELETE",
+		"Access-Control-Request-Headers", "authorization")
+	send(h, "OPTIONS", "https://evil.example",
+		"Access-Control-Request-Method", "DELETE")
+	// Output:
+	// OPTIONS from https://app.example.com -&gt; 204, handler ran: false
+	//   Access-Control-Allow-Origin: https://app.example.com
+	//   Access-Control-Allow-Credentials: true
+	//   Access-Control-Allow-Methods: GET, POST, DELETE
+	//   Access-Control-Allow-Headers: Content-Type, Authorization
+	//   Access-Control-Max-Age: 7200
+	//   Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
+	// OPTIONS from https://evil.example -&gt; 204, handler ran: false
+	//   Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers
+}</code></pre>
+<p>Actual requests. Look at <code>handler ran: true</code> for the attacker and for <code>null</code>: the server did the work, and only the missing <code>Access-Control-Allow-Origin</code> stops a browser from showing the result to the page.</p>
+<pre><code>func Example_actualRequest() {
+	h := policy.Handler(api)
+	send(h, "GET", "https://app.example.com")
+	send(h, "GET", "https://evil.example")
+	send(h, "GET", "null")
+	// Output:
+	// GET from https://app.example.com -&gt; 200, handler ran: true
+	//   Access-Control-Allow-Origin: https://app.example.com
+	//   Access-Control-Allow-Credentials: true
+	//   Vary: Origin
+	// GET from https://evil.example -&gt; 200, handler ran: true
+	//   Vary: Origin
+	// GET from null -&gt; 200, handler ran: true
+	//   Vary: Origin
+}</code></pre>
+<p>Two vulnerable patterns that show up in real code, and the attacks on them:</p>
+<pre><code>// ReflectAny is the vulnerable pattern: echo whatever Origin arrives, with credentials.
+func ReflectAny(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if o := r.Header.Get("Origin"); o != "" {
+			w.Header().Set("Access-Control-Allow-Origin", o)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// SuffixAllowed is the vulnerable "allow our domain" check.
+func SuffixAllowed(origin string) bool {
+	return strings.HasSuffix(origin, "example.com")
+}</code></pre>
+<pre><code>func Example_reflectAnyOrigin() {
+	// Vulnerable: evil.example gets permission to read alice's data with her cookies.
+	send(ReflectAny(api), "GET", "https://evil.example")
+	// Fixed: same request, no grant, the browser hides the body from evil.example.
+	send(policy.Handler(api), "GET", "https://evil.example")
+	// Output:
+	// GET from https://evil.example -&gt; 200, handler ran: true
+	//   Access-Control-Allow-Origin: https://evil.example
+	//   Access-Control-Allow-Credentials: true
+	//   (no Vary header)
+	// GET from https://evil.example -&gt; 200, handler ran: true
+	//   Vary: Origin
+}
+
+func Example_suffixCheck() {
+	for _, o := range []string{
+		"https://app.example.com",
+		"https://evil-example.com",      // anyone can register this
+		"https://example.com.evil.test", // fools Contains, not HasSuffix
+	} {
+		fmt.Printf("%-30s suffix: %-5v exact: %v&#92;n", o, SuffixAllowed(o), policy.Origins[o])
+	}
+	// Output:
+	// https://app.example.com        suffix: true  exact: true
+	// https://evil-example.com       suffix: true  exact: false
+	// https://example.com.evil.test  suffix: false exact: false
+}</code></pre>
+<p>The reflecting middleware hands <code>evil.example</code> a credentialed grant (and forgets <code>Vary</code>); the allowlist gives nothing. The suffix check accepts <code>https://evil-example.com</code>, a domain anyone can register. All four <code>Example</code> tests pass with <code>go test</code> on Go 1.27.1; the outputs are pinned.</p>
+<p><strong>The same thing in a real browser.</strong> A small Go program serves an identical page on two ports (<code>:8711</code> is on the allowlist, <code>:8712</code> is not) and the API on <code>:8713</code>. The page runs:</p>
+<pre><code>fetch("http://127.0.0.1:8713/me", {method: "POST",
+  headers: {"Content-Type": new URLSearchParams(location.search).get("ct")},
+  body: "{}"})
+  .then(r =&gt; r.text()).then(t =&gt; out.textContent = "read: " + t)
+  .catch(e =&gt; out.textContent = "blocked: " + e);</code></pre>
+<pre><code># go run ./cmd/browserdemo: pages on :8711 (allowed) and :8712 (not allowed),
+# API on :8713 with the Policy above. Headless Chrome 158, laptop run, trimmed.
+$ chrome --headless=new --dump-dom 'http://127.0.0.1:8711/?ct=application/json'
+&lt;pre id="out"&gt;read: {"email":"alice@example.com"}
+
+$ chrome --headless=new --dump-dom 'http://127.0.0.1:8712/?ct=application/json'
+&lt;pre id="out"&gt;blocked: TypeError: Failed to fetch
+CONSOLE: "Access to fetch at 'http://127.0.0.1:8713/me' from origin 'http://127.0.0.1:8712'
+  has been blocked by CORS policy: Response to preflight request doesn't pass access
+  control check: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+
+$ chrome --headless=new --dump-dom 'http://127.0.0.1:8712/?ct=text/plain'
+&lt;pre id="out"&gt;blocked: TypeError: Failed to fetch
+CONSOLE: "Access to fetch at 'http://127.0.0.1:8713/me' from origin 'http://127.0.0.1:8712'
+  has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present
+  on the requested resource."
+
+# the API's own log for those three page loads
+api: OPTIONS /me Origin=http://127.0.0.1:8711
+api: POST /me Origin=http://127.0.0.1:8711
+api: OPTIONS /me Origin=http://127.0.0.1:8712
+api: POST /me Origin=http://127.0.0.1:8712</code></pre>
+<p>The JSON request from the unlisted origin was stopped at the preflight, so the API never saw the <code>POST</code>. The <code>text/plain</code> request is "simple": the browser sent it, the API handled it (last log line), and only the reading was blocked. If that endpoint changed data, the change happened. That is <a href="#csrf">CSRF</a>, and CORS does nothing about it.</p>
+<p><strong>Real-world scenario (hypothetical).</strong> An API serves 3 front-ends and allows them with "reflect the Origin if it ends with <code>example.com</code>", plus <code>Allow-Credentials: true</code>. A researcher registers <code>notexample.com</code> and shows that a page there can read <code>/api/me</code> for any logged-in visitor: name, email, API keys. Fix: an exact allowlist of 3 strings loaded from config, <code>Vary: Origin</code>, and moving API keys out of a cookie-authenticated endpoint. As a bonus, the app's <code>Max-Age</code> goes from 0 to 7200, which removes one preflight per API call: on a page that makes 20 JSON calls, that is 20 fewer round trips on every load after the first.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>Reflecting any <code>Origin</code> with credentials.</strong> It is the most common CORS bug, usually added to "make the error go away". It turns off the same-origin policy for your API, for every site on the internet. Use an exact allowlist.</li>
+  <li><strong>Loose matching.</strong> <code>HasSuffix(origin, "example.com")</code> matches <code>evil-example.com</code>; <code>Contains</code> matches <code>example.com.evil.test</code>; an unanchored regex with an unescaped dot matches <code>exampleXcom</code>. Compare whole strings, or parse the origin and compare scheme and host exactly.</li>
+  <li><strong>Allowing <code>null</code>.</strong> It looks like "no origin", but any page can produce it from a sandboxed iframe.</li>
+  <li><strong>Thinking CORS protects the server.</strong> CORS is enforced by browsers, for browsers. Requests still arrive from curl, scripts and other servers, and simple cross-origin requests still arrive from browsers. Authentication, authorization and <a href="#csrf">CSRF protection</a> are separate jobs.</li>
+  <li><strong>Missing <code>Vary: Origin</code>.</strong> Works in testing, fails randomly behind a <a href="#cdn">CDN</a> or <a href="#reverse-proxies">reverse proxy</a> cache once two front-ends share an API.</li>
+  <li><strong>CORS set in two places.</strong> The API gateway and the app both add <code>Access-Control-Allow-Origin</code>, the response ends up with two values, and browsers reject it. Pick one layer, usually the <a href="#api-gateways">API gateway</a> or the app, not both.</li>
+  <li><strong>Preflight hitting auth.</strong> Browsers send preflights without cookies or <code>Authorization</code>. If your auth middleware runs first and returns 401 to <code>OPTIONS</code>, every non-simple call fails. Put CORS before auth.</li>
+  <li><strong><code>Access-Control-Allow-Origin: *</code> on internal APIs.</strong> Fine for truly public, unauthenticated data. Not fine when the "auth" is network location (an intranet service): any page an employee opens can read it.</li>
+</ul>
+<div class="callout warn"><strong>CORS is not a security boundary for your server.</strong> It decides which pages may <em>read</em> your responses in a browser. It never stops a request from arriving, and for simple requests it does not stop the browser from sending one.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>An origin is scheme + host + port; the same-origin policy blocks reading cross-origin responses, and CORS headers relax that per origin.</li>
+  <li>Simple requests are sent immediately; others need an <code>OPTIONS</code> preflight that grants origin, method and headers first.</li>
+  <li>Use an exact allowlist, never reflect, never allow <code>null</code>; credentials need an exact origin plus <code>Allow-Credentials: true</code>; always send <code>Vary: Origin</code>.</li>
+  <li>CORS limits what pages can read, not what reaches your server; state-changing endpoints still need CSRF protection and real auth.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#csrf">CSRF</a> · <a href="#xss">XSS</a> · <a href="#api-gateways">API Gateways</a> · <a href="#cdn">CDN</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
+
