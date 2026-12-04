@@ -1392,3 +1392,365 @@ $ curl -s localhost:18474/proxies
 
 <p><strong>Related:</strong> <a href="#timeouts">Timeouts</a> · <a href="#circuit-breakers">Circuit Breakers</a> · <a href="#failover">Failover</a> · <a href="#slos">SLOs</a> · <a href="#production-incidents">Production Incidents</a> · <a href="#real-world-resilience-playbook">Real-World Resilience Playbook</a></p>
 `;
+CONTENT["real-world-dr-playbook"] = `
+<p class="tldr"><strong>TL;DR</strong>: A real DR setup is five practices stacked so that each failure has exactly one planned answer. Backups with point-in-time recovery cover bad data. In-region failover covers a dead database server. A warm standby region covers a dead region. Global routing moves users between regions. Chaos game days prove all of it works before you need it. Think of a hospital: daily records kept off-site (backups), a second surgeon in the room (failover), a second hospital across town with the lights on (warm standby), ambulance dispatch that knows which one is open (routing), and fire drills (game days). Each one is useless if the others are missing, and none of them counts until it has been drilled.</p>
+
+<h2>The problem it solves</h2>
+<p>The five pages before this one each cover one practice: <a href="#backups">Backups</a>, <a href="#failover">Failover</a>, <a href="#disaster-recovery">Disaster Recovery</a>, <a href="#multi-region-deployment">Multi-Region Deployment</a> and <a href="#chaos-engineering">Chaos Engineering</a>. Each is easy to do halfway. Teams get hurt at the seams:</p>
+<ul>
+  <li>Replication is perfect, so someone's <code>DELETE</code> without a <code>WHERE</code> reaches every replica in milliseconds. There is no point-in-time backup to go back to.</li>
+  <li>Failover works, but the old primary comes back after a reboot and accepts writes too. Now there are two primaries with different data.</li>
+  <li>The standby region exists, but its database password lives in a secrets store in the failed region, and CI can't deploy because CI also runs there.</li>
+  <li>The runbook says "flip DNS", but the person who knows how left last year, and the DNS change needs the console of the broken region.</li>
+  <li>Everyone agrees "we have DR". Nobody can say how much data would be lost, or how long it would take.</li>
+</ul>
+<p>This page puts all five together for one service: a hypothetical <strong>orders API</strong> on Postgres. It sets targets, maps each failure to its mechanism, walks through a regional outage, and runs a real failover drill on two local Postgres containers that measures RTO and RPO.</p>
+
+<h2>How it works: the architecture</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 480" role="img" aria-label="Users reach global routing, which sends all traffic to region A and none to region B. Region A has a load balancer, twelve app pods, a Postgres primary and an in-region standby. Region B has a load balancer, two app pods and an async cross-region replica. Backups go to a vault in a separate account. Game days test everything.">
+  <defs><marker id="arr-rwdr-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="310" y="14" width="160" height="40" rx="8"/>
+  <text x="390" y="39" text-anchor="middle" class="title">Users</text>
+  <path class="line" d="M390 54 V78" marker-end="url(#arr-rwdr-1)"/>
+  <rect class="box accent" x="230" y="80" width="320" height="50" rx="8"/>
+  <text x="390" y="101" text-anchor="middle" class="title">Global routing</text>
+  <text x="390" y="119" text-anchor="middle" class="small">DNS failover records + health checks, manual switch</text>
+  <path class="line" d="M260 130 V193" marker-end="url(#arr-rwdr-1)"/>
+  <text x="268" y="152" class="small">100%</text>
+  <path class="line dashed" d="M520 130 V193" marker-end="url(#arr-rwdr-1)"/>
+  <text x="528" y="152" class="small">0% until failover</text>
+  <rect class="box muted" x="20" y="162" width="360" height="236" rx="12"/>
+  <text x="34" y="182" class="title">Region A: active</text>
+  <rect class="box muted" x="400" y="162" width="360" height="236" rx="12"/>
+  <text x="414" y="182" class="title">Region B: warm standby</text>
+  <rect class="box" x="170" y="195" width="180" height="40" rx="8"/>
+  <text x="260" y="220" text-anchor="middle">Load balancer</text>
+  <rect class="box" x="430" y="195" width="180" height="40" rx="8"/>
+  <text x="520" y="220" text-anchor="middle">Load balancer</text>
+  <path class="line" d="M260 235 V253" marker-end="url(#arr-rwdr-1)"/>
+  <path class="line" d="M520 235 V253" marker-end="url(#arr-rwdr-1)"/>
+  <rect class="box ok" x="150" y="255" width="220" height="46" rx="8"/>
+  <text x="260" y="275" text-anchor="middle" class="title">orders API × 12 pods</text>
+  <text x="260" y="292" text-anchor="middle" class="small">spread over 3 zones</text>
+  <rect class="box" x="410" y="255" width="220" height="46" rx="8"/>
+  <text x="520" y="275" text-anchor="middle" class="title">orders API × 2 pods</text>
+  <text x="520" y="292" text-anchor="middle" class="small">scale to 12 on failover</text>
+  <path class="line" d="M290 301 V323" marker-end="url(#arr-rwdr-1)"/>
+  <path class="line dashed" d="M560 301 V323" marker-end="url(#arr-rwdr-1)"/>
+  <text x="568" y="316" class="small">reads only</text>
+  <rect class="box" x="36" y="325" width="150" height="56" rx="8"/>
+  <text x="111" y="348" text-anchor="middle" class="title">PG standby</text>
+  <text x="111" y="366" text-anchor="middle" class="small">zone 2, Patroni</text>
+  <rect class="box accent" x="214" y="325" width="150" height="56" rx="8"/>
+  <text x="289" y="348" text-anchor="middle" class="title">PG primary</text>
+  <text x="289" y="366" text-anchor="middle" class="small">zone 1, Patroni</text>
+  <path class="line" d="M214 353 H188" marker-end="url(#arr-rwdr-1)"/>
+  <rect class="box" x="450" y="325" width="220" height="56" rx="8"/>
+  <text x="560" y="348" text-anchor="middle" class="title">PG replica (async)</text>
+  <text x="560" y="366" text-anchor="middle" class="small">alert if lag &gt; 30 s</text>
+  <path class="line accent dashed" d="M364 353 H448" marker-end="url(#arr-rwdr-1)"/>
+  <text x="406" y="345" text-anchor="middle" class="small">WAL</text>
+  <path class="line" d="M289 381 V418" marker-end="url(#arr-rwdr-1)"/>
+  <rect class="box ok" x="20" y="420" width="480" height="50" rx="8"/>
+  <text x="260" y="441" text-anchor="middle" class="title">Backup vault: separate account, object lock</text>
+  <text x="260" y="459" text-anchor="middle" class="small">nightly base backup + continuous WAL archive, copied to region B</text>
+  <rect class="box bad" x="520" y="420" width="240" height="50" rx="8"/>
+  <text x="640" y="441" text-anchor="middle" class="title">Game days</text>
+  <text x="640" y="459" text-anchor="middle" class="small">kill primary, evacuate A, restore</text>
+</svg>
+<figcaption>One service, five layers of protection. In-region, Patroni fails the primary over to the zone-2 standby. Across regions, an async replica keeps region B a few seconds behind. Backups live in a different account, so neither a bad <code>DELETE</code> nor stolen production credentials can destroy them. Pod counts are illustrative.</figcaption>
+</figure>
+
+<h3>The layers, from most to least frequent</h3>
+<ol>
+  <li><strong>Inside a region: instance and zone failures.</strong> Kubernetes restarts pods and the load balancer drops unhealthy ones (<a href="#health-checks">Health Checks</a>). For the database, Patroni holds a leader lock in a consensus store (etcd, Consul, ZooKeeper or Kubernetes). A primary that can't renew the lock stops Postgres, and a watchdog resets the machine if Patroni itself hangs. That is fencing. Then a standby is promoted (<a href="#failover">Failover</a>, <a href="#leader-election">Leader Election</a>).</li>
+  <li><strong>Bad data: bugs, bad migrations, human error, ransomware.</strong> Replication copies mistakes, so only backups help here. A base backup plus the WAL archive lets you restore to the second before the mistake (<a href="#backups">Backups</a>). Backups go to another account with object lock, so the credentials that run production can't delete them.</li>
+  <li><strong>A whole region.</strong> Region B runs the full stack at small scale: app, load balancer, a replica that is seconds behind. Recovery is <em>fence A → promote B → scale B → move traffic</em> (<a href="#disaster-recovery">Disaster Recovery</a>).</li>
+  <li><strong>Routing.</strong> DNS failover records with health checks, or an anycast front door, decide which region users reach (<a href="#multi-region-deployment">Multi-Region Deployment</a>, <a href="#dns">DNS</a>). The AWS DR whitepaper advises using data-plane actions to fail over, such as health checks used as on/off switches, and not control-plane actions like editing records in a console, which may be impaired during the same event.</li>
+  <li><strong>Proof.</strong> Every mechanism above gets a scheduled game day with a hypothesis, an abort condition and a measured result (<a href="#chaos-engineering">Chaos Engineering</a>).</li>
+</ol>
+
+<h3>Set targets per tier, then pick the strategy</h3>
+<p>Not every service needs a hot second region. Write down RPO (how much data you may lose) and RTO (how long you may be down) per tier, with the business. Then choose the cheapest strategy that meets them. The four strategy names come from the AWS whitepaper <em>Disaster Recovery of Workloads on AWS</em>. The tiers, targets and services below are a hypothetical example.</p>
+<table>
+  <tr><th>Tier</th><th>Example service</th><th>RPO</th><th>RTO</th><th>Strategy</th><th>Relative cost</th></tr>
+  <tr><td>0: money moves</td><td>Checkout, payments</td><td>~0 to seconds</td><td>Minutes</td><td>In-region HA + multi-site active/active, or a hot standby sized for full load</td><td>Highest: a second full stack, plus conflict handling</td></tr>
+  <tr><td>1: core product</td><td><strong>orders API</strong> (this page)</td><td>&lt; 1 min</td><td>&lt; 1 h</td><td>In-region HA + <strong>warm standby</strong> region + PITR backups</td><td>High: a small always-on copy, cross-region data transfer</td></tr>
+  <tr><td>2: internal tools</td><td>Admin panel, support tooling</td><td>Minutes (WAL archive)</td><td>Hours</td><td><strong>Pilot light</strong>: data replicated, app not running until needed</td><td>Medium: database replica only</td></tr>
+  <tr><td>3: rebuildable</td><td>Analytics, search index</td><td>24 h</td><td>1–2 days</td><td><strong>Backup &amp; restore</strong> into a new region from IaC</td><td>Low: storage for copies</td></tr>
+</table>
+<p>All tiers keep point-in-time backups, even tier 0. Active/active protects against losing a region, not against a bad <code>UPDATE</code> that reaches every region.</p>
+
+<h3>Failure → mechanism → page</h3>
+<table>
+  <tr><th>Failure</th><th>What handles it</th><th>Typical recovery</th><th>Read</th></tr>
+  <tr><td>Pod or VM crashes</td><td>Restart, readiness probe, load balancer health check</td><td>Seconds, no data loss</td><td><a href="#liveness-readiness-probes">Probes</a>, <a href="#load-balancing">Load Balancing</a></td></tr>
+  <tr><td>DB primary or its zone dies</td><td>Patroni (or managed Multi-AZ): fence, promote, clients reconnect</td><td>Seconds to a minute; RPO = replica lag (0 if sync)</td><td><a href="#failover">Failover</a></td></tr>
+  <tr><td>Old primary comes back</td><td>Fencing: leader lock, watchdog, rejoin as a replica after <code>pg_rewind</code></td><td>Must be prevented, not recovered</td><td><a href="#network-partitions">Network Partitions</a></td></tr>
+  <tr><td>Bad deploy deletes or corrupts rows</td><td>Point-in-time restore to a side database, copy the good rows back</td><td>Hours; RPO near zero for the damaged rows</td><td><a href="#backups">Backups</a></td></tr>
+  <tr><td>Compromised account or ransomware</td><td>Immutable backups in a separate account</td><td>Hours to days</td><td><a href="#backups">Backups</a>, <a href="#iam">IAM</a></td></tr>
+  <tr><td>Whole region down</td><td>Warm standby: fence A, promote B, scale B, switch routing</td><td>Tens of minutes; RPO = cross-region lag</td><td><a href="#disaster-recovery">Disaster Recovery</a></td></tr>
+  <tr><td>Cross-region replication falls behind</td><td>Lag alert before it exceeds the RPO</td><td>Fix the link; your RPO is broken until then</td><td><a href="#alerts">Alerts</a></td></tr>
+  <tr><td>Slow or flaky dependency</td><td>Timeouts, circuit breakers, proven in chaos experiments</td><td>Degraded, not down</td><td><a href="#chaos-engineering">Chaos Engineering</a>, <a href="#circuit-breakers">Circuit Breakers</a></td></tr>
+</table>
+
+<h3>A regional outage, minute by minute</h3>
+<p>A <strong>hypothetical</strong> walkthrough for the orders API: target RPO &lt; 1 min, RTO &lt; 1 h. It shows where the time actually goes.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Timeline of a hypothetical regional evacuation over 35 minutes. Detection takes 2 minutes, the decision 18 minutes, execution 13 minutes. Nine numbered events are listed below the axis.">
+  <rect class="box accent" x="60" y="32" width="23" height="28" rx="4"/>
+  <text x="60" y="24" class="small">detect 2 min</text>
+  <rect class="box bad" x="83" y="32" width="204" height="28" rx="4"/>
+  <text x="185" y="51" text-anchor="middle">decide: 18 min</text>
+  <rect class="box ok" x="287" y="32" width="147" height="28" rx="4"/>
+  <text x="360" y="51" text-anchor="middle">execute: 13 min</text>
+  <rect class="box muted" x="434" y="32" width="306" height="28" rx="4"/>
+  <text x="587" y="51" text-anchor="middle" class="small">serving from B; failback is a separate, planned event</text>
+  <path class="line" d="M60 130 H740"/>
+  <path class="line" d="M60 125 V135 M173 125 V135 M287 125 V135 M400 125 V135 M513 125 V135 M627 125 V135 M740 125 V135"/>
+  <text x="60" y="150" text-anchor="middle" class="small">0</text>
+  <text x="173" y="150" text-anchor="middle" class="small">10 min</text>
+  <text x="287" y="150" text-anchor="middle" class="small">20</text>
+  <text x="400" y="150" text-anchor="middle" class="small">30</text>
+  <text x="513" y="150" text-anchor="middle" class="small">40</text>
+  <text x="627" y="150" text-anchor="middle" class="small">50</text>
+  <text x="746" y="150" text-anchor="end" class="small">60 = RTO target</text>
+  <path class="line" d="M60 108 V130 M83 86 V130 M128 108 V130 M287 108 V130 M298 86 V130 M321 108 V130 M343 86 V130 M377 108 V130 M434 86 V130"/>
+  <circle class="box accent" cx="60" cy="99" r="9"/><text x="60" y="103" text-anchor="middle" class="small">1</text>
+  <circle class="box accent" cx="83" cy="77" r="9"/><text x="83" y="81" text-anchor="middle" class="small">2</text>
+  <circle class="box accent" cx="128" cy="99" r="9"/><text x="128" y="103" text-anchor="middle" class="small">3</text>
+  <circle class="box bad" cx="287" cy="99" r="9"/><text x="287" y="103" text-anchor="middle" class="small">4</text>
+  <circle class="box ok" cx="298" cy="77" r="9"/><text x="298" y="81" text-anchor="middle" class="small">5</text>
+  <circle class="box ok" cx="321" cy="99" r="9"/><text x="321" y="103" text-anchor="middle" class="small">6</text>
+  <circle class="box ok" cx="343" cy="77" r="9"/><text x="343" y="81" text-anchor="middle" class="small">7</text>
+  <circle class="box ok" cx="377" cy="99" r="9"/><text x="377" y="103" text-anchor="middle" class="small">8</text>
+  <circle class="box ok" cx="434" cy="77" r="9"/><text x="434" y="81" text-anchor="middle" class="small">9</text>
+  <text x="40" y="184">1 · 0:00  Region A error rate climbs</text>
+  <text x="40" y="206">2 · 0:02  SLO burn-rate alert pages on-call</text>
+  <text x="40" y="228">3 · 0:06  Incident declared, cause unknown</text>
+  <text x="40" y="250">4 · 0:20  Pre-agreed rule met → evacuate A</text>
+  <text x="40" y="272">5 · 0:21  Fence A: routing off, DB writes off</text>
+  <text x="410" y="184">6 · 0:23  Promote B replica (lag was 4 s)</text>
+  <text x="410" y="206">7 · 0:25  Scale B app from 2 to 12 pods</text>
+  <text x="410" y="228">8 · 0:28  Routing → B (DNS TTL 60 s)</text>
+  <text x="410" y="250">9 · 0:33  Error rate normal: RTO 33 min</text>
+  <text x="410" y="272" class="small">RPO: 4 s of orders missing in B</text>
+  <text x="390" y="310" text-anchor="middle" class="small">The rule in step 4: "region-wide errors, no recovery within 15 minutes → evacuate" was agreed in advance, so nobody debates it at 3 a.m.</text>
+</svg>
+<figcaption>Hypothetical numbers. The machines took 13 minutes; the humans took 18 to decide. Pre-agreed decision rules, a one-command runbook and a pre-scaled standby shrink RTO more than faster hardware. The 4 s of orders that never reached B are reconciled from region A's disks once it is back, which is a manual, audited job.</figcaption>
+</figure>
+<p>Two details decide whether this goes well. First, <strong>fence before you promote</strong> (step 5 before 6). If region A comes back half-alive and still takes writes, you have split brain across regions. Second, <strong>failback</strong> is its own project: rebuild A as a replica of B, wait for it to catch up, then move back in a quiet window, or simply stay in B. Never just "switch back" to the old primary.</p>
+
+<h3>The game-day calendar</h3>
+<ul>
+  <li><strong>Weekly, automated:</strong> restore last night's backup plus WAL into a scratch database; compare row counts and checksums; alert on failure (<a href="#backups">Backups</a>).</li>
+  <li><strong>Monthly, staging then production:</strong> kill the database primary under load; measure RTO and lost writes (the drill below).</li>
+  <li><strong>Quarterly:</strong> evacuate region A for real, at low traffic, using only the runbook. Time each step, and write down every step that needed someone's memory.</li>
+  <li><strong>After every architecture change:</strong> re-run the drill the change could break. Each game day ends with fixes, owners and an updated runbook (<a href="#postmortems">Postmortems</a>).</li>
+</ul>
+
+<h2>Example</h2>
+<p>The monthly drill, run for real on a laptop. Two <code>postgres:17-alpine</code> containers: <code>pg1</code> is the primary, and <code>pg2</code> is an async streaming replica cloned with <code>pg_basebackup</code>. A Go load generator writes orders. A small Go controller detects the dead primary, fences it, and promotes the replica with <code>pg_promote()</code>. Then the drill reports RTO and RPO as the app saw them. All code is in one module, using <code>pgx/v5</code>, and passes <code>go vet</code>.</p>
+
+<h3>1. The cluster</h3>
+<p>The drill builds its own cluster through the Docker CLI. Every container and the network carry a label, so cleanup is exact:</p>
+<pre><code>// setup builds primary pg1 and a streaming replica pg2 cloned with pg_basebackup.
+func setup(ctx context.Context) {
+	cleanup()
+	docker("network", "create", "--label", label, net)
+	docker("run", "-d", "--name", pg1, "--label", label, "--network", net,
+		"-p", "127.0.0.1:56432:5432", "-e", "POSTGRES_PASSWORD=example-db-password",
+		image, "-c", "cluster_name=pg1")
+	waitReady(ctx, primaryDSN)
+	docker("exec", pg1, "sh", "-c",
+		&#96;echo "host replication all all scram-sha-256" &gt;&gt; "$PGDATA/pg_hba.conf"&#96;)
+	sql(ctx, primaryDSN, "SELECT pg_reload_conf()")
+	sql(ctx, primaryDSN, "CREATE TABLE orders (id bigint PRIMARY KEY, created_at timestamptz DEFAULT now())")
+	docker("run", "-d", "--name", pg2, "--label", label, "--network", net,
+		"-p", "127.0.0.1:56433:5432", "-e", "PGPASSWORD=example-db-password",
+		"--user", "postgres", "--entrypoint", "sh", image, "-c",
+		"pg_basebackup -h "+pg1+" -U postgres -D $PGDATA -R -X stream &amp;&amp; "+
+			"chmod 700 $PGDATA &amp;&amp; exec postgres -c cluster_name=pg2")
+	waitReady(ctx, replicaDSN)
+}</code></pre>
+
+<h3>2. The app: multi-host DSN and idempotent retries</h3>
+<p>The app needs no failover code. Its connection string lists both nodes, and <code>target_session_attrs=read-write</code> tells pgx to skip any node that is in recovery (a standby). A write that fails is retried with the same id, so a commit that reached the dying primary just before the crash can't be inserted twice (<a href="#idempotency">Idempotency</a>, <a href="#retries">Retries</a>):</p>
+<pre><code>// The app lists both nodes; pgx tries them in order and keeps the first
+// one that accepts writes. No DNS change, no config push.
+const appDSN = "postgres://postgres:example-db-password@127.0.0.1:56432,127.0.0.1:56433/postgres" +
+	"?target_session_attrs=read-write&amp;connect_timeout=1&amp;pool_max_conns=4"
+
+// recorder is what the app saw: which order ids the database acknowledged,
+// and when writes failed.
+type recorder struct {
+	mu        sync.Mutex
+	ackedAt   []time.Time // ackedAt[i] = when order id i+1 was acknowledged
+	failures  int
+	firstFail time.Time
+	recovered time.Time // first successful write after the first failure
+}
+
+// writeOrders is the load generator: one order every 10 ms, ids 1, 2, 3, …
+// A failed insert is retried with the SAME id; ON CONFLICT makes that safe
+// even if the dead primary committed it before the connection broke.
+func writeOrders(ctx context.Context, pool *pgxpool.Pool, rec *recorder) {
+	for id := int64(1); ctx.Err() == nil; {
+		c, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, err := pool.Exec(c, &#96;INSERT INTO orders (id) VALUES ($1) ON CONFLICT (id) DO NOTHING&#96;, id)
+		cancel()
+		now := time.Now()
+		rec.mu.Lock()
+		if err != nil {
+			rec.failures++
+			if rec.firstFail.IsZero() {
+				rec.firstFail = now
+			}
+		} else {
+			rec.ackedAt = append(rec.ackedAt, now)
+			if !rec.firstFail.IsZero() &amp;&amp; rec.recovered.IsZero() {
+				rec.recovered = now
+			}
+			id++
+		}
+		rec.mu.Unlock()
+		if err != nil {
+			time.Sleep(100 * time.Millisecond) // back off a little, then retry
+			continue
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}</code></pre>
+
+<h3>3. The controller: detect, decide, fence, promote</h3>
+<p>Three failed probes in a row count as "dead". One missed probe does not, which avoids failing over on a blip. <code>pg_promote()</code> waits up to <code>wait_seconds</code> for the promotion to finish and returns true on success:</p>
+<pre><code>const (
+	primaryDSN = "postgres://postgres:example-db-password@127.0.0.1:56432/postgres?connect_timeout=1"
+	replicaDSN = "postgres://postgres:example-db-password@127.0.0.1:56433/postgres?connect_timeout=1"
+
+	probeEvery    = 500 * time.Millisecond
+	probeTimeout  = 300 * time.Millisecond
+	failThreshold = 3 // one lost probe is noise; three in a row is an outage
+)
+
+// failover is a toy failover controller: detect, decide, fence, promote.
+// Redirection needs no step here: the app's multi-host DSN finds the new
+// primary on its own once it accepts writes.
+func failover(ctx context.Context, fence func() error) (detected, promoted time.Time, err error) {
+	fails := 0
+	for fails &lt; failThreshold {
+		time.Sleep(probeEvery)
+		if probe(ctx, primaryDSN) != nil {
+			fails++
+		} else {
+			fails = 0
+		}
+	}
+	detected = time.Now()
+
+	// Fence before promoting: the old primary must never accept writes again.
+	if fence != nil {
+		if err = fence(); err != nil {
+			return detected, promoted, err
+		}
+	}
+
+	conn, err := pgx.Connect(ctx, replicaDSN)
+	if err != nil {
+		return detected, promoted, err
+	}
+	defer conn.Close(ctx)
+	promoted = time.Now()
+	var ok bool
+	err = conn.QueryRow(ctx, "SELECT pg_promote(wait =&gt; true, wait_seconds =&gt; 10)").Scan(&amp;ok)
+	return detected, promoted, err
+}</code></pre>
+
+<h3>4. Measuring RPO: what the app was promised vs what survived</h3>
+<p>Every order id the database acknowledged is recorded. After failover, any acknowledged id missing on the new primary is a lost write:</p>
+<pre><code>// report compares what the app was told (acked ids) with what survived on pg2.
+func report(ctx context.Context, r result) {
+	rec := r.rec
+	fmt.Printf("t=+%.1fs  app: first write succeeds on the new primary&#92;n", since(r.kill, rec.recovered))
+	conn, err := pgx.Connect(ctx, replicaDSN)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, &#96;SELECT g FROM generate_series(1, $1::bigint) g
+		EXCEPT SELECT id FROM orders ORDER BY 1&#96;, len(rec.ackedAt))
+	if err != nil {
+		log.Fatal(err)
+	}
+	lost, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		log.Fatal(err)
+	}
+	rpo := 0.0
+	if len(lost) &gt; 0 {
+		rpo = since(rec.ackedAt[lost[0]-1], r.kill)
+	}
+	fmt.Printf("RTO %.1fs (detect %.1fs, fence+promote+reconnect %.1fs) | failed writes %d, retried&#92;n",
+		since(r.kill, rec.recovered), since(r.kill, r.detected), since(r.detected, rec.recovered),
+		rec.failures)
+	fmt.Printf("RPO %d of %d acknowledged orders lost (%.1fs of writes)&#92;n", len(lost), len(rec.ackedAt), rpo)
+}</code></pre>
+
+<h3>5. The run</h3>
+<p>Drill 1 kills the primary while the replica is healthy, without fencing, and then restarts the old primary. Drill 2 first breaks replication for 2 seconds (as if the link between regions dropped), then kills the primary, fencing it before the promotion. Output from one laptop run; timings vary by a few hundred milliseconds between runs:</p>
+<pre><code>$ go run .
+
+== Drill 1: healthy replica, no fencing ==
+t=+0.0s  pg1 killed
+t=+1.6s  controller: 3 failed probes, pg1 declared dead
+t=+1.6s  controller: SELECT pg_promote() on pg2
+t=+1.7s  app: first write succeeds on the new primary
+RTO 1.7s (detect 1.6s, fence+promote+reconnect 0.0s) | failed writes 15, retried
+RPO 0 of 346 acknowledged orders lost (0.0s of writes)
+pg1 restarted: new app instance connected to pg1 (in recovery: false), insert OK
+  127.0.0.1:56432: accepts writes=true, orders=264, has order 1000000=true
+  127.0.0.1:56433: accepts writes=true, orders=346, has order 1000000=false
+
+== Drill 2: replica fell behind, fence then promote ==
+replication to pg2 cut; primary keeps acknowledging writes
+t=+0.0s  pg1 killed
+t=+1.7s  controller: 3 failed probes, pg1 declared dead
+t=+1.7s  controller: pg1 fenced (container removed)
+t=+1.7s  controller: SELECT pg_promote() on pg2
+t=+1.8s  app: first write succeeds on the new primary
+RTO 1.8s (detect 1.7s, fence+promote+reconnect 0.2s) | failed writes 16, retried
+RPO 174 of 526 acknowledged orders lost (2.0s of writes)</code></pre>
+<p>What it shows:</p>
+<ul>
+  <li><strong>RTO 1.7 s is a lab number.</strong> It is almost all detection (3 probes × 500 ms). Promotion and reconnection took about 0.1 s. In production, probes run every few seconds and need several failures, Patroni waits for its leader lock to expire, and DNS or proxy changes add more. The total is usually far above 2 s, so measure your own.</li>
+  <li><strong>RPO 0 needs a replica that is keeping up.</strong> In drill 1 the async replica had every acknowledged order. In drill 2 the primary kept saying "committed" for 2 seconds while nothing reached the replica: <strong>174 acknowledged orders were lost</strong> after a clean, fast failover. Async RPO equals replica lag at the moment of failure, so alert on lag well before it reaches your RPO, or use synchronous replication for that tier.</li>
+  <li><strong>No fencing means split brain.</strong> After drill 1, <code>pg1</code> restarted as a primary (it had never been told otherwise). A freshly started app instance tried the hosts in order, found <code>pg1</code> writable, and wrote order 1000000 there. Both nodes now accept writes and their data has diverged: 264 vs 346 orders, and neither has the other's new rows. In drill 2, the controller removed <code>pg1</code> first, so this could not happen. In a real cluster, fencing means a leader lock with a watchdog (Patroni), or STONITH (power off the old node). The old primary rejoins only as a replica, after <code>pg_rewind</code> or a fresh clone.</li>
+  <li><strong>Failed writes were retried, not lost.</strong> About 15 inserts failed during each failover. All were retried with the same id, so none was duplicated and none silently dropped. Without the idempotent retry, those 15 would have become errors for users.</li>
+</ul>
+<p>A <strong>hypothetical</strong> scale-up: at 300 orders per second, the 2-second gap from drill 2 would be about 600 lost orders, each one a customer who was told "order placed". That is the case for a lag alert at a few seconds, not minutes.</p>
+
+<div class="callout warn"><strong>Replication is not a backup.</strong> Every mechanism in the drill copies the primary's state as fast as it can, including a bad <code>DELETE</code> or a dropped table. Only point-in-time backups, stored where production credentials can't delete them, take you back to before the mistake.</div>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>DR that shares a single point of failure.</strong> The standby region is useless if login, secrets, encryption keys, the container registry, CI/CD or the DNS change all depend on the failed region. List every dependency of the recovery steps themselves, and run a game day with region A cut off to find the ones you missed.</li>
+  <li><strong>Untested restores.</strong> A backup job that reports success proves only that a file was written. Restore it on a schedule, verify the data, and time it. That time is your real RTO for bad-data incidents (<a href="#backups">Backups</a>).</li>
+  <li><strong>Unfenced old primaries.</strong> As drill 1 shows, a restarted primary happily accepts writes, and clients with a host list will find it. Fence first, promote second, and only bring the old node back as a replica.</li>
+  <li><strong>Async lag nobody watches.</strong> Replication can quietly fall minutes behind, and your RPO falls with it. Alert on lag against the RPO, and treat a broken link as an incident.</li>
+  <li><strong>Stale runbooks.</strong> Runbooks rot with every infrastructure change. Run them on game days, fix them in the same week, and automate each step until "failover" is one reviewed command with a human pressing the button.</li>
+  <li><strong>Failback forgotten.</strong> After an evacuation you run in one region with no standby. Plan the rebuild of the old region as a replica, the catch-up and the move back (or the decision to stay). Until then, the next failure has no answer.</li>
+  <li><strong>Automatic regional failover on a flaky signal.</strong> Failover always costs some data and some downtime, so a false alarm hurts. The AWS whitepaper notes that manual initiation is often used, with every step automated. Keep automatic failover in-region, where it is cheap and well tested.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Map every failure to one mechanism: failover for dead servers, PITR backups for bad data, a standby region for a dead region, routing to move users, and game days to prove it.</li>
+  <li>Set RPO and RTO per tier with the business, then pick the cheapest strategy that meets them: backup &amp; restore, pilot light, warm standby or active/active.</li>
+  <li>Async RPO is the replica lag at the moment of failure, and fencing is not optional. The drill lost 174 acknowledged writes to a lag of 2 seconds, and produced split brain without fencing.</li>
+  <li>Measure RTO and RPO in drills. Decision time and missing dependencies usually dominate, not the database.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#backups">Backups</a> · <a href="#failover">Failover</a> · <a href="#disaster-recovery">Disaster Recovery</a> · <a href="#multi-region-deployment">Multi-Region Deployment</a> · <a href="#chaos-engineering">Chaos Engineering</a> · <a href="#real-world-resilience-playbook">Real-World Resilience Playbook</a></p>
+`;
+
