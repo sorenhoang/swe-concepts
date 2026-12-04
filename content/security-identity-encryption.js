@@ -327,3 +327,341 @@ WRN leaks found: 1                    # exit 1: fails the CI job</code></pre>
 <p><strong>Related:</strong> <a href="#iam">IAM</a> · <a href="#encryption-at-rest">Encryption at Rest</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#ci-cd">CI/CD</a> · <a href="#logging">Logging</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
 `;
 
+CONTENT["iam"] = `
+<p class="tldr"><strong>TL;DR</strong>: Identity and Access Management answers two questions on every request: <strong>who are you</strong> (authentication) and <strong>may you do this action on this resource</strong> (authorization). Principals (users, groups, roles, service accounts) get permissions through policies; the default answer is <em>no</em>, an explicit <em>deny</em> always wins, and good systems hand out short-lived credentials by role instead of permanent keys. Think of an office badge: it says who you are, and the door reader decides which rooms it opens, today.</p>
+
+<h2>The problem it solves</h2>
+<p>A cloud account or cluster holds everything: databases, buckets, keys, the ability to delete it all. Without IAM, any credential is a master key. With sloppy IAM it still is: an <code>AdministratorAccess</code> key in a CI variable, a service account bound to <code>cluster-admin</code>, a shared <code>ops</code> login. One leaked credential or one buggy service then becomes a full compromise. IAM lets you say exactly which workload may do which action on which resource, and prove it later from the logs.</p>
+
+<h2>How it works</h2>
+<p><strong>Authentication vs authorization.</strong> Authentication proves identity: a password plus MFA, a signed token, a client certificate, a cloud instance identity. Authorization decides what that identity may do. They fail differently: HTTP <code>401</code> means "I don't know who you are", <code>403</code> means "I know, and the answer is no".</p>
+<p><strong>Principals</strong> are the "who". <em>Users</em> are humans (best federated from your company identity provider with SSO, not created one by one). <em>Groups</em> collect users so you grant once. <em>Roles</em> are identities with no permanent password or key: someone or something <em>assumes</em> the role and gets temporary credentials. <em>Service accounts / workload identities</em> are for programs: a Kubernetes ServiceAccount, a GCP service account, a SPIFFE ID.</p>
+<p><strong>Policies</strong> are the "may". An <em>identity-based</em> policy is attached to a principal ("this role may read bucket X"). A <em>resource-based</em> policy is attached to the resource ("this bucket may be read by role Y"); S3 bucket policies, KMS key policies and a role's own trust policy are examples. On AWS each statement has an <code>Effect</code>, <code>Action</code>, <code>Resource</code> and optional <code>Condition</code> element; actions and resources accept wildcards.</p>
+<p><strong>Evaluation.</strong> AWS documents the order: every request starts as an <em>implicit deny</em>. The engine first looks for an explicit <code>Deny</code> in every policy that applies; one match ends it. Then organization guardrails (resource control policies, service control policies) must allow, then an identity-based or resource-based policy must allow, and then any permissions boundary and session policy must also allow. Guardrails and boundaries never grant anything; they only cap what other policies grant.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 414" role="img" aria-label="AWS policy evaluation flow: explicit deny anywhere gives deny; then SCPs and RCPs must allow; then identity or resource policy must allow; then permissions boundary and session policy must allow; otherwise implicit deny. Only a request passing every step is allowed.">
+  <defs><marker id="arr-iam-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="170" y="14" width="300" height="36" rx="8"/>
+  <text x="320" y="37" text-anchor="middle">request: principal, action, resource, context</text>
+  <path class="line" d="M320 50 V66" marker-end="url(#arr-iam-1)"/>
+  <rect class="box accent" x="170" y="68" width="300" height="44" rx="8"/>
+  <text x="320" y="88" text-anchor="middle">explicit Deny in ANY applicable policy?</text>
+  <text x="320" y="104" text-anchor="middle" class="small">SCP, RCP, resource, identity, boundary, session</text>
+  <rect class="box accent" x="170" y="132" width="300" height="44" rx="8"/>
+  <text x="320" y="152" text-anchor="middle">org SCPs and RCPs allow it?</text>
+  <text x="320" y="168" text-anchor="middle" class="small">guardrails for the whole account</text>
+  <rect class="box accent" x="170" y="196" width="300" height="44" rx="8"/>
+  <text x="320" y="216" text-anchor="middle">identity OR resource policy allows it?</text>
+  <text x="320" y="232" text-anchor="middle" class="small">same account: either one can grant</text>
+  <rect class="box accent" x="170" y="260" width="300" height="44" rx="8"/>
+  <text x="320" y="280" text-anchor="middle">permissions boundary allows it?</text>
+  <text x="320" y="296" text-anchor="middle" class="small">if the role has one</text>
+  <rect class="box accent" x="170" y="324" width="300" height="44" rx="8"/>
+  <text x="320" y="344" text-anchor="middle">session policy allows it?</text>
+  <text x="320" y="360" text-anchor="middle" class="small">if one was passed at AssumeRole</text>
+  <path class="line" d="M320 112 V130 M320 176 V194 M320 240 V258 M320 304 V322" marker-end="url(#arr-iam-1)"/>
+  <text x="332" y="125" class="small">no</text><text x="332" y="189" class="small">yes</text><text x="332" y="253" class="small">yes</text><text x="332" y="317" class="small">yes</text>
+  <path class="line" d="M320 368 V397 H588" marker-end="url(#arr-iam-1)"/>
+  <text x="332" y="386" class="small">yes</text>
+  <rect class="box ok" x="590" y="380" width="170" height="30" rx="8"/>
+  <text x="675" y="400" text-anchor="middle" class="title">ALLOW</text>
+  <rect class="box bad" x="590" y="68" width="170" height="44" rx="8"/>
+  <text x="675" y="88" text-anchor="middle" class="title">DENY</text>
+  <text x="675" y="104" text-anchor="middle" class="small">explicit: nothing overrides</text>
+  <rect class="box bad" x="590" y="164" width="170" height="172" rx="8"/>
+  <text x="675" y="240" text-anchor="middle" class="title">DENY</text>
+  <text x="675" y="258" text-anchor="middle" class="small">implicit: nothing</text>
+  <text x="675" y="272" text-anchor="middle" class="small">said yes at this step</text>
+  <path class="line bad" d="M470 90 H588" marker-end="url(#arr-iam-1)"/><text x="530" y="82" text-anchor="middle" class="small">yes</text>
+  <path class="line bad" d="M470 154 H530 V180 H588" marker-end="url(#arr-iam-1)"/>
+  <path class="line bad" d="M470 218 H588" marker-end="url(#arr-iam-1)"/>
+  <path class="line bad" d="M470 282 H588" marker-end="url(#arr-iam-1)"/>
+  <path class="line bad" d="M470 346 H530 V320 H588" marker-end="url(#arr-iam-1)"/>
+  <text x="500" y="146" text-anchor="middle" class="small">no</text>
+  <text x="530" y="210" text-anchor="middle" class="small">no</text>
+  <text x="530" y="274" text-anchor="middle" class="small">no</text>
+  <text x="500" y="362" text-anchor="middle" class="small">no</text>
+</svg>
+<figcaption>Simplified from AWS's single-account evaluation logic. One documented exception: in the same account, a resource policy that names an IAM user or a role session directly is not limited by a boundary or session policy.</figcaption>
+</figure>
+
+<p><strong>Short-lived credentials by role.</strong> A long-lived access key works until someone deletes it, from anywhere. A role hands out credentials that expire (on AWS, STS <code>AssumeRole</code> sessions last from 15 minutes up to the role's maximum). <strong>Workload identity federation</strong> removes the last static secret: the platform signs an OIDC token describing the workload ("repo X, branch main" or "pod in namespace Y with service account Z"), and the cloud trades it for role credentials if the role's trust policy accepts that exact token. GitHub Actions OIDC, EKS IRSA and EKS Pod Identity, and GKE Workload Identity Federation all work this way.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Sequence: a GitHub Actions job requests an OIDC token from GitHub, sends it to AWS STS AssumeRoleWithWebIdentity, STS checks the signature and the trust policy conditions on aud and sub, returns credentials valid for about an hour, and the job calls AWS APIs with them.">
+  <defs><marker id="arr-iam-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="14" width="170" height="44" rx="8"/><text x="105" y="34" text-anchor="middle" class="title">CI job</text><text x="105" y="50" text-anchor="middle" class="small">id-token: write</text>
+  <rect class="box" x="220" y="14" width="170" height="44" rx="8"/><text x="305" y="34" text-anchor="middle" class="title">GitHub OIDC</text><text x="305" y="50" text-anchor="middle" class="small">token.actions…</text>
+  <rect class="box accent" x="420" y="14" width="170" height="44" rx="8"/><text x="505" y="34" text-anchor="middle" class="title">AWS STS</text><text x="505" y="50" text-anchor="middle" class="small">+ role trust policy</text>
+  <rect class="box" x="620" y="14" width="140" height="44" rx="8"/><text x="690" y="34" text-anchor="middle" class="title">AWS API</text><text x="690" y="50" text-anchor="middle" class="small">S3, ECS, …</text>
+  <path d="M105 58 V290 M305 58 V290 M505 58 V290 M690 58 V290" style="stroke: var(--line)" class="line dashed"/>
+  <path class="line" d="M105 86 H303" marker-end="url(#arr-iam-2)"/><text x="205" y="80" text-anchor="middle" class="small">1. request token (aud=sts…)</text>
+  <path class="line" d="M305 116 H107" marker-end="url(#arr-iam-2)"/><text x="205" y="110" text-anchor="middle" class="small">2. signed JWT, sub=repo:…:main</text>
+  <path class="line" d="M105 150 H503" marker-end="url(#arr-iam-2)"/><text x="305" y="144" text-anchor="middle" class="small">3. AssumeRoleWithWebIdentity(role ARN, JWT)</text>
+  <rect class="box ok" x="430" y="164" width="150" height="54" rx="6"/>
+  <text x="505" y="182" text-anchor="middle" class="small">4. verify signature,</text>
+  <text x="505" y="196" text-anchor="middle" class="small">check aud and sub</text>
+  <text x="505" y="210" text-anchor="middle" class="small">against the trust policy</text>
+  <path class="line" d="M505 236 H107" marker-end="url(#arr-iam-2)"/><text x="305" y="230" text-anchor="middle" class="small">5. temporary key + session token, expires in ~1 h</text>
+  <path class="line ok" d="M105 270 H688" marker-end="url(#arr-iam-2)"/><text x="400" y="264" text-anchor="middle" class="small">6. call APIs with only the role's permissions</text>
+</svg>
+<figcaption>No AWS key is stored in GitHub. A fork, another repo or another branch gets a different <code>sub</code> and is refused at step 4.</figcaption>
+</figure>
+
+<p><strong>Kubernetes RBAC</strong> uses the same ideas with its own nouns. A <code>Role</code> (one namespace) or <code>ClusterRole</code> (cluster-wide) lists rules: API groups, resources, optional resource names, verbs. A <code>RoleBinding</code> or <code>ClusterRoleBinding</code> grants that role to subjects: users, groups or ServiceAccounts. RBAC is allow-only and additive: there are no deny rules, so the only way to remove access is to remove a binding. Built-in protection against escalation: you can't create or edit a role that grants more than you have, unless you hold the <code>escalate</code> or <code>bind</code> verbs.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 170" role="img" aria-label="Kubernetes RBAC: the ServiceAccount orders-api is the subject of RoleBinding orders-api-config-reader, which refers to Role config-reader, whose rules allow get, list, watch on configmaps and get on the secret orders-db in namespace orders.">
+  <defs><marker id="arr-iam-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box muted" x="10" y="10" width="760" height="150" rx="10"/>
+  <text x="24" y="30" class="small">namespace: orders</text>
+  <rect class="box" x="30" y="50" width="180" height="70" rx="8"/>
+  <text x="120" y="76" text-anchor="middle" class="title">ServiceAccount</text>
+  <text x="120" y="96" text-anchor="middle" class="small">orders-api (the subject)</text>
+  <rect class="box accent" x="270" y="50" width="200" height="70" rx="8"/>
+  <text x="370" y="76" text-anchor="middle" class="title">RoleBinding</text>
+  <text x="370" y="96" text-anchor="middle" class="small">orders-api-config-reader</text>
+  <rect class="box ok" x="530" y="40" width="220" height="100" rx="8"/>
+  <text x="640" y="64" text-anchor="middle" class="title">Role config-reader</text>
+  <text x="640" y="86" text-anchor="middle" class="small">configmaps: get, list, watch</text>
+  <text x="640" y="104" text-anchor="middle" class="small">secrets [orders-db]: get</text>
+  <text x="640" y="124" text-anchor="middle" class="small">everything else: no</text>
+  <path class="line" d="M268 85 H212" marker-end="url(#arr-iam-3)"/><text x="240" y="77" text-anchor="middle" class="small">subjects</text>
+  <path class="line" d="M470 85 H528" marker-end="url(#arr-iam-3)"/><text x="499" y="77" text-anchor="middle" class="small">roleRef</text>
+</svg>
+<figcaption>The binding joins who (subject) to what (role). The same Role can be bound to many subjects.</figcaption>
+</figure>
+
+<h3>RBAC vs ABAC vs ReBAC</h3>
+<table>
+  <tr><th>Model</th><th>Decision based on</th><th>Example rule</th><th>Strengths</th><th>Weak spots</th><th>Where you see it</th></tr>
+  <tr><td><strong>RBAC</strong> (role-based)</td><td>Roles assigned to the principal</td><td>"<code>billing-admin</code> may <code>refund</code>"</td><td>Easy to read and audit</td><td>Role explosion when rules depend on data (per-tenant, per-region roles)</td><td>Kubernetes RBAC, most admin panels</td></tr>
+  <tr><td><strong>ABAC</strong> (attribute-based)</td><td>Attributes of principal, resource and request (tags, department, time, IP)</td><td>"may read if <code>principal.team == resource.tag.team</code>"</td><td>Few policies cover many resources; new resources are covered by tagging</td><td>Hard to answer "who can access X?"; tag hygiene becomes security</td><td>AWS tag conditions, OPA / Rego, Cedar</td></tr>
+  <tr><td><strong>ReBAC</strong> (relationship-based)</td><td>A graph of relations between objects</td><td>"may edit doc if editor of doc, or member of a group that owns its folder"</td><td>Models sharing and hierarchies (docs, folders, orgs) naturally</td><td>Needs a dedicated, consistent authorization service</td><td>Google Zanzibar (USENIX ATC 2019), OpenFGA, SpiceDB</td></tr>
+</table>
+<p>Most systems mix them: RBAC for staff and operators, ABAC conditions to scope by tenant or tag, ReBAC for end-user sharing inside the product.</p>
+
+<h2>Example</h2>
+<p><strong>1. A toy deny-overrides evaluator.</strong> It shows the three rules that matter: default deny, explicit deny wins, every layer must allow. Each <em>layer</em> is a set of policies that must allow on its own, so passing a permissions boundary as a second layer narrows what the identity policy grants. It is a teaching toy: no conditions, no resource policies, no principals.</p>
+<pre><code>// Package policy is a toy, AWS-flavoured policy evaluator: deny overrides,
+// default deny, wildcards in actions and resources. Not a security product.
+package policy
+
+import (
+	"regexp"
+	"strings"
+)
+
+type Statement struct {
+	Sid       string
+	Effect    string   // "Allow" or "Deny"
+	Actions   []string // "s3:GetObject", "s3:Get*", "*"
+	Resources []string // "arn:aws:s3:::reports/*"
+}
+
+type Policy []Statement
+
+type Decision struct {
+	Allowed bool
+	Reason  string
+}
+
+func (d Decision) String() string {
+	if d.Allowed {
+		return "ALLOW  " + d.Reason
+	}
+	return "DENY   " + d.Reason
+}
+
+// Evaluate checks one request against layers of policies. Each layer is a
+// set of policies that must allow the request on its own (identity policies,
+// a permissions boundary, an org SCP...). A Deny in any layer wins; a layer
+// with no matching Allow is an implicit deny.
+func Evaluate(action, resource string, layers ...[]Policy) Decision {
+	// 1. Explicit deny anywhere wins, so check every layer for it first.
+	for _, layer := range layers {
+		if s, ok := find(layer, "Deny", action, resource); ok {
+			return Decision{false, "explicit deny by " + s.Sid}
+		}
+	}
+	// 2. Every layer must contain an Allow.
+	var by []string
+	for i, layer := range layers {
+		s, ok := find(layer, "Allow", action, resource)
+		if !ok {
+			return Decision{false, "implicit deny: no allow in layer " + string(rune('1'+i))}
+		}
+		by = append(by, s.Sid)
+	}
+	return Decision{true, "allowed by " + strings.Join(by, " + ")}
+}
+
+func find(layer []Policy, effect, action, resource string) (Statement, bool) {
+	for _, p := range layer {
+		for _, s := range p {
+			if s.Effect == effect &amp;&amp; anyMatch(s.Actions, action, true) &amp;&amp; anyMatch(s.Resources, resource, false) {
+				return s, true
+			}
+		}
+	}
+	return Statement{}, false
+}
+
+// anyMatch: "*" matches any run of characters, "?" exactly one.
+// Action names are case-insensitive in AWS; resource ARNs are not.
+func anyMatch(patterns []string, s string, foldCase bool) bool {
+	for _, p := range patterns {
+		re := "^" + strings.NewReplacer(&#96;&#92;*&#96;, ".*", &#96;&#92;?&#96;, ".").Replace(regexp.QuoteMeta(p)) + "$"
+		if foldCase {
+			re = "(?i)" + re
+		}
+		if regexp.MustCompile(re).MatchString(s) {
+			return true
+		}
+	}
+	return false
+}</code></pre>
+<pre><code>var reportsReader = policy.Policy{
+	{Sid: "ReadReports", Effect: "Allow",
+		Actions:   []string{"s3:Get*", "s3:ListBucket"},
+		Resources: []string{"arn:aws:s3:::reports", "arn:aws:s3:::reports/*"}},
+	{Sid: "NoPayroll", Effect: "Deny",
+		Actions:   []string{"s3:*"},
+		Resources: []string{"arn:aws:s3:::reports/payroll/*"}},
+}
+
+func Example() {
+	identity := []policy.Policy{reportsReader}
+	for _, r := range []struct{ action, resource string }{
+		{"s3:GetObject", "arn:aws:s3:::reports/2026/q3.csv"},     // wildcard allow
+		{"s3:PutObject", "arn:aws:s3:::reports/2026/q3.csv"},     // nothing allows Put
+		{"s3:GetObject", "arn:aws:s3:::reports/payroll/dec.csv"}, // allow AND deny match
+		{"s3:getobject", "arn:aws:s3:::reports/2026/q3.csv"},     // actions ignore case...
+		{"s3:GetObject", "arn:aws:s3:::REPORTS/2026/q3.csv"},     // ...ARNs do not
+	} {
+		fmt.Printf("%-13s %-24s %v&#92;n", r.action, r.resource[13:], policy.Evaluate(r.action, r.resource, identity))
+	}
+
+	// A second layer: a permissions boundary that only allows s3:List*.
+	boundary := []policy.Policy{{{Sid: "BoundaryListOnly", Effect: "Allow",
+		Actions: []string{"s3:List*"}, Resources: []string{"*"}}}}
+	fmt.Println("with boundary:")
+	fmt.Println(policy.Evaluate("s3:GetObject", "arn:aws:s3:::reports/2026/q3.csv", identity, boundary))
+	fmt.Println(policy.Evaluate("s3:ListBucket", "arn:aws:s3:::reports", identity, boundary))
+}</code></pre>
+<pre><code>$ go test -run Example -v
+s3:GetObject  reports/2026/q3.csv      ALLOW  allowed by ReadReports
+s3:PutObject  reports/2026/q3.csv      DENY   implicit deny: no allow in layer 1
+s3:GetObject  reports/payroll/dec.csv  DENY   explicit deny by NoPayroll
+s3:getobject  reports/2026/q3.csv      ALLOW  allowed by ReadReports
+s3:GetObject  REPORTS/2026/q3.csv      DENY   implicit deny: no allow in layer 1
+with boundary:
+DENY   implicit deny: no allow in layer 2
+ALLOW  allowed by ReadReports + BoundaryListOnly
+PASS</code></pre>
+<p>Row 3 is the important one: <code>ReadReports</code> allows <code>s3:Get*</code> on <code>reports/*</code>, but <code>NoPayroll</code> denies it, and deny wins. With the boundary, <code>GetObject</code> fails even though the identity policy allows it.</p>
+
+<p><strong>2. Kubernetes RBAC on a real cluster.</strong> A local kind cluster (Kubernetes v1.37.0). The service account may read config maps and exactly one secret in its namespace:</p>
+<pre><code>apiVersion: v1
+kind: Namespace
+metadata: {name: orders}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: orders-api, namespace: orders}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: config-reader, namespace: orders}
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["orders-db"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: orders-api-config-reader, namespace: orders}
+subjects:
+- kind: ServiceAccount
+  name: orders-api
+  namespace: orders
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: config-reader</code></pre>
+<pre><code># SA=system:serviceaccount:orders:orders-api   (real run against kind)
+$ kubectl auth can-i get configmaps -n orders --as=$SA
+yes
+$ kubectl auth can-i get secrets/orders-db -n orders --as=$SA
+yes
+$ kubectl auth can-i get secrets/payments-db -n orders --as=$SA
+no
+$ kubectl auth can-i list secrets -n orders --as=$SA
+no
+$ kubectl auth can-i delete configmaps -n orders --as=$SA
+no
+$ kubectl auth can-i get configmaps -n default --as=$SA
+no
+$ kubectl auth can-i create pods -n orders --as=$SA
+no</code></pre>
+<p><code>resourceNames</code> restricts <code>get</code> to one secret; <code>list</code> on secrets stays denied because listing would return all of them. Note what is <em>not</em> granted: <code>create pods</code>. Kubernetes warns that anyone who can create a pod in a namespace can mount and read every secret in it.</p>
+
+<p><strong>3. GitHub Actions to AWS without a stored key</strong> (illustration only, not applied anywhere; the account id is the AWS documentation placeholder). The role's trust policy accepts only tokens for one repo and branch:</p>
+<pre><code>{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {
+      "Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"
+    },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": {
+        "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+        "token.actions.githubusercontent.com:sub": "repo:example-org/orders-api:ref:refs/heads/main"
+      }
+    }
+  }]
+}</code></pre>
+<pre><code>permissions:
+  id-token: write   # lets the job request an OIDC token from GitHub
+  contents: read
+steps:
+  - uses: aws-actions/configure-aws-credentials@v4
+    with:
+      role-to-assume: arn:aws:iam::111122223333:role/orders-api-deploy
+      aws-region: eu-west-1</code></pre>
+
+<p><strong>Getting to least privilege.</strong> Nobody writes the perfect policy up front. A loop that works:</p>
+<ol>
+  <li><strong>Start narrow</strong>: one role per workload, the actions you know it needs, specific resource ARNs, no <code>*</code> in production.</li>
+  <li><strong>Watch denials</strong> in staging (CloudTrail <code>AccessDenied</code>, Kubernetes audit logs) and add only what is missing.</li>
+  <li><strong>Generate and prune</strong>: IAM Access Analyzer can draft a policy from CloudTrail activity and report unused roles, keys and permissions; GCP's IAM recommender does similar. Remove what was not used in 90 days.</li>
+  <li><strong>Add guardrails</strong>: SCPs for things nobody should do (disable CloudTrail, leave the region list), permissions boundaries for roles that developers may create themselves.</li>
+</ol>
+<p><strong>Real-world scenario (hypothetical).</strong> A deploy pipeline uses an IAM user key with <code>AdministratorAccess</code>, stored in CI for 2 years. A compromised build dependency prints environment variables to its logs. The attacker has full control of the account until someone notices. With OIDC federation, the same compromise yields credentials that expire in about an hour, can only be issued to the <code>main</code> branch of one repo, and only allow <code>ecs:UpdateService</code> on two services plus <code>iam:PassRole</code> on their two task roles.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong><code>"Action": "*", "Resource": "*"</code>.</strong> Convenient on day one and never removed. Every bug or leaked credential in that workload becomes an account takeover. Use specific actions and ARNs; reserve admin for break-glass roles with MFA and alerts.</li>
+  <li><strong>Long-lived access keys.</strong> Keys in CI variables, laptops and config files work from anywhere until deleted. Use roles, SSO for humans and OIDC federation for CI and workloads; alert on keys older than a set age.</li>
+  <li><strong>Shared accounts.</strong> One <code>ops</code> login or one service account for ten services means logs can't tell who did what, and you can't revoke one person or service. One identity per human and per workload.</li>
+  <li><strong>Escalation through "harmless" permissions.</strong> <code>iam:PassRole</code> on <code>*</code> lets a user launch an EC2 instance or Lambda with a more powerful role and act through it. <code>iam:CreatePolicyVersion</code>, <code>iam:AttachRolePolicy</code> and, in Kubernetes, <code>create pods</code>, <code>bind</code> or <code>escalate</code> are similar. Scope <code>PassRole</code> to specific role ARNs (and <code>iam:PassedToService</code>).</li>
+  <li><strong>Forgotten permissions.</strong> Access granted for a migration or an incident is never removed, and people who changed teams keep old groups. Review with unused-access reports and expire temporary grants automatically.</li>
+  <li><strong>Trust policies that are too open.</strong> An OIDC trust policy that checks only <code>aud</code>, or uses <code>repo:example-org/*</code>, lets any repo or fork-triggered workflow assume the role. Pin <code>sub</code> to repo and branch or environment.</li>
+</ul>
+<div class="callout warn"><strong>PassRole is a permission, not an API call.</strong> AWS notes that no CloudTrail event is logged for it; you only see the role in the event that created the resource (<code>RunInstances</code>, <code>CreateFunction</code>). Review who can pass which roles in the policies themselves.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Authentication says who; authorization says what. Default deny, explicit deny wins, guardrails only cap.</li>
+  <li>One identity per human and per workload; humans via SSO, machines via roles and workload identity federation, no long-lived keys.</li>
+  <li>Least privilege is a loop: start narrow, watch denials, generate from logs, prune unused access.</li>
+  <li>Watch the escalation paths: <code>iam:PassRole</code>, policy-editing permissions, and Kubernetes <code>create pods</code> / <code>bind</code>.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#secrets-management">Secrets Management</a> · <a href="#oauth">OAuth</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#terraform">Terraform</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
+`;
+
