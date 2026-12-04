@@ -2205,3 +2205,360 @@ connected, ssl=true, TLSv1.3</code></pre>
 <p><strong>Related:</strong> <a href="#tls">TLS</a> · <a href="#iam">IAM</a> · <a href="#load-balancing">Load Balancing</a> · <a href="#reverse-proxies">Reverse Proxies</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#encryption-at-rest">Encryption at Rest</a></p>
 `;
 
+CONTENT["real-world-auth-encryption-stack"] = `
+<p class="tldr"><strong>TL;DR</strong>: No single control keeps a system safe. A real stack layers seven: users sign in through OIDC (code + PKCE), the API checks short-lived JWTs against a rotating JWKS, services prove who they are to each other with mTLS, each workload gets short-lived cloud credentials from its identity, passwords live in a secret store and get rotated, and personal data is envelope-encrypted before it reaches the disk. Think of a hotel: a check-in desk that checks your passport (OIDC), a key card that expires at checkout (JWT), staff badges for back corridors (mTLS), a master-key cabinet that logs every use (secret store and KMS), and a safe in each room (field encryption). The question is never "is it locked?" but "what happens when one key is lost, and how fast can we change the locks?"</p>
+
+<h2>The problem it solves</h2>
+<p>The seven pages before this one each cover one control: <a href="#secrets-management">Secrets Management</a>, <a href="#iam">IAM</a>, <a href="#oauth">OAuth</a>, <a href="#jwt-rotation">JWT &amp; Key Rotation</a>, <a href="#tls">TLS</a>, <a href="#encryption-in-transit">Encryption in Transit</a> and <a href="#encryption-at-rest">Encryption at Rest</a>. Each one is fine alone. Real breaches happen at the seams:</p>
+<ul>
+  <li>The login uses PKCE, but the API accepts any token whose signature checks out, including ID tokens meant for the web app.</li>
+  <li>The edge has perfect TLS, but traffic behind the load balancer is plaintext, so any compromised pod can read it or call any other service.</li>
+  <li>The database disk is encrypted, but one SQL injection through the app reads every email in plain text.</li>
+  <li>Everyone knows the signing key "can be rotated", but nobody has done it, and on the day it leaks the first attempt logs out every user.</li>
+  <li>The same database password is used in dev, staging and prod, and it sits in a CI log from two years ago.</li>
+</ul>
+<p>This page follows one request through every layer of one product, shows which control stops which threat, and then runs the core of it for real in Go, including a planned key rotation and a leaked-key incident.</p>
+
+<h2>How it works: the architecture</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 470" role="img" aria-label="Architecture with trust zones: a browser talks TLS to a web app backend, which runs OIDC code plus PKCE with the identity provider. The web app calls the API with a bearer JWT; the API checks it against a cached JWKS from the identity provider, then calls the records service over mTLS. The records service talks to Postgres over verified TLS, reads its password from a secret store and unwraps data keys in a KMS, all with short-lived IAM credentials.">
+  <defs><marker id="arr-rwae-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box muted" x="10" y="20" width="150" height="120" rx="10"/>
+  <text x="20" y="40" class="title">Internet</text>
+  <rect class="box muted" x="175" y="20" width="410" height="250" rx="10"/>
+  <text x="185" y="40" class="title">Cluster: nothing trusted by network position</text>
+  <rect class="box muted" x="600" y="20" width="170" height="120" rx="10"/>
+  <text x="610" y="40" class="title">Identity provider</text>
+  <rect class="box muted" x="175" y="290" width="595" height="165" rx="10"/>
+  <text x="185" y="444" class="title">Data and keys: reached only with short-lived IAM role credentials</text>
+
+  <rect class="box" x="25" y="60" width="120" height="55" rx="8"/>
+  <text x="85" y="83" text-anchor="middle" class="title">Browser</text>
+  <text x="85" y="101" text-anchor="middle" class="small">session cookie only</text>
+  <rect class="box accent" x="195" y="55" width="170" height="55" rx="8"/>
+  <text x="280" y="78" text-anchor="middle" class="title">Web app (BFF)</text>
+  <text x="280" y="96" text-anchor="middle" class="small">tokens kept server-side</text>
+  <rect class="box accent" x="615" y="55" width="140" height="55" rx="8"/>
+  <text x="685" y="78" text-anchor="middle" class="title">IdP</text>
+  <text x="685" y="96" text-anchor="middle" class="small">signs JWTs, JWKS</text>
+
+  <path class="line" d="M145 85 H193" marker-end="url(#arr-rwae-1)"/>
+  <text x="169" y="78" text-anchor="middle" class="small">TLS</text>
+  <path class="line" d="M367 82 H613" marker-start="url(#arr-rwae-1)" marker-end="url(#arr-rwae-1)"/>
+  <text x="489" y="74" text-anchor="middle" class="small">OIDC: code + PKCE, state, nonce</text>
+
+  <path class="line" d="M260 110 V183" marker-end="url(#arr-rwae-1)"/>
+  <text x="268" y="140" class="small">Bearer JWT</text>
+  <text x="268" y="154" class="small">(5–15 min)</text>
+  <path class="line dashed" d="M685 110 V165 H340 V183" marker-end="url(#arr-rwae-1)"/>
+  <text x="520" y="158" text-anchor="middle" class="small">JWKS, cached 5 min</text>
+
+  <rect class="box ok" x="195" y="185" width="170" height="60" rx="8"/>
+  <text x="280" y="209" text-anchor="middle" class="title">API</text>
+  <text x="280" y="228" text-anchor="middle" class="small">checks alg, iss, aud, exp</text>
+  <path class="line ok" d="M365 215 H398" marker-end="url(#arr-rwae-1)"/>
+  <text x="382" y="204" text-anchor="middle" class="small">mTLS</text>
+  <rect class="box ok" x="400" y="185" width="170" height="60" rx="8"/>
+  <text x="485" y="209" text-anchor="middle" class="title">Records service</text>
+  <text x="485" y="228" text-anchor="middle" class="small">mTLS; allows sa/api only</text>
+
+  <path class="line" d="M440 245 V330 H280 V358" marker-end="url(#arr-rwae-1)"/>
+  <text x="288" y="350" class="small">TLS, verify-full</text>
+  <path class="line" d="M485 245 V358" marker-end="url(#arr-rwae-1)"/>
+  <text x="493" y="350" class="small">read password</text>
+  <path class="line" d="M530 245 V330 H680 V358" marker-end="url(#arr-rwae-1)"/>
+  <text x="688" y="350" class="small">unwrap DEK</text>
+
+  <rect class="box" x="195" y="360" width="170" height="60" rx="8"/>
+  <text x="280" y="384" text-anchor="middle" class="title">Postgres</text>
+  <text x="280" y="403" text-anchor="middle" class="small">email = AES-GCM ciphertext</text>
+  <rect class="box" x="400" y="360" width="170" height="60" rx="8"/>
+  <text x="485" y="384" text-anchor="middle" class="title">Secret store</text>
+  <text x="485" y="403" text-anchor="middle" class="small">DB password, rotated</text>
+  <rect class="box" x="605" y="360" width="150" height="60" rx="8"/>
+  <text x="680" y="384" text-anchor="middle" class="title">KMS</text>
+  <text x="680" y="403" text-anchor="middle" class="small">KEK never leaves</text>
+</svg>
+<figcaption>Every arrow crosses or stays inside a trust zone, and every arrow is authenticated and encrypted. The browser never holds an access token (BFF pattern). Inside the cluster, network position proves nothing: each call carries either a user's JWT or a workload's certificate. The cache and token lifetimes are starting points, not standards.</figcaption>
+</figure>
+
+<h3>One request, layer by layer</h3>
+<ol>
+  <li><strong>Sign-in (<a href="#oauth">OAuth</a>).</strong> The web app's backend runs the OIDC authorization code flow with PKCE (S256), checks <code>state</code> against CSRF and <code>nonce</code> in the ID token against replay, and keeps the tokens on the server. The browser only gets an <code>HttpOnly</code> session cookie. The app never sees the user's password; MFA lives at the IdP.</li>
+  <li><strong>Call the API (<a href="#jwt-rotation">JWT</a>).</strong> The backend sends the access token. The API accepts only <code>ES256</code> (or whatever you pinned), with the right <code>iss</code>, its own <code>aud</code> and a future <code>exp</code>. Keys come from the IdP's JWKS, cached for a few minutes, with a rate-limited refetch when an unknown <code>kid</code> appears.</li>
+  <li><strong>Service to service (<a href="#encryption-in-transit">in transit</a>, <a href="#tls">TLS</a>).</strong> The API calls the records service over mTLS. TLS proves the client cert chains to the internal CA. Then the records service checks <em>which</em> workload it is (a SPIFFE-style URI such as <code>spiffe://example.test/ns/prod/sa/api</code>) against an allowlist. A mesh such as Istio or Linkerd can do both steps for you.</li>
+  <li><strong>Cloud access (<a href="#iam">IAM</a>).</strong> The records service has no access keys. Its Kubernetes service account is federated to a cloud role (EKS Pod Identity or IRSA, GKE Workload Identity), and that role can read one secret and use one KMS key. Nothing else.</li>
+  <li><strong>Database password (<a href="#secrets-management">secrets</a>).</strong> The password comes from the secret store as a mounted file the service watches and reloads. It's unique per service and per environment, and it's rotated using two credentials so the swap needs no downtime. The connection uses <code>sslmode=verify-full</code>, so the client checks the CA <em>and</em> the hostname.</li>
+  <li><strong>Data at rest (<a href="#encryption-at-rest">at rest</a>).</strong> Disks and backups are encrypted by the platform. On top of that, the email column holds AES-256-GCM ciphertext under a per-record data key (DEK). The DEK is stored wrapped by a key-encryption key (KEK) that never leaves the KMS, and the record id is bound in as associated data.</li>
+</ol>
+
+<h3>Threat → control → page</h3>
+<table>
+  <tr><th>Threat</th><th>Control in this stack</th><th>Page</th></tr>
+  <tr><td>Phished or reused password</td><td>OIDC login at the IdP with MFA; the app never handles passwords</td><td><a href="#oauth">OAuth</a></td></tr>
+  <tr><td>Stolen authorization code</td><td>PKCE S256, exact redirect URI match, <code>state</code></td><td><a href="#oauth">OAuth</a></td></tr>
+  <tr><td>Token stolen by XSS in the SPA</td><td>BFF: tokens stay server-side; the cookie is <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite</code></td><td><a href="#oauth">OAuth</a>, <a href="#xss">XSS</a></td></tr>
+  <tr><td>Forged, altered or wrong-audience token</td><td>Asymmetric signatures, algorithm allowlist, <code>iss</code>/<code>aud</code>/<code>exp</code> checks</td><td><a href="#jwt-rotation">JWT &amp; Key Rotation</a></td></tr>
+  <tr><td>Signing key leak</td><td>Rotate and retire, short token TTL, bounded JWKS cache</td><td><a href="#jwt-rotation">JWT &amp; Key Rotation</a></td></tr>
+  <tr><td>Sniffing or tampering on any hop</td><td>TLS 1.3 (1.2 minimum) everywhere, hostnames verified, HSTS at the edge</td><td><a href="#tls">TLS</a>, <a href="#encryption-in-transit">Encryption in Transit</a></td></tr>
+  <tr><td>Compromised pod calls other services</td><td>mTLS plus a per-service caller allowlist by workload identity</td><td><a href="#encryption-in-transit">Encryption in Transit</a></td></tr>
+  <tr><td>Leaked cloud access key</td><td>No long-lived keys: workload identity and short-lived role credentials</td><td><a href="#iam">IAM</a></td></tr>
+  <tr><td>Leaked database password</td><td>Secret store, per-service users, rehearsed rotation, scanning in CI</td><td><a href="#secrets-management">Secrets Management</a></td></tr>
+  <tr><td>Stolen disk, snapshot or backup</td><td>Platform encryption at rest, plus field encryption with keys in a KMS</td><td><a href="#encryption-at-rest">Encryption at Rest</a>, <a href="#backups">Backups</a></td></tr>
+  <tr><td>SQL injection dumps a table</td><td>Parameterized queries first; the dumped PII column is still ciphertext</td><td><a href="#sql-injection">SQL Injection</a></td></tr>
+  <tr><td>Tokens or secrets in logs</td><td>Redact <code>Authorization</code> and cookies at the logger, never log request bodies with credentials</td><td><a href="#logging">Logging</a></td></tr>
+</table>
+<p>Read the table from the other side too: a stack with perfect TLS and nothing else still loses to the last four rows. Defense in depth means each attack has to beat at least two controls.</p>
+
+<h3>When a key leaks: what to rotate, in what order</h3>
+<p>Every credential in the diagram will leak one day: through a log, a laptop, a CI run, a departing contractor. What matters is how fast you can swap it and what breaks while you do. Two common cases:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 320" role="img" aria-label="Two incident lanes. Signing key leak: detect, rotate to a new key, retire the leaked key, wait out the JWKS cache window, then tokens on the old key are rejected and users sign in again. Database password leak: create a second credential, write it to the secret store, apps reload, revoke the old credential, verify in audit logs.">
+  <defs><marker id="arr-rwae-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box muted" x="14" y="20" width="752" height="135" rx="10"/>
+  <text x="22" y="64" class="title">Signing</text>
+  <text x="22" y="82" class="title">key leak</text>
+  <rect class="box bad" x="110" y="40" width="118" height="54" rx="6"/>
+  <text x="169" y="62" text-anchor="middle">Detect</text>
+  <text x="169" y="80" text-anchor="middle" class="small">forged token works</text>
+  <path class="line" d="M228 67 H242" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box accent" x="244" y="40" width="118" height="54" rx="6"/>
+  <text x="303" y="62" text-anchor="middle">Rotate</text>
+  <text x="303" y="80" text-anchor="middle" class="small">sign with k3</text>
+  <path class="line" d="M362 67 H376" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box accent" x="378" y="40" width="118" height="54" rx="6"/>
+  <text x="437" y="62" text-anchor="middle">Retire k2</text>
+  <text x="437" y="80" text-anchor="middle" class="small">drop from JWKS</text>
+  <path class="line" d="M496 67 H510" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box bad" x="512" y="40" width="118" height="54" rx="6"/>
+  <text x="571" y="62" text-anchor="middle">Cache window</text>
+  <text x="571" y="80" text-anchor="middle" class="small">up to JWKS TTL</text>
+  <path class="line" d="M630 67 H644" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box ok" x="646" y="40" width="112" height="54" rx="6"/>
+  <text x="702" y="62" text-anchor="middle">k2 rejected</text>
+  <text x="702" y="80" text-anchor="middle" class="small">users re-login</text>
+  <text x="110" y="120" class="small">Stop signing with the leaked key first, then remove it. Exposure ends when every verifier's cache</text>
+  <text x="110" y="136" class="small">has refreshed, not when you click "retire". Emergency retirement skips the usual overlap on purpose.</text>
+
+  <rect class="box muted" x="14" y="170" width="752" height="135" rx="10"/>
+  <text x="22" y="214" class="title">DB</text>
+  <text x="22" y="232" class="title">password</text>
+  <rect class="box accent" x="110" y="190" width="118" height="54" rx="6"/>
+  <text x="169" y="212" text-anchor="middle">New credential</text>
+  <text x="169" y="230" text-anchor="middle" class="small">2nd DB user</text>
+  <path class="line" d="M228 217 H242" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box" x="244" y="190" width="118" height="54" rx="6"/>
+  <text x="303" y="212" text-anchor="middle">Secret store</text>
+  <text x="303" y="230" text-anchor="middle" class="small">write new version</text>
+  <path class="line" d="M362 217 H376" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box" x="378" y="190" width="118" height="54" rx="6"/>
+  <text x="437" y="212" text-anchor="middle">Apps reload</text>
+  <text x="437" y="230" text-anchor="middle" class="small">file watch / restart</text>
+  <path class="line" d="M496 217 H510" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box accent" x="512" y="190" width="118" height="54" rx="6"/>
+  <text x="571" y="212" text-anchor="middle">Revoke old</text>
+  <text x="571" y="230" text-anchor="middle" class="small">drop old credential</text>
+  <path class="line" d="M630 217 H644" marker-end="url(#arr-rwae-2)"/>
+  <rect class="box ok" x="646" y="190" width="112" height="54" rx="6"/>
+  <text x="702" y="212" text-anchor="middle">Verify</text>
+  <text x="702" y="230" text-anchor="middle" class="small">audit old logins</text>
+  <text x="110" y="270" class="small">Two valid credentials at once make this a non-event. Revoking first takes production down;</text>
+  <text x="110" y="286" class="small">never revoking leaves the leak open. Purge git history only after the credential is dead.</text>
+</svg>
+<figcaption>The same shape works for every credential: add the new one, move every user of the old one, remove the old one, check nothing still uses it. The red boxes are where the attacker still has access. Rehearse both lanes before you need them.</figcaption>
+</figure>
+
+<h3>Defaults to start with</h3>
+<table>
+  <tr><th>Layer</th><th>Start with</th><th>Avoid</th></tr>
+  <tr><td>Login</td><td>OIDC authorization code + PKCE (S256); BFF for browser apps; <code>state</code> and <code>nonce</code></td><td>Implicit and password grants (RFC 9700, Jan 2025, says the password grant MUST NOT be used and the implicit grant SHOULD NOT)</td></tr>
+  <tr><td>Access tokens</td><td>Signed JWT (ES256, EdDSA or RS256), minutes not days; rotating refresh tokens</td><td>HS256 shared across services, 30-day access tokens, PII in claims</td></tr>
+  <tr><td>JWKS</td><td>Cache a few minutes, refetch on unknown <code>kid</code> with a rate limit, publish a new key before signing with it</td><td>Fetching per request; caching forever; removing a key while its tokens are alive</td></tr>
+  <tr><td>Transport</td><td>TLS 1.3, 1.2 minimum; ACME / cert-manager renewals with expiry alerts; HSTS at the edge</td><td><code>InsecureSkipVerify</code>; plaintext behind the load balancer</td></tr>
+  <tr><td>Service to service</td><td>mTLS in strict mode, caller allowlist by workload identity</td><td>"It's on the private network"; a mesh left in permissive mode</td></tr>
+  <tr><td>Cloud credentials</td><td>Workload identity, one role per service, scoped to named resources</td><td>Long-lived access keys; <code>*</code> actions; one role shared by every service</td></tr>
+  <tr><td>Secrets</td><td>Secret store, mounted as files, different per environment and per service, rotation rehearsed</td><td>Secrets in git, images, env dumps, CI logs; the same password in staging and prod</td></tr>
+  <tr><td>Database link</td><td><code>sslmode=verify-full</code></td><td><code>require</code> (encrypts, but doesn't check who answered), or the libpq default <code>prefer</code></td></tr>
+  <tr><td>Data at rest</td><td>Platform disk/backup encryption everywhere, plus AES-256-GCM envelope encryption for PII fields with the record id as AAD</td><td>Keys stored in the same database; a home-made cipher</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>The core of the stack in one Go module, all in-process with <code>httptest</code>: an issuer with a JWKS endpoint, an API that verifies JWTs (<code>github.com/golang-jwt/jwt/v5</code>), a records service behind mTLS with a CA generated at runtime, and an envelope-encrypted store with a toy in-process KMS. A fake clock drives token expiry and the JWKS cache. The OIDC login itself is the <a href="#oauth">OAuth</a> page's demo; here the issuer simply mints the access token it would return. Only the parts that teach are shown; everything below passed <code>go vet</code> and runs as an <code>Example</code> test with pinned output.</p>
+
+<h3>1. The API verifies tokens against a cached JWKS</h3>
+<p>The algorithm is pinned by the verifier, never taken from the token. The cache has a TTL, and an unknown <code>kid</code> triggers a refetch at most every 30 s, so random <code>kid</code>s can't turn the API into a JWKS flood:</p>
+<pre><code>func (v *Verifier) Verify(raw string) (*Claims, error) {
+	c := &amp;Claims{}
+	_, err := jwt.ParseWithClaims(raw, c,
+		func(t *jwt.Token) (any, error) {
+			kid, _ := t.Header["kid"].(string)
+			return v.key(kid)
+		},
+		jwt.WithValidMethods([]string{"ES256"}), // never trust the token's alg
+		jwt.WithIssuer(v.Issuer),
+		jwt.WithAudience(v.Audience), // an ID token for the web app fails here
+		jwt.WithExpirationRequired(),
+		jwt.WithTimeFunc(v.Now),
+	)
+	return c, err
+}
+
+func (v *Verifier) key(kid string) (*ecdsa.PublicKey, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	age := v.Now().Sub(v.fetchedAt)
+	k, ok := v.keys[kid]
+	if age &gt; v.CacheTTL || (!ok &amp;&amp; age &gt; v.MinRefetch) {
+		if err := v.fetch(); err != nil &amp;&amp; !ok {
+			return nil, err
+		}
+		k, ok = v.keys[kid]
+	}
+	if !ok {
+		return nil, fmt.Errorf("unknown kid %q", kid)
+	}
+	return k, nil
+}</code></pre>
+
+<h3>2. The records service accepts one workload</h3>
+<p>Both sides pin TLS 1.3. The server requires a client certificate from the internal CA; the client checks the server's name against the CA too:</p>
+<pre><code>// ServerTLS requires a client certificate signed by ca.
+func ServerTLS(ca *CA, cert tls.Certificate) *tls.Config {
+	return &amp;tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    ca.Pool,
+	}
+}
+
+// ClientTLS presents cert and verifies the server as serverName.
+func ClientTLS(ca *CA, cert *tls.Certificate, serverName string) *tls.Config {
+	c := &amp;tls.Config{MinVersion: tls.VersionTLS13, RootCAs: ca.Pool, ServerName: serverName}
+	if cert != nil {
+		c.Certificates = []tls.Certificate{*cert}
+	}
+	return c
+}</code></pre>
+<p>A valid certificate only proves "this workload belongs to our CA". Authorization is a separate step:</p>
+<pre><code>// in RecordsHandler, wrapped around the routes:
+return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// The TLS layer already proved the cert chains to our CA.
+	// Here we decide whether this workload may call us at all.
+	caller := ""
+	if r.TLS != nil &amp;&amp; len(r.TLS.PeerCertificates) &gt; 0 &amp;&amp; len(r.TLS.PeerCertificates[0].URIs) &gt; 0 {
+		caller = r.TLS.PeerCertificates[0].URIs[0].String()
+	}
+	if caller != allowedCaller {
+		http.Error(w, "caller "+caller+" not allowed", http.StatusForbidden)
+		return
+	}
+	mux.ServeHTTP(w, r)
+})</code></pre>
+
+<h3>3. PII is envelope-encrypted per record</h3>
+<p>Each record gets its own data key. Rotating the KEK only re-wraps the small DEKs; the data ciphertext is never touched:</p>
+<pre><code>func (s *Store) Put(id, email string) {
+	dek, wrapped, kekID := s.kms.GenerateDataKey()
+	// The row id is associated data: a ciphertext copied to another row won't open.
+	ct := seal(newGCM(dek), []byte(email), []byte(id))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Rows[id] = &amp;Row{ID: id, KEKID: kekID, WrappedDEK: wrapped, EmailCT: ct}
+}
+
+// Rewrap moves every DEK to the current KEK. Data ciphertext is untouched.
+func (s *Store) Rewrap() (n int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.Rows {
+		dek, err := s.kms.Decrypt(r.KEKID, r.WrappedDEK)
+		if err != nil {
+			return n, err
+		}
+		r.WrappedDEK, r.KEKID = s.kms.Encrypt(dek)
+		n++
+	}
+	return n, nil
+}</code></pre>
+
+<h3>4. Run it: normal traffic, rotation, an incident</h3>
+<p>The test wires everything up, then plays five scenes. Scene 4 is the leak: the attacker holds key <code>k2</code> and mints a token for <code>alice</code>:</p>
+<pre><code>fmt.Println("== 4. incident: k2 private key leaked (t+11m)")
+forged := Sign(idp.Key("k2"), "k2", iss, "alice", aud, rw, clock.Now(), time.Hour)
+fmt.Println("attacker, forged k2 token:", call("GET", forged, ""))
+fmt.Println("issuer now signs with", idp.Rotate(), "and k2 is retired at once")
+idp.Retire("k2")
+fmt.Println("attacker, JWKS still cached:", call("GET", forged, ""))
+clock.Advance(5*time.Minute + time.Second)
+fmt.Println("t+16m, cache expired; attacker:", call("GET", forged, ""))</code></pre>
+<p>The real output of all five scenes. It is the test's pinned <code>// Output:</code> block, so <code>go test</code> fails if any line changes; on a laptop run it reports <code>--- PASS: Example (0.01s)</code>:</p>
+<pre><code>== 1. normal traffic, signing key k1
+PUT /me: 201
+GET /me: 200 {"email":"alice@example.com"}
+DB row: kek=kek-1, plaintext in row: false
+== 2. guard rails
+no token: 401 missing bearer token
+ID token (aud=web-app): 401 token has invalid claims: token has invalid audience
+HS256 keyed with public key: 401 token signature is invalid: signing method HS256 is invalid
+read-only token, PUT: 403 missing scope records:write
+records, no client cert: remote error: tls: certificate required
+records, cert from other CA: remote error: tls: certificate required
+records, sa/batch identity: 403 caller spiffe://example.test/ns/prod/sa/batch not allowed
+== 3. planned rotation k1 -&gt; k2 (t+1m)
+issuer now signs with k2
+alice, old k1 token: 200 {"email":"alice@example.com"}
+bob, new k2 token: 201 | JWKS fetches: 2
+t+11m, k1 retired; alice, old k1 token: 401 token is unverifiable: error while executing keyfunc: unknown kid "k1"
+== 4. incident: k2 private key leaked (t+11m)
+attacker, forged k2 token: 200 {"email":"alice@example.com"}
+issuer now signs with k3 and k2 is retired at once
+attacker, JWKS still cached: 200 {"email":"alice@example.com"}
+t+16m, cache expired; attacker: 401 token is unverifiable: error while executing keyfunc: unknown kid "k2"
+bob, honest k2 token: 401 token is unverifiable: error while executing keyfunc: unknown kid "k2"
+bob signs in again (k3): 200 {"email":"bob@example.com"}
+== 5. KEK rotation: re-wrap DEKs only
+rewrapped rows: 2 &lt;nil&gt; | now under kek-2 | email ciphertext unchanged: true
+GET /me: 200 {"email":"alice@example.com"}</code></pre>
+<p>What the run shows, scene by scene:</p>
+<ul>
+  <li><strong>Scene 1.</strong> The database row has a KEK id, a wrapped DEK and ciphertext. Dump the table and the email isn't there.</li>
+  <li><strong>Scene 2.</strong> Each layer rejects its own kind of bad input. An ID token for the web app is a valid, signed token, and only the <code>aud</code> check stops it. The HS256 token signed with the public key (the classic algorithm-confusion attack) dies on the pinned algorithm. A cert from another CA is never even sent: Go's TLS client offers only a certificate that chains to a CA the server asked for, so the server sees no certificate. A valid cert with the wrong identity gets a 403 from the allowlist, not from TLS.</li>
+  <li><strong>Scene 3.</strong> A planned rotation is invisible to users. The old <code>k1</code> token keeps working during the overlap, and the first <code>k2</code> token triggers one JWKS refetch (fetch number 2). <code>k1</code> is retired only after its last tokens could have expired.</li>
+  <li><strong>Scene 4.</strong> The uncomfortable part. Even after <code>k2</code> is retired, the forged token works until the API's cache expires. <strong>Your revocation time is the JWKS cache TTL across every instance</strong>, plus however long it takes to notice. Honest <code>k2</code> users are rejected too and must sign in again; with refresh tokens, that happens without a visible login.</li>
+  <li><strong>Scene 5.</strong> The KEK rotation re-wraps 2 DEKs and leaves alice's ciphertext byte-for-byte the same, and reads keep working.</li>
+</ul>
+
+<h3>A hypothetical incident, with numbers</h3>
+<p><em>Hypothetical.</em> A team runs this stack with 15-minute access tokens, a 5-minute JWKS cache on 40 API pods, and rotating refresh tokens. At 14:05 an alert fires: a JWT signing key shows up in a public repository, pushed by mistake along with a debug script.</p>
+<ul>
+  <li><strong>14:05–14:12, rotate the signing key.</strong> On-call runs the rotation runbook they rehearsed last quarter: the IdP starts signing with a new key and drops the leaked one from the JWKS. Seven minutes, mostly reading the runbook.</li>
+  <li><strong>14:12–14:17, the cache window.</strong> Pods refresh their JWKS caches over the next 5 minutes. After that, no forged token works. Users' access tokens on the old key fail; their clients use refresh tokens, which were not leaked, and get new tokens. Most users notice nothing.</li>
+  <li><strong>14:17–15:30, look for abuse.</strong> Search the API logs for tokens signed by the leaked <code>kid</code> whose <code>jti</code> or session the IdP never issued. Only then remove the key from git history and check how it got there (a secret scanner in CI would have blocked the push).</li>
+  <li><strong>What if it hadn't been rehearsed?</strong> A typical first attempt removes the old key from the JWKS before the new one is in use, logs everyone out, then rolls back and leaves the leaked key live for hours. The difference between 12 minutes and a day is practice, not technology.</li>
+</ul>
+<p>If the leaked thing were the database password instead, the order is the second lane in the diagram above: create the second credential, publish it, let the pods reload, revoke the old one, then check the database's connection logs for logins with the old user from unknown addresses. Because the password is unique to one service in one environment, the blast radius is one database, not everything.</p>
+
+<h2>Trade-offs &amp; pitfalls</h2>
+<ul>
+  <li><strong>One strong layer and nine weak ones.</strong> Teams spend weeks on mTLS and then log full request headers, or put the KMS key policy at <code>*</code>. Attackers go for the weakest link. Walk the threat table above and make sure each row has a real, tested control.</li>
+  <li><strong>Rotation that was never rehearsed.</strong> Signing keys, DB passwords, KEKs and internal CAs all need a runbook and a practice run in staging. A rotation you have never done is a rotation that will cause an outage on the worst possible day.</li>
+  <li><strong>Secrets reused across environments.</strong> If staging and prod share a password or signing key, a staging leak (weaker access controls, more people) is a prod leak. Different values per environment, and per service.</li>
+  <li><strong>Logging tokens and secrets.</strong> Access logs with <code>Authorization</code> headers, debug dumps of request bodies, error messages that echo the token. Redact at the logger, and treat a token found in logs as leaked (<a href="#logging">Logging</a>).</li>
+  <li><strong>Revocation time you can't state.</strong> With stateless JWTs, revoking means waiting: up to the token TTL for a stolen token, up to the JWKS cache TTL for a stolen key. Choose both deliberately; if minutes are too long, add a <code>jti</code> denylist for high-risk actions.</li>
+  <li><strong>Encryption the attacker walks around.</strong> Disk encryption doesn't help when the attacker is inside the app, which can read everything. Field-level encryption raises the bar only if decryption needs a KMS call the attacker's foothold can't make; keep the KMS permission on the one service that needs it.</li>
+  <li><strong>Trusting the network.</strong> "Internal only" endpoints without auth are how a single SSRF or compromised pod becomes a full breach (<a href="#ssrf">SSRF</a>). Every hop authenticates, as the records service does above.</li>
+</ul>
+
+<div class="callout warn"><strong>Losing a key is worse than leaking it.</strong> A leaked key can be rotated. A deleted KEK makes every record it wrapped unreadable forever, and that includes backups. Protect KMS keys against deletion (most KMSes enforce a waiting period before a key is destroyed) and test restoring a backup with the current keys.</div>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Layer the controls so each threat meets at least two: OIDC + PKCE, short JWTs with pinned algorithms and audiences, TLS on every hop, mTLS with identity allowlists, workload identity, a secret store, and field encryption.</li>
+  <li>Nothing is trusted by network position. Each call carries a user token or a workload certificate, and each service checks it.</li>
+  <li>Every key and password needs an owner, a rotation runbook and a practice run. Your real revocation time is the token TTL plus the cache TTL plus the time to notice.</li>
+  <li>Keep secrets unique per environment and service, out of logs, and out of git; when one leaks, rotate first and clean up after.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#oauth">OAuth</a> · <a href="#jwt-rotation">JWT &amp; Key Rotation</a> · <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#encryption-at-rest">Encryption at Rest</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#iam">IAM</a></p>
+`;
