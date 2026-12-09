@@ -1054,3 +1054,140 @@ fixed, real admin:   200 admin panel</code></pre>
 <p><strong>Related:</strong> <a href="#ci-cd">CI/CD</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#csrf">CSRF</a> · <a href="#dependency-hell">Dependency Hell</a> · <a href="#software-supply-chain-failures">Software Supply Chain Failures</a> · <a href="#secrets-management">Secrets Management</a></p>
 `;
 
+CONTENT["security-logging-and-alerting-failures"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A09:2025, #9.</strong> The attack happens, but nothing records it, nobody looks at the records, or no alert wakes anyone up. A burglar alarm that isn't wired to anything. Log security events as structured data, keep secrets and forged lines out of them, and make sure an alert reaches a person who knows what to do.</p>
+
+<h2>What it is</h2>
+<p>Without logging, monitoring and alerting, attacks go unnoticed and incident response has nothing to work with. The category stays at #9. Its 2021 name was <em>Security Logging and Monitoring Failures</em>; 2025 swaps "Monitoring" for "Alerting" to stress that logs only help if alerts lead to action. OWASP notes it is hard to test for and underrepresented in the data, but its impact on detection and forensics is large. Typical failures:</p>
+<ul>
+<li><strong>Security events aren't logged</strong>: logins, failed logins, access denials and high-value transactions are missing or inconsistent.</li>
+<li><strong>Logs can be forged or tampered with</strong>: unencoded input injects fake lines; logs live only on the local disk with no backup.</li>
+<li><strong>Logs leak secrets</strong>: tokens, passwords and personal or health data end up in log lines or alert messages.</li>
+<li><strong>No useful alerting</strong>: no thresholds, no escalation, no playbooks; DAST scans run without anyone noticing.</li>
+<li><strong>Alert fatigue</strong>: so many false positives that real alerts are ignored.</li>
+</ul>
+
+<h2>How it happens</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 275" role="img" aria-label="Two pipelines for the same attack of 500 failed logins. Without logging and alerting: the app logs nothing or free text, the log file is local, editable and contains a token, and nobody is alerted. With logging and alerting: the app writes escaped, redacted slog JSON events to an append-only central store, and an alert rule pages on-call with a runbook.">
+  <defs><marker id="arr-slaf-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="10" y="28" class="title">without logging and alerting</text>
+  <rect class="box bad" x="10" y="40" width="160" height="80" rx="8"/>
+  <text x="90" y="64" text-anchor="middle" class="title">attack</text>
+  <text x="90" y="86" text-anchor="middle" class="small">500 failed logins</text>
+  <text x="90" y="103" text-anchor="middle" class="small">from one IP</text>
+  <path class="line bad" d="M170 80 H208" marker-end="url(#arr-slaf-1)"/>
+  <rect class="box bad" x="210" y="40" width="160" height="80" rx="8"/>
+  <text x="290" y="64" text-anchor="middle" class="title">app</text>
+  <text x="290" y="86" text-anchor="middle" class="small">no event logged, or</text>
+  <text x="290" y="103" text-anchor="middle" class="small">free text with raw input</text>
+  <path class="line bad" d="M370 80 H408" marker-end="url(#arr-slaf-1)"/>
+  <rect class="box bad" x="410" y="40" width="160" height="80" rx="8"/>
+  <text x="490" y="64" text-anchor="middle" class="title">log file</text>
+  <text x="490" y="86" text-anchor="middle" class="small">local only, editable</text>
+  <text x="490" y="103" text-anchor="middle" class="small">token in plain text</text>
+  <path class="line bad" d="M570 80 H608" marker-end="url(#arr-slaf-1)"/>
+  <rect class="box bad" x="610" y="40" width="160" height="80" rx="8"/>
+  <text x="690" y="64" text-anchor="middle" class="title">result</text>
+  <text x="690" y="86" text-anchor="middle" class="small">nobody is alerted</text>
+  <text x="690" y="103" text-anchor="middle" class="small">breach found months later</text>
+  <text x="10" y="168" class="title">with logging and alerting</text>
+  <rect class="box ok" x="10" y="180" width="160" height="80" rx="8"/>
+  <text x="90" y="204" text-anchor="middle" class="title">attack</text>
+  <text x="90" y="226" text-anchor="middle" class="small">500 failed logins</text>
+  <text x="90" y="243" text-anchor="middle" class="small">from one IP</text>
+  <path class="line ok" d="M170 220 H208" marker-end="url(#arr-slaf-1)"/>
+  <rect class="box ok" x="210" y="180" width="160" height="80" rx="8"/>
+  <text x="290" y="204" text-anchor="middle" class="title">app</text>
+  <text x="290" y="226" text-anchor="middle" class="small">slog JSON event</text>
+  <text x="290" y="243" text-anchor="middle" class="small">fields escaped, redacted</text>
+  <path class="line ok" d="M370 220 H408" marker-end="url(#arr-slaf-1)"/>
+  <rect class="box ok" x="410" y="180" width="160" height="80" rx="8"/>
+  <text x="490" y="204" text-anchor="middle" class="title">central store</text>
+  <text x="490" y="226" text-anchor="middle" class="small">append-only, retained</text>
+  <text x="490" y="243" text-anchor="middle" class="small">parsed by log tools</text>
+  <path class="line ok" d="M570 220 H608" marker-end="url(#arr-slaf-1)"/>
+  <rect class="box ok" x="610" y="180" width="160" height="80" rx="8"/>
+  <text x="690" y="204" text-anchor="middle" class="title">alert → on-call</text>
+  <text x="690" y="226" text-anchor="middle" class="small">rule: failures &gt; N/min</text>
+  <text x="690" y="243" text-anchor="middle" class="small">runbook says what to do</text>
+</svg>
+<figcaption>The detection chain only works end to end: an event nobody logs, a log nobody ships, or an alert nobody owns all end the same way.</figcaption>
+</figure>
+
+<table>
+<thead><tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr></thead>
+<tbody>
+<tr><td>Insufficient logging (CWE-778)</td><td>Failed logins and 403s are not recorded at all</td><td>Log every auth, access-control and input-validation failure with user, IP and request ID</td></tr>
+<tr><td>Log injection (CWE-117)</td><td>A username containing <code>&#92;n</code> writes a fake "login ok" line</td><td>Structured (JSON) logs, or encode input; never concatenate raw input into a line</td></tr>
+<tr><td>Sensitive data in logs (CWE-532)</td><td>Full request dumps with <code>Authorization</code> headers and passwords</td><td>Redact at the type (<code>slog.LogValuer</code>), allow-list fields; no body dumps</td></tr>
+<tr><td>Security info omitted (CWE-223)</td><td>"Access denied" logged without who, what or which object</td><td>A fixed event schema: <code>event</code>, actor, target, outcome, IP, request ID</td></tr>
+<tr><td>Logs can be tampered with</td><td>An attacker with shell access edits the local log file</td><td>Ship off the host quickly to append-only storage; restrict who can delete</td></tr>
+<tr><td>No alerting, or too much</td><td>Brute force runs for weeks; or 400 noisy alerts a day are muted</td><td>Few alerts on clear signals, each with an owner and a runbook; see <a href="#alerts">Alerts</a></td></tr>
+</tbody>
+</table>
+
+<h2>Example</h2>
+<p>Hypothetical scenario: an attacker puts a newline in the username field so the audit log shows a fake successful admin login, hiding the real failure from whoever greps it later. The same event through a plain <code>log.Printf</code> and through <code>log/slog</code>'s JSON handler, with a token type that redacts itself:</p>
+<pre><code>// Token never prints itself, wherever it ends up in a log call.
+type Token string
+
+func (Token) LogValue() slog.Value { return slog.StringValue("&lt;redacted&gt;") }
+
+// Vulnerable: user input is pasted into a free-text line.
+func LoginFailedPlain(l *log.Logger, user, ip string) {
+	l.Printf("login failed user=%s ip=%s", user, ip)
+}
+
+// Fixed: a slog.JSONHandler writes one JSON object per event,
+// so input stays inside its field and the token is redacted.
+func LoginFailed(l *slog.Logger, user, ip string, tok Token) {
+	l.Warn("login failed",
+		"event", "auth.login_failed",
+		"user", user,
+		"ip", ip,
+		"token", tok)
+}
+
+func Example() {
+	evil := "bob ip=203.0.113.7&#92;nlogin ok user=admin"
+
+	plain := log.New(os.Stdout, "", 0) // no timestamp, so the output is stable
+	LoginFailedPlain(plain, evil, "203.0.113.7")
+
+	// Drop the time attribute only to keep this example's output fixed.
+	noTime := func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}
+	l := slog.New(slog.NewJSONHandler(os.Stdout, &amp;slog.HandlerOptions{ReplaceAttr: noTime}))
+	LoginFailed(l, evil, "203.0.113.7", Token("example-session-token"))
+}</code></pre>
+<p>Output of the <code>Example</code> test (real run, <code>go test</code>):</p>
+<pre><code>login failed user=bob ip=203.0.113.7
+login ok user=admin ip=203.0.113.7
+{"level":"WARN","msg":"login failed","event":"auth.login_failed","user":"bob ip=203.0.113.7&#92;nlogin ok user=admin","ip":"203.0.113.7","token":"&lt;redacted&gt;"}</code></pre>
+<p>The plain logger produced <em>two</em> lines, and the second one is a lie the attacker wrote. The JSON handler escaped the newline as <code>&#92;n</code> inside the <code>user</code> string, so a log tool sees one event with a strange username, which is itself worth an alert. The token printed as <code>&lt;redacted&gt;</code> because the redaction lives on the type, so it applies in every log call that passes a <code>Token</code>.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+<li><strong>Decide what to log up front.</strong> Logins and failures, access denials, password and MFA changes, admin actions, payments and other high-value operations. OWASP also says to log security controls whether they succeed or fail.</li>
+<li><strong>Log structured events, not sentences.</strong> One JSON object per event with a stable <code>event</code> name, so tools can parse and count it. See <a href="#logging">Logging</a>.</li>
+<li><strong>Treat input in logs as untrusted.</strong> Structured handlers escape it; if you must write text, encode CR/LF and control characters.</li>
+<li><strong>Never log secrets.</strong> Redact tokens, passwords and keys by type; mask personal data. People forget error messages and debug dumps, which often contain whole requests.</li>
+<li><strong>Get logs off the box.</strong> Ship them to a central, append-only store with retention long enough for forensics; high-value transactions get an audit trail with integrity protection.</li>
+<li><strong>Alert on behavior, and keep alerts few.</strong> Failed-login spikes, many 403s from one user, access to a honeytoken (a fake credential or record nobody should touch). Each alert needs an owner and a playbook; see <a href="#alerts">Alerts</a> and <a href="#on-call">On-Call</a>.</li>
+<li><strong>Test the chain.</strong> Run a scan or a fake brute force in staging and check that an alert actually reaches someone.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong><ul>
+<li>A log that nobody alerts on is only useful after the breach, if at all. The 2025 rename puts the stress on alerting.</li>
+<li>Structured logging fixes log injection for free: input stays inside its field.</li>
+<li>Logs are a data store too: keep secrets out, keep them tamper-resistant, and keep them long enough.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#logging">Logging</a> · <a href="#alerts">Alerts</a> · <a href="#monitoring">Monitoring</a> · <a href="#observability">Observability</a> · <a href="#production-incidents">Production Incidents</a> · <a href="#authentication-failures">Authentication Failures</a></p>
+`;
+
