@@ -651,3 +651,134 @@ safe   "--version" -&gt; err=invalid file name</code></pre>
 
 <p><strong>Related:</strong> <a href="#sql-injection">SQL Injection</a> · <a href="#xss">XSS</a> · <a href="#ssrf">SSRF</a> · <a href="#waf">WAF</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
 `;
+CONTENT["insecure-design"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A06:2025, #6.</strong> Insecure Design is a flaw in the plan, not a typo in the code: a control that was never designed, like "a coupon can be used once" written down but not enforced anywhere that two requests can't race past. A perfect implementation of a bad design is still insecure, like a well-built bank vault with a second door nobody drew on the plan.</p>
+
+<h2>What it is</h2>
+<p>OWASP calls Insecure Design "a broad category representing different weaknesses, expressed as 'missing or ineffective control design'", and stresses the difference between insecure <em>design</em> and insecure <em>implementation</em>: they have different root causes and different fixes. The category was new in 2021 at <strong>A04</strong>; in 2025 it "slides two spots from #4 to #6", because Security Misconfiguration and Software Supply Chain Failures moved above it. OWASP notes visible progress in threat modeling since 2021, maps 39 CWEs to the category, and names business-logic gaps (such as never defining which state changes are unwanted) as a core part of it.</p>
+<ul>
+  <li><strong>Business-logic abuse</strong>: a single-use coupon or gift card redeemed twice by two parallel requests; a negative quantity that refunds money.</li>
+  <li><strong>No limits on valuable or expensive flows</strong>: OWASP's example is a cinema group discount for up to 15 people, abused to book hundreds of seats in a few requests; scalper bots buying all stock at launch is another.</li>
+  <li><strong>Weak recovery by design</strong>: "security questions" as account recovery. OWASP says they cannot prove identity, because more than one person can know the answer.</li>
+  <li><strong>Wrong trust boundaries</strong> (CWE-501): the server trusts a price, a role or an "is_verified" flag that the client sent.</li>
+  <li><strong>Unsafe features by design</strong>: unrestricted file upload (CWE-434), credentials stored in a recoverable form (CWE-256, CWE-522), no tenant separation.</li>
+</ul>
+
+<h2>How it happens</h2>
+<p>The coupon rule "once per code" was designed as <em>check, then act</em>: read <code>used</code>, then set it. Two requests that arrive together both pass the check. The fixed design makes "once" a fact the database enforces atomically.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 290" role="img" aria-label="Left, check then act: both requests read used = 0, both update used = 1, both credit 50, so 100 is credited. Right, the store enforces once: both insert a redemption row keyed by the code; the first commits and is credited 50, the second hits a primary key violation and is rejected.">
+  <defs><marker id="arr-ides-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="192" y="20" text-anchor="middle" class="title">Design A: check, then act</text>
+  <text x="588" y="20" text-anchor="middle" class="title">Design B: the store enforces "once"</text>
+  <path class="line dashed" d="M390 8 V282" style="stroke: var(--line)"/>
+  <rect class="box" x="2" y="34" width="100" height="30" rx="6"/><text x="52" y="54" text-anchor="middle" class="title">Request 1</text>
+  <path class="line dashed" d="M52 64 V228" style="stroke: var(--line)"/>
+  <rect class="box accent" x="142" y="34" width="100" height="30" rx="6"/><text x="192" y="54" text-anchor="middle" class="title">Database</text>
+  <path class="line dashed" d="M192 64 V228" style="stroke: var(--line)"/>
+  <rect class="box" x="282" y="34" width="100" height="30" rx="6"/><text x="332" y="54" text-anchor="middle" class="title">Request 2</text>
+  <path class="line dashed" d="M332 64 V228" style="stroke: var(--line)"/>
+  <rect class="box" x="398" y="34" width="100" height="30" rx="6"/><text x="448" y="54" text-anchor="middle" class="title">Request 1</text>
+  <path class="line dashed" d="M448 64 V228" style="stroke: var(--line)"/>
+  <rect class="box accent" x="538" y="34" width="100" height="30" rx="6"/><text x="588" y="54" text-anchor="middle" class="title">Database</text>
+  <path class="line dashed" d="M588 64 V228" style="stroke: var(--line)"/>
+  <rect class="box" x="678" y="34" width="100" height="30" rx="6"/><text x="728" y="54" text-anchor="middle" class="title">Request 2</text>
+  <path class="line dashed" d="M728 64 V228" style="stroke: var(--line)"/>
+  <path class="line" d="M52 96 H190" marker-end="url(#arr-ides-1)"/><text x="122" y="89" text-anchor="middle" class="small">SELECT used: 0</text>
+  <path class="line" d="M332 96 H194" marker-end="url(#arr-ides-1)"/><text x="262" y="89" text-anchor="middle" class="small">SELECT used: 0</text>
+  <path class="line" d="M52 140 H190" marker-end="url(#arr-ides-1)"/><text x="122" y="133" text-anchor="middle" class="small">UPDATE used = 1</text>
+  <path class="line" d="M332 140 H194" marker-end="url(#arr-ides-1)"/><text x="262" y="133" text-anchor="middle" class="small">UPDATE used = 1</text>
+  <path class="line bad" d="M52 184 H190" marker-end="url(#arr-ides-1)"/><text x="122" y="177" text-anchor="middle" class="small">credit +50</text>
+  <path class="line bad" d="M332 184 H194" marker-end="url(#arr-ides-1)"/><text x="262" y="177" text-anchor="middle" class="small">credit +50</text>
+  <path class="line" d="M448 96 H586" marker-end="url(#arr-ides-1)"/><text x="518" y="89" text-anchor="middle" class="small">INSERT redemption</text>
+  <path class="line" d="M728 96 H590" marker-end="url(#arr-ides-1)"/><text x="658" y="89" text-anchor="middle" class="small">INSERT redemption</text>
+  <path class="line ok" d="M448 140 H586" marker-end="url(#arr-ides-1)"/><text x="518" y="133" text-anchor="middle" class="small">credit +50, COMMIT</text>
+  <path class="line bad dashed" d="M588 140 H726" marker-end="url(#arr-ides-1)"/><text x="658" y="133" text-anchor="middle" class="small">PK violation</text>
+  <path class="line ok" d="M588 184 H450" marker-end="url(#arr-ides-1)"/><text x="518" y="177" text-anchor="middle" class="small">accepted</text>
+  <rect class="box bad" x="40" y="236" width="304" height="40" rx="8"/><text x="192" y="261" text-anchor="middle" class="title">credited 100 for one coupon</text>
+  <rect class="box ok" x="436" y="236" width="304" height="40" rx="8"/><text x="588" y="261" text-anchor="middle" class="title">credited 50, exactly once</text>
+</svg>
+<figcaption>Design A has a gap between the check and the write; no amount of careful coding inside each step closes it. Design B has no gap: the uniqueness rule and the write are the same statement.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr>
+  <tr><td>Check-then-act on business state (race, TOCTOU, CWE-367)</td><td>Coupon, gift card, last item in stock, withdrawal over balance</td><td>Unique constraints, conditional updates (<code>... WHERE used = 0</code>), <a href="#optimistic-locking">optimistic locking</a></td></tr>
+  <tr><td>No limits on expensive or valuable flows (CWE-770)</td><td>Bulk bookings, SMS-sending signup, unlimited free trials</td><td>Quotas per account and per flow, <a href="#rate-limiting">rate limits</a>, human checks where it matters</td></tr>
+  <tr><td>Trust boundary violation (CWE-501)</td><td>Server uses the <code>price</code> field from the checkout form</td><td>Recompute every value that matters on the server, from server-side data</td></tr>
+  <tr><td>Weak recovery or verification flow</td><td>Security questions; reset link that never expires</td><td>Recovery through a proven channel, short-lived single-use tokens</td></tr>
+  <tr><td>Retries that repeat side effects</td><td>A timed-out "pay" retried by the client charges twice</td><td><a href="#idempotency">Idempotency</a> keys on every money-moving endpoint</td></tr>
+  <tr><td>No tenant or tier separation</td><td>One shared table, filtered only by a <code>tenant_id</code> the code must remember</td><td>Segregate tenants by design (separate schemas or row-level security), segregate tiers on the network</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>A shop gives new users a 50-credit coupon. Someone scripts the redeem button to fire twice at once. Both designs below use SQLite (<code>modernc.org/sqlite</code>); <code>pause</code> is a test hook that holds each request until both have arrived, so the race happens on every run instead of once in a while:</p>
+<pre><code>// Vulnerable design: "check, then act" as two separate steps.
+// pause is a test hook that lets both requests pass the check first.
+func RedeemUnsafe(db *sql.DB, code, user string, pause func()) error {
+	var used bool
+	if err := db.QueryRow(&#96;SELECT used FROM coupons WHERE code = ?&#96;, code).Scan(&amp;used); err != nil {
+		return err
+	}
+	if used {
+		return ErrUsed
+	}
+	pause()
+	if _, err := db.Exec(&#96;UPDATE coupons SET used = 1 WHERE code = ?&#96;, code); err != nil {
+		return err
+	}
+	_, err := db.Exec(&#96;INSERT INTO credits VALUES (?, 50)&#96;, user)
+	return err
+}
+
+// Fixed design: one redemption per code is a rule the database enforces.
+// The unique insert and the credit commit together or not at all.
+func RedeemSafe(db *sql.DB, code, user string, pause func()) error {
+	pause()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(&#96;INSERT INTO redemptions(code, user)
+		SELECT code, ? FROM coupons WHERE code = ?&#96;, user, code)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return ErrUsed // the PRIMARY KEY on code allows one row, ever
+		}
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrUnknown
+	}
+	if _, err := tx.Exec(&#96;INSERT INTO credits VALUES (?, 50)&#96;, user); err != nil {
+		return err
+	}
+	return tx.Commit()
+}</code></pre>
+<p>The <code>Example</code> test starts two goroutines per design, both redeeming <code>WELCOME50</code> for the same user, and sums the credits. Pinned output from <code>go test</code> (it also passes 20 runs in a row and under <code>-race</code>):</p>
+<pre><code>unsafe: 2 of 2 redemptions accepted, credited 100
+safe: rejected: coupon already redeemed
+safe: 1 of 2 redemptions accepted, credited 50</code></pre>
+<p>Design A has no data race in the Go sense: every statement is safe on its own. The bug is the <a href="#race-conditions">race condition</a> in the business rule, which <code>go test -race</code> cannot see. Design B puts the rule in a <code>PRIMARY KEY</code> on <code>redemptions.code</code>, inside the same transaction as the credit. Across many service instances this still holds, because the database is the single place that decides; you don't need a <a href="#distributed-locks">distributed lock</a> for it.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+  <li><strong>Threat-model the critical flows.</strong> Before building login, payment, coupons or file upload, ask "what can go wrong?". STRIDE is a common prompt list: Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege. A whiteboard hour is enough to start.</li>
+  <li><strong>Write abuse cases next to user stories.</strong> "As an attacker, I redeem one coupon twice" becomes a test, like OWASP's advice to test the threat model with misuse cases.</li>
+  <li><strong>Put invariants in the data layer.</strong> "Once", "never negative", "one per user" belong in unique constraints, conditional updates and transactions, not in an <code>if</code> before a write.</li>
+  <li><strong>Limit every valuable flow.</strong> Per-account quotas, <a href="#rate-limiting">rate limits</a>, maximum order sizes, delays on new accounts. The common mistake is limiting only logins.</li>
+  <li><strong>Draw the trust boundaries.</strong> Anything that crosses from client to server is input. Recompute prices, roles and states on the server.</li>
+  <li><strong>Reuse vetted patterns.</strong> A paved road of secure components (auth, file upload, payments, <a href="#idempotency">idempotency</a>) beats every team designing its own.</li>
+  <li><strong>Know what scanners can't see.</strong> SAST and DAST find code bugs; a missing control has no line of code to flag. Design review is the only check.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Insecure design is a missing or wrong control; a perfect implementation of it is still exploitable.</li>
+  <li>Check-then-act on business state credited 100 for a 50 coupon; a primary key in the same transaction credited 50, exactly once.</li>
+  <li>Threat-model critical flows, write abuse cases as tests, and enforce invariants where all requests meet: the database.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#race-conditions">Race Conditions</a> · <a href="#idempotency">Idempotency</a> · <a href="#rate-limiting">Rate Limiting</a> · <a href="#optimistic-locking">Optimistic Locking</a> · <a href="#distributed-locks">Distributed Locks</a> · <a href="#broken-access-control">Broken Access Control</a></p>
+`;
