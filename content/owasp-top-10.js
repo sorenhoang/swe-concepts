@@ -1342,3 +1342,234 @@ func RecoverSafe(next http.Handler) http.Handler {
 
 <p><strong>Related:</strong> <a href="#timeouts">Timeouts</a> · <a href="#circuit-breakers">Circuit Breakers</a> · <a href="#retries">Retries</a> · <a href="#backpressure">Backpressure</a> · <a href="#idempotency">Idempotency</a> · <a href="#broken-access-control">Broken Access Control</a></p>
 `;
+CONTENT["real-world-security-review"] = `
+<p class="tldr"><strong>TL;DR</strong>: The OWASP Top 10:2025 is most useful as a <strong>review checklist</strong>: for each of the ten categories, ask one sharp question about your service and wire in one automated check where one exists. Here a tiny Go service gets that review: <code>gosec</code> finds 8 issues in the flawed version and 0 in the fixed one, an attack battery proves the fixes, and what no tool sees is left to people.</p>
+
+<h2>The problem it solves</h2>
+<p>In a real review you can't reread ten pages per pull request. You need ten questions, a few tools that run on every commit, and a clear idea of what those tools miss. The 2025 list is the 8th edition. OWASP's site calls it the "OWASP Top 10:2025 Release". Each category page says what changed since 2021.</p>
+
+<h2>Where each category shows up</h2>
+<p>The pipeline carries A02, A03 and A08. The request path carries A01, A02, A04, A05, A07 and A10. A09 watches every step, and A06 sits under all of them.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 390" role="img" aria-label="Top: the delivery pipeline (code and deps, CI build, artifact, deploy config) with A03, A08 and A02. It deploys a running service whose request path is TLS and headers (A04, A02), authN (A07), authZ (A01), handler (A05), error path (A10), data (A04). Every step feeds logs and alerts (A09). Insecure Design (A06) spans everything.">
+  <defs><marker id="arr-rwsr-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="20" y="22" class="title">delivery pipeline</text>
+  <rect class="box" x="20" y="34" width="165" height="56" rx="8"/>
+  <text x="102" y="57" text-anchor="middle" class="title">code + deps</text>
+  <text x="102" y="76" text-anchor="middle" class="small">A03 vulnerable deps</text>
+  <path class="line" d="M185 62 H208" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box accent" x="210" y="34" width="165" height="56" rx="8"/>
+  <text x="292" y="57" text-anchor="middle" class="title">CI build</text>
+  <text x="292" y="76" text-anchor="middle" class="small">A03, A08 untrusted steps</text>
+  <path class="line" d="M375 62 H398" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="400" y="34" width="165" height="56" rx="8"/>
+  <text x="482" y="57" text-anchor="middle" class="title">artifact</text>
+  <text x="482" y="76" text-anchor="middle" class="small">A08 unsigned, unverified</text>
+  <path class="line" d="M565 62 H588" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="590" y="34" width="170" height="56" rx="8"/>
+  <text x="675" y="57" text-anchor="middle" class="title">deploy config</text>
+  <text x="675" y="76" text-anchor="middle" class="small">A02 defaults, debug on</text>
+  <path class="line" d="M675 90 V120" marker-end="url(#arr-rwsr-1)"/>
+  <text x="667" y="110" text-anchor="end" class="small">runs as</text>
+  <rect class="box muted" x="10" y="122" width="760" height="180" rx="12"/>
+  <text x="20" y="142" class="title">running service: one request</text>
+  <rect class="box" x="20" y="154" width="110" height="60" rx="8"/>
+  <text x="75" y="178" text-anchor="middle" class="title">TLS, headers</text>
+  <text x="75" y="198" text-anchor="middle" class="small">A04, A02</text>
+  <path class="line" d="M130 184 H144" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="146" y="154" width="110" height="60" rx="8"/>
+  <text x="201" y="178" text-anchor="middle" class="title">authN</text>
+  <text x="201" y="198" text-anchor="middle" class="small">A07 sessions</text>
+  <path class="line" d="M256 184 H270" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="272" y="154" width="110" height="60" rx="8"/>
+  <text x="327" y="178" text-anchor="middle" class="title">authZ</text>
+  <text x="327" y="198" text-anchor="middle" class="small">A01 owner check</text>
+  <path class="line" d="M382 184 H396" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="398" y="154" width="110" height="60" rx="8"/>
+  <text x="453" y="178" text-anchor="middle" class="title">handler</text>
+  <text x="453" y="198" text-anchor="middle" class="small">A05 input as code</text>
+  <path class="line" d="M508 184 H522" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="524" y="154" width="110" height="60" rx="8"/>
+  <text x="579" y="178" text-anchor="middle" class="title">error path</text>
+  <text x="579" y="198" text-anchor="middle" class="small">A10 fail closed</text>
+  <path class="line" d="M634 184 H648" marker-end="url(#arr-rwsr-1)"/>
+  <rect class="box" x="650" y="154" width="110" height="60" rx="8"/>
+  <text x="705" y="178" text-anchor="middle" class="title">data</text>
+  <text x="705" y="198" text-anchor="middle" class="small">A04 hashes, keys</text>
+  <path class="line dashed" d="M75 214 V242"/>
+  <path class="line dashed" d="M201 214 V242"/>
+  <path class="line dashed" d="M327 214 V242"/>
+  <path class="line dashed" d="M453 214 V242"/>
+  <path class="line dashed" d="M579 214 V242"/>
+  <path class="line dashed" d="M705 214 V242"/>
+  <rect class="box accent" x="20" y="244" width="740" height="44" rx="8"/>
+  <text x="390" y="271" text-anchor="middle" class="title">A09 logs and alerts: logins, denials, errors and admin actions from every step</text>
+  <rect class="box bad" x="10" y="318" width="760" height="56" rx="10"/>
+  <text x="390" y="341" text-anchor="middle" class="title">A06 Insecure Design: trust boundaries, limits, abuse cases</text>
+  <text x="390" y="361" text-anchor="middle" class="small">decided before any code exists; no scanner can find a missing requirement</text>
+</svg>
+<figcaption>Review the pipeline and the request path separately. A09 collects evidence from every step; A06 is the ground they stand on.</figcaption>
+</figure>
+
+<h2>The review checklist</h2>
+<table>
+  <tr><th>Category</th><th>Question to ask in review</th><th>Automated check</th><th>Page</th></tr>
+  <tr><td>A01 Broken Access Control</td><td>Does every handler check that <em>this</em> user may touch <em>this</em> object? Is the default "deny"?</td><td>Two-user tests per endpoint (IDOR); scanners rarely catch it</td><td><a href="#broken-access-control">A01</a></td></tr>
+  <tr><td>A02 Security Misconfiguration</td><td>What is on by default: debug endpoints, sample accounts, verbose errors? Are security headers set?</td><td>gosec G108; a header scan or DAST baseline (e.g. ZAP); IaC policy checks</td><td><a href="#security-misconfiguration">A02</a></td></tr>
+  <tr><td>A03 Software Supply Chain Failures</td><td>Do we know every dependency and toolchain version? Are they pinned, checked and patched?</td><td><code>govulncheck</code>, <code>go mod verify</code>, an SBOM fed to Dependency-Track</td><td><a href="#software-supply-chain-failures">A03</a></td></tr>
+  <tr><td>A04 Cryptographic Failures</td><td>Which data is sensitive? Is it encrypted in transit and at rest? How are passwords hashed and tokens generated?</td><td>gosec G401, G404, G501, G402 (TLS <code>InsecureSkipVerify</code>)</td><td><a href="#cryptographic-failures">A04</a></td></tr>
+  <tr><td>A05 Injection</td><td>Where does user input meet an interpreter: SQL, a shell, a template?</td><td>gosec G201/G202, G204, taint rules like G701; Semgrep</td><td><a href="#injection">A05</a></td></tr>
+  <tr><td>A06 Insecure Design</td><td>What are the abuse cases? What stops one user from running an expensive flow a million times?</td><td>None. Threat modeling and design review.</td><td><a href="#insecure-design">A06</a></td></tr>
+  <tr><td>A07 Authentication Failures</td><td>Are login, MFA, lockout, sessions and recovery safe? Do responses leak which users exist?</td><td>Tests for rate limits and uniform login errors; secret scanning for hard-coded credentials</td><td><a href="#authentication-failures">A07</a></td></tr>
+  <tr><td>A08 Software or Data Integrity Failures</td><td>What do we accept without verifying it: cookies, artifacts, plugins, CI steps?</td><td>Signature checks at deploy (cosign), provenance (SLSA), protected branches</td><td><a href="#software-or-data-integrity-failures">A08</a></td></tr>
+  <tr><td>A09 Security Logging and Alerting Failures</td><td>Would we notice a brute force or an IDOR spree today? Who gets paged?</td><td>Tests that assert the security log line; alert rules tested with fake events</td><td><a href="#security-logging-and-alerting-failures">A09</a></td></tr>
+  <tr><td>A10 Mishandling of Exceptional Conditions</td><td>What happens when each dependency errors, times out or panics? Does anything fail open?</td><td>gosec G104, G114; fault-injection tests with fake dependencies</td><td><a href="#mishandling-of-exceptional-conditions">A10</a></td></tr>
+</table>
+<p>In one line each: <strong>gosec</strong> is a static analyzer for Go security bugs; <strong>govulncheck</strong> reports known Go vulnerabilities your code can actually reach; <strong>Semgrep</strong> is pattern-based static analysis; <strong>ZAP</strong> scans a running web app; <strong>Dependency-Track</strong> tracks risk from SBOMs; <strong>cosign</strong> (Sigstore) signs and verifies artifacts; <strong>OWASP ASVS</strong> is the long list of testable requirements for when ten questions are not enough.</p>
+
+<h2>Example</h2>
+<p>A tiny invoice service, written twice. Users authenticate with a bearer token; alice owns invoices 1 and 3, bob owns invoice 2. The flawed version packs in one bug for several categories (all storage is in-memory SQLite via <code>modernc.org/sqlite</code>):</p>
+<pre><code>// vuln/app.go (excerpt)
+import (
+	"crypto/md5"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"math/rand"
+	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux
+)
+
+const adminPassword = "example-admin-password"
+
+var tokens = map[string]string{"alice-token": "alice", "bob-token": "bob"}
+
+func user(r *http.Request) string { return tokens[r.Header.Get("Authorization")] }
+
+func NewSessionID() string { return fmt.Sprint(rand.Int63()) }
+
+func HashPassword(p string) string { s := md5.Sum([]byte(p)); return hex.EncodeToString(s[:]) }
+
+func IsAdmin(p string) bool { return p == adminPassword }
+
+func Handler(db *sql.DB) http.Handler {
+	mux := http.DefaultServeMux
+	// …
+	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
+		q := fmt.Sprintf("SELECT memo FROM invoices WHERE owner = '%s' AND memo LIKE '%%%s%%'",
+			user(r), r.URL.Query().Get("q"))
+		rows, err := db.Query(q)
+	// …</code></pre>
+<p>The fixed version uses its own mux, puts the owner into every query, uses placeholders, generic errors, <code>crypto/rand</code>, bcrypt and a deny-by-default middleware, and sets server timeouts:</p>
+<pre><code>// fixed/app.go (excerpt)
+func NewSessionID() string { return rand.Text() }
+
+func Handler(db *sql.DB) http.Handler {
+	mux := http.NewServeMux() // own mux: nothing registered behind our back
+	mux.HandleFunc("GET /invoice", func(w http.ResponseWriter, r *http.Request) {
+		var memo string
+		err := db.QueryRow("SELECT memo FROM invoices WHERE id = ? AND owner = ?",
+			r.URL.Query().Get("id"), user(r)).Scan(&amp;memo)
+	// …
+
+// secure denies unauthenticated requests by default and sets baseline headers.
+func secure(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'")
+		if user(r) == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}</code></pre>
+<p><strong>Step 1: static analysis.</strong> Real <code>gosec</code> runs (file paths shortened, log lines removed, confidence/severity shortened to [severity]):</p>
+<pre><code>$ go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 ./vuln/...
+[vuln/app.go:20] - G404 (CWE-338): Use of weak random number generator (math/rand or math/rand/v2 instead of crypto/rand) [HIGH]
+[vuln/app.go:44] - G701 (CWE-89): SQL injection via taint analysis: (*database/sql.DB).Query [HIGH]
+[vuln/app.go:11] - G108 (CWE-200): Profiling endpoint is automatically exposed on /debug/pprof [HIGH]
+[vuln/app.go:22] - G401 (CWE-328): Use of weak cryptographic primitive [MEDIUM]
+[vuln/app.go:59] - G114 (CWE-676): Use of net/http serve function that has no support for setting timeouts [MEDIUM]
+[vuln/app.go:42-43] - G201 (CWE-89): SQL string formatting [MEDIUM]
+[vuln/app.go:5] - G501 (CWE-327): Blocklisted import crypto/md5: weak cryptographic primitive [MEDIUM]
+[vuln/app.go:52] - G104 (CWE-703): Errors unhandled [LOW]
+  Issues : 8
+
+$ go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 ./fixed/...
+  Files  : 1
+  Issues : 0</code></pre>
+<table>
+  <tr><th>gosec rule</th><th>What it found</th><th>Category</th></tr>
+  <tr><td>G201, G701 (CWE-89)</td><td>SQL built with <code>Sprintf</code> from the query string</td><td>A05 Injection</td></tr>
+  <tr><td>G108 (CWE-200)</td><td><code>net/http/pprof</code> exposed on the default mux</td><td>A02 Misconfiguration</td></tr>
+  <tr><td>G404 (CWE-338)</td><td>Session IDs from <code>math/rand</code></td><td>A04 Cryptographic Failures</td></tr>
+  <tr><td>G401, G501 (CWE-328, CWE-327)</td><td>MD5 password hashes</td><td>A04 Cryptographic Failures</td></tr>
+  <tr><td>G104 (CWE-703)</td><td>Ignored <code>rows.Scan</code> error</td><td>A10 Exceptional Conditions</td></tr>
+  <tr><td>G114 (CWE-676)</td><td><code>http.ListenAndServe</code> with no timeouts</td><td>A10 / A02 (no limits)</td></tr>
+</table>
+<p>The mapping follows OWASP's mapped CWE lists (CWE-89 is in A05, CWE-327/328/338 in A04, CWE-703 in A10). G114 is our call: an unsafe default with no limits.</p>
+
+<p><strong>Step 2: an attack battery.</strong> The same five requests go through both handlers in-process with <code>httptest</code>. Real output, pinned in an <code>Example</code> test:</p>
+<pre><code># Example_battery in battery_test.go, pinned // Output: (go test passes)
+A01 alice reads bob's invoice
+  vuln:  200 salary advance
+  fixed: 404 404 page not found
+A02 pprof, no token
+  vuln:  200 &lt;html&gt;, &lt;head&gt;, &lt;title&gt;/debug/pprof/&lt;/title&gt;…
+  fixed: 401 unauthorized
+A05 SQLi in search
+  vuln:  200 hosting, salary advance, domains
+  fixed: 200 (no rows)
+A05 SQLi, no token
+  vuln:  200 hosting, salary advance, domains
+  fixed: 401 unauthorized
+A10 quote -&gt; error text
+  vuln:  500 SQL logic error: unrecognized token: "'" (1)
+  fixed: 200 (no rows)</code></pre>
+<p>The first row matters most: <strong>gosec said nothing about it</strong>. The IDOR in <code>/invoice</code> is a missing <code>AND owner = ?</code>, and no static rule knows that invoices belong to users.</p>
+
+<p><strong>Step 3: dependencies.</strong> <code>govulncheck</code> on the same module, trimmed (real laptop run):</p>
+<pre><code>$ go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+Vulnerability #1: GO-2026-6859
+    HTTP/1 server crash due to MaxBytesReader header race in net/http
+  More info: https://pkg.go.dev/vuln/GO-2026-6859
+  Standard library
+    Found in: net/http@go1.27.1
+    Fixed in: net/http@go1.27.4
+    Example traces found:
+      #1: store.go:7:2: review.init calls sqlite.init, which eventually calls http.CanonicalHeaderKey
+      …
+Your code is affected by 7 vulnerabilities from the Go standard library.
+This scan also found 6 vulnerabilities in packages you import and 2
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.</code></pre>
+<p>Both versions are "affected", because the finding is in the <strong>Go toolchain</strong> (1.27.1 on this laptop), not in either app's code. The fix is a toolchain upgrade and a rebuild. That is A03 in one line: code review would never find it, and the fixed code inherits it.</p>
+
+<h3>What the tools could not find</h3>
+<ul>
+  <li><strong>The hard-coded <code>adminPassword</code></strong> was not flagged by gosec in this run. Use a dedicated secret scanner in CI as well, and keep secrets in a <a href="#secrets-management">secrets manager</a>.</li>
+  <li><strong>Access rules (A01):</strong> the IDOR and the unauthenticated <code>/search</code>. Only tests acting as two users, or none, find them.</li>
+  <li><strong>Design (A06):</strong> no tool knows that a coupon should be redeemable once, or that a report export needs a rate limit.</li>
+  <li><strong>Failing open (A10):</strong> <code>if err == nil &amp;&amp; !ok</code> is valid, vet-clean Go. G104 catches ignored errors, not wrong decisions about them.</li>
+</ul>
+
+<h2>Defaults to start with</h2>
+<ul>
+  <li><strong>Own <code>http.ServeMux</code></strong>, an <code>http.Server</code> with read, write and idle timeouts, and request body limits.</li>
+  <li><strong>Deny-by-default middleware</strong> for authentication; ownership in every query (<code>WHERE id = ? AND owner = ?</code>); 404 for "not yours".</li>
+  <li><strong>Placeholders for all SQL</strong>; <code>exec.Command</code> with an argument list, never <code>sh -c</code>.</li>
+  <li><strong><code>crypto/rand</code> for tokens, bcrypt or Argon2id for passwords</strong>, TLS everywhere, secrets from a secrets manager.</li>
+  <li><strong>One error helper:</strong> log the detail, return a generic message, fail closed on security checks.</li>
+  <li><strong>Structured security logs</strong> with alerts that have an owner.</li>
+  <li><strong>CI gates:</strong> <code>go vet</code>, gosec, govulncheck, the attack battery, and a toolchain and dependency update policy.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong><ul>
+  <li>Use the Top 10 as ten review questions, each with an automated check where one exists, and run those checks on every commit.</li>
+  <li>gosec found 8 issues in the flawed service and 0 in the fixed one, but missed the IDOR, the missing auth on a route and the hard-coded password: tests that act like an attacker are not optional.</li>
+  <li>A01, A06, A09 and the decision logic of A10 need people: threat models, design reviews and failure-path tests.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#broken-access-control">Broken Access Control</a> · <a href="#injection">Injection</a> · <a href="#software-supply-chain-failures">Software Supply Chain Failures</a> · <a href="#insecure-design">Insecure Design</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a> · <a href="#real-world-auth-encryption-stack">Real-World Auth &amp; Encryption Stack</a></p>
+`;
