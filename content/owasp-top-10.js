@@ -1191,3 +1191,154 @@ login ok user=admin ip=203.0.113.7
 <p><strong>Related:</strong> <a href="#logging">Logging</a> · <a href="#alerts">Alerts</a> · <a href="#monitoring">Monitoring</a> · <a href="#observability">Observability</a> · <a href="#production-incidents">Production Incidents</a> · <a href="#authentication-failures">Authentication Failures</a></p>
 `;
 
+CONTENT["mishandling-of-exceptional-conditions"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A10:2025, #10, and new in 2025.</strong> This category is about what your code does when something goes wrong: a dependency is down, a value is missing, a panic happens halfway through. The bug is not the failure itself. It is reacting to it badly: letting the request through, leaking internals, or leaving half-written state behind. Think of a door with an electric lock: when the power fails, it should stay locked, not swing open.</p>
+
+<h2>What it is</h2>
+<p>OWASP describes the category as software that fails to <em>prevent</em>, <em>detect</em> or <em>respond</em> to unusual situations, leading to crashes, unexpected behavior and vulnerabilities. Its rule of thumb: whenever an application is unsure what to do next, an exceptional condition was mishandled.</p>
+<p><strong>What changed vs 2021:</strong> this is a brand new category. OWASP maps 24 CWEs to it. Some of them used to sit under general "poor code quality", which OWASP found too broad to give useful guidance. Notable CWEs are CWE-209 (error message with sensitive information), CWE-234 (missing parameter), CWE-274 (insufficient privileges), CWE-476 (NULL pointer dereference) and CWE-636 (not failing securely, "failing open").</p>
+<ul>
+  <li><strong>Failing open:</strong> the authorization service times out, and the code treats "no answer" as "allowed".</li>
+  <li><strong>Leaking internals:</strong> a database error or a stack trace goes straight into the HTTP response. An attacker triggers errors on purpose to learn table names and build a better <a href="#sql-injection">SQL injection</a>.</li>
+  <li><strong>Unchecked errors:</strong> <code>rows.Scan(&amp;x)</code> with the error ignored, so the code goes on with a zero value.</li>
+  <li><strong>Inconsistent state after partial failure:</strong> a transfer debits one account, the network drops, and the credit never happens and is never rolled back.</li>
+  <li><strong>Resource exhaustion:</strong> an error path skips cleanup, so each failed upload leaks a file handle or lock until the service stops.</li>
+</ul>
+
+<h2>How it happens</h2>
+<p>The same event, a dependency failing or a handler panicking, has a safe and an unsafe outcome. The difference is one <code>if</code> and one <code>recover</code>.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 440" role="img" aria-label="A delete request asks a policy service, which returns 500. The fail-open check lets it through and the invoice is deleted; the fail-closed check returns 503 and alerts. Below, a handler panic: the leaky recover sends the stack trace to the client, the safe recover logs it and returns a generic 500.">
+  <defs><marker id="arr-mec-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="22" width="180" height="56" rx="8"/>
+  <text x="110" y="45" text-anchor="middle" class="title">DELETE invoice 42</text>
+  <text x="110" y="64" text-anchor="middle" class="small">user: mallory</text>
+  <path class="line" d="M200 50 H258" marker-end="url(#arr-mec-1)"/>
+  <rect class="box accent" x="260" y="22" width="220" height="56" rx="8"/>
+  <text x="370" y="45" text-anchor="middle" class="title">Allowed(user, "delete")</text>
+  <text x="370" y="64" text-anchor="middle" class="small">calls the policy service</text>
+  <path class="line" d="M480 50 H538" marker-end="url(#arr-mec-1)"/>
+  <rect class="box bad" x="540" y="22" width="220" height="56" rx="8"/>
+  <text x="650" y="45" text-anchor="middle" class="title">policy service down</text>
+  <text x="650" y="64" text-anchor="middle" class="small">500 or timeout: err != nil</text>
+  <path class="line" d="M650 78 V105"/>
+  <path class="line bad" d="M650 105 H200 V133" marker-end="url(#arr-mec-1)"/>
+  <path class="line ok" d="M580 105 V133" marker-end="url(#arr-mec-1)"/>
+  <rect class="box bad" x="20" y="135" width="360" height="70" rx="8"/>
+  <text x="200" y="157" text-anchor="middle" class="title">fail open (vulnerable)</text>
+  <text x="200" y="177" text-anchor="middle">if err == nil &amp;&amp; !ok { deny }</text>
+  <text x="200" y="195" text-anchor="middle" class="small">the error matches no branch and falls through</text>
+  <rect class="box ok" x="400" y="135" width="360" height="70" rx="8"/>
+  <text x="580" y="157" text-anchor="middle" class="title">fail closed (fixed)</text>
+  <text x="580" y="177" text-anchor="middle">if err != nil { deny }</text>
+  <text x="580" y="195" text-anchor="middle" class="small">only an explicit "yes" lets the request through</text>
+  <path class="line bad" d="M200 205 V231" marker-end="url(#arr-mec-1)"/>
+  <path class="line ok" d="M580 205 V231" marker-end="url(#arr-mec-1)"/>
+  <rect class="box bad" x="20" y="233" width="360" height="44" rx="8"/>
+  <text x="200" y="260" text-anchor="middle" class="title">200: invoice deleted</text>
+  <rect class="box ok" x="400" y="233" width="360" height="44" rx="8"/>
+  <text x="580" y="260" text-anchor="middle" class="title">503 + log + alert</text>
+  <path class="line dashed" d="M20 292 H760" style="stroke: var(--line)"/>
+  <rect class="box accent" x="290" y="306" width="200" height="40" rx="8"/>
+  <text x="390" y="331" text-anchor="middle" class="title">a handler panics</text>
+  <path class="line bad" d="M290 326 H200 V366" marker-end="url(#arr-mec-1)"/>
+  <path class="line ok" d="M490 326 H580 V366" marker-end="url(#arr-mec-1)"/>
+  <rect class="box bad" x="20" y="368" width="360" height="56" rx="8"/>
+  <text x="200" y="391" text-anchor="middle" class="title">leaky recover (CWE-209)</text>
+  <text x="200" y="410" text-anchor="middle" class="small">panic text and stack trace sent to the client</text>
+  <rect class="box ok" x="400" y="368" width="360" height="56" rx="8"/>
+  <text x="580" y="391" text-anchor="middle" class="title">safe recover</text>
+  <text x="580" y="410" text-anchor="middle" class="small">detail goes to the log; client gets "internal error"</text>
+</svg>
+<figcaption>Top: the error path decides who wins when a dependency fails. Bottom: the panic path decides what an attacker learns.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr>
+  <tr><td><strong>Failing open</strong> (CWE-636)</td><td>Auth, quota or fraud check errors out and the request continues</td><td>Make "deny" the default; only an explicit success proceeds. Return 503, not 200.</td></tr>
+  <tr><td><strong>Sensitive error messages</strong> (CWE-209, CWE-550)</td><td>SQL error text or a stack trace in the response body</td><td>Generic message to the client, full detail in the server log (with a request ID to link them)</td></tr>
+  <tr><td><strong>Unchecked errors</strong> (CWE-252, CWE-391)</td><td><code>rows.Scan(&amp;v)</code> or <code>f.Close()</code> on a written file, error ignored</td><td>Handle every error where it happens; let gosec (G104) or errcheck flag the rest in CI</td></tr>
+  <tr><td><strong>Uncaught panic</strong> (CWE-248, CWE-476)</td><td>Nil map write or index out of range; a panic in a goroutine you started kills the whole process</td><td>Recover middleware at the edge; a <code>recover</code> in every long-lived goroutine you start</td></tr>
+  <tr><td><strong>No cleanup on error</strong> (CWE-460)</td><td>Upload fails after taking a lock or temp file; neither is released</td><td><code>defer</code> the release right after you acquire; limits and quotas on everything</td></tr>
+  <tr><td><strong>Partial failure</strong> (CWE-754, CWE-755)</td><td>Debit done, credit failed, no rollback; a retry pays twice</td><td>One DB transaction that rolls back fully; <a href="#idempotency">idempotency keys</a> for retries; sagas across services</td></tr>
+  <tr><td><strong>Missing or extra parameters</strong> (CWE-234, CWE-235)</td><td>An empty <code>owner</code> filter is skipped and the query returns everyone's rows</td><td>Validate presence and shape strictly; reject unknown or duplicate parameters</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>An invoice-delete handler asks a policy service for permission. The vulnerable version only blocks on a clear "no". When the policy service is down, <code>err != nil</code>, so neither branch denies and the delete goes ahead. The fixed version checks the error first. The policy client itself uses a 500 ms <a href="#timeouts">timeout</a> and treats any unexpected status as an error, never as a "yes".</p>
+<pre><code>// DeleteFailOpen: only a clear "no" blocks. An error falls through. BAD.
+func DeleteFailOpen(policyURL string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ok, err := Allowed(r.Context(), policyURL, r.Header.Get("X-User"), "delete")
+		if err == nil &amp;&amp; !ok {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fmt.Fprintln(w, "deleted invoice 42")
+	}
+}
+// DeleteFailClosed: only a clear "yes" proceeds. GOOD.
+func DeleteFailClosed(policyURL string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ok, err := Allowed(r.Context(), policyURL, r.Header.Get("X-User"), "delete")
+		if err != nil {
+			slog.Error("authz check failed", "err", err)
+			http.Error(w, "authorization unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !ok {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fmt.Fprintln(w, "deleted invoice 42")
+	}
+}</code></pre>
+<p>For panics: Go's <code>net/http</code> server already recovers a panicking handler, logs it and drops the connection. Many teams add their own middleware to return a proper 500, and that is where stack traces leak. The safe version logs the detail and sends a generic body. It re-panics <code>http.ErrAbortHandler</code>, the sentinel <code>net/http</code> uses to abort a response on purpose.</p>
+<pre><code>// RecoverSafe logs the detail server-side and sends a generic 500. GOOD.
+func RecoverSafe(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			v := recover()
+			if v == nil {
+				return
+			}
+			if v == http.ErrAbortHandler { // net/http's own "abort" signal: re-panic
+				panic(v)
+			}
+			slog.Error("panic", "path", r.URL.Path, "panic", v, "stack", string(debug.Stack()))
+			http.Error(w, "internal error", http.StatusInternalServerError)
+		}()
+		next.ServeHTTP(w, r)
+	})
+}</code></pre>
+<p>The test points the handlers at two <code>httptest</code> policy servers: one that answers every call with a 500, and a healthy one that says "no". It then sends a request that makes a handler index past the end of a slice, through both recover middlewares. Real output (pinned in an <code>Example</code> test, <code>go test</code> passes):</p>
+<pre><code># Example in mec_test.go, pinned // Output: (go test passes)
+200 deleted invoice 42
+503 authorization unavailable
+403 forbidden
+500 panic: runtime error: index out of range [3] with length 1
+  stack trace in body: true | file paths: true
+500 internal error
+  stack trace in body: false</code></pre>
+<p>Line 1 is the bug: mallory deleted an invoice only because the policy service was down. Lines 2 and 3 show fail-closed: an outage gives 503, a real "no" gives 403. The leaky middleware sends the panic text plus the goroutine stack, with source file paths and line numbers. The safe one sends two words. Real-world scenario (hypothetical): an attacker who notices that a fraud check fails open simply floods the fraud service until it times out, then places orders while it is overloaded.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+  <li><strong>Fail closed on security decisions.</strong> Write the check as "proceed only if <code>err == nil &amp;&amp; ok</code>". The common mistake is <code>if err == nil &amp;&amp; !ok { deny }</code>, which looks the same in review.</li>
+  <li><strong>Handle errors where they happen.</strong> OWASP warns against handling them late or too high in the call chain. In Go, never drop an error with <code>_</code> on a path that matters; run gosec or errcheck in CI.</li>
+  <li><strong>Show users a generic message, log the detail.</strong> No SQL errors, stack traces or file paths in responses. Return a request ID so support can find the log line.</li>
+  <li><strong>Have one global safety net.</strong> A single recover middleware and one error-to-response function, not a different style per handler. OWASP calls for one consistent approach to errors, logging and alerting.</li>
+  <li><strong>Roll back the whole transaction.</strong> If a multi-step change fails halfway, undo every step and start over; don't try to repair state midway. Make retries safe with <a href="#idempotency">idempotency</a>.</li>
+  <li><strong>Put a limit on everything.</strong> <a href="#timeouts">Timeouts</a>, request size limits, <a href="#rate-limiting">rate limits</a>, quotas, <a href="#backpressure">backpressure</a>. OWASP: nothing should be unlimited.</li>
+  <li><strong>Alert on error patterns.</strong> A spike in 4xx/5xx from one client is often someone probing your error handling; see <a href="#security-logging-and-alerting-failures">Security Logging and Alerting Failures</a>.</li>
+  <li><strong>Test the failure paths.</strong> Unit tests with a fake dependency that returns errors, timeouts and odd status codes. Most fail-open bugs are invisible until the dependency actually fails.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong><ul>
+  <li>A10:2025 is new: it covers how code reacts to errors, missing values, panics and partial failure, not the failures themselves.</li>
+  <li>When a security check can't get an answer, the answer is "no": 503 or 403, never 200.</li>
+  <li>Errors go to the log in full and to the client in a generic form; changes that fail halfway roll back completely.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#timeouts">Timeouts</a> · <a href="#circuit-breakers">Circuit Breakers</a> · <a href="#retries">Retries</a> · <a href="#backpressure">Backpressure</a> · <a href="#idempotency">Idempotency</a> · <a href="#broken-access-control">Broken Access Control</a></p>
+`;
