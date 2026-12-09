@@ -918,3 +918,139 @@ alice  real pw: 429 too many attempts, try again later</code></pre>
 <p><strong>Related:</strong> <a href="#oauth">OAuth</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#rate-limiting">Rate Limiting</a> · <a href="#iam">IAM</a> · <a href="#broken-access-control">Broken Access Control</a> · <a href="#security-logging-and-alerting-failures">Security Logging and Alerting Failures</a></p>
 `;
 
+CONTENT["software-or-data-integrity-failures"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A08:2025, #8.</strong> The app trusts code or data it never verified: a cookie, a serialized object, a CDN script, an update or a build artifact. Like a bank that cashes any cheque that <em>looks</em> right without checking the signature. The fix is always the same shape: check a signature, MAC or hash before you trust it.</p>
+
+<h2>What it is</h2>
+<p>OWASP describes this category as failing to keep trust boundaries and to verify the integrity of software, code and data. It stays at #8. The only change from 2021 is a clarified name: "Software <em>and</em> Data Integrity Failures" became "Software <em>or</em> Data Integrity Failures". It sits below <a href="#software-supply-chain-failures">Software Supply Chain Failures</a> (A03): A03 is about the whole chain of what you depend on and build; A08 is the specific moment where your code accepts something as genuine without checking. Examples:</p>
+<ul>
+<li><strong>Client-side state trusted by the server</strong>: a <code>role=user</code> cookie, a hidden price field or a serialized session the browser can edit.</li>
+<li><strong>Insecure deserialization</strong>: turning attacker-controlled bytes into objects in a format that can run code or set any field.</li>
+<li><strong>Scripts or plugins from untrusted places</strong>: a CDN script with no Subresource Integrity hash, a plugin from an unofficial site.</li>
+<li><strong>Auto-updates without signature checks</strong>: firmware or app updates installed because they came from the "right" URL.</li>
+<li><strong>CI/CD that accepts unreviewed code or config</strong>, so whoever can push to the pipeline can ship to production.</li>
+</ul>
+
+<h2>How it happens</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 270" role="img" aria-label="Three untrusted inputs, a cookie or serialized state, a CDN script or plugin, and an update or CI artifact, reach a trust boundary. Without an integrity check they are trusted as-is, leading to privilege escalation, code execution or malware. With an HMAC, signature or SRI hash check, tampered input is rejected.">
+  <defs><marker id="arr-sdi-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="20" width="220" height="60" rx="8"/>
+  <text x="130" y="45" text-anchor="middle" class="title">cookie / serialized state</text>
+  <text x="130" y="65" text-anchor="middle" class="small">role=user edited to role=admin</text>
+  <rect class="box" x="20" y="105" width="220" height="60" rx="8"/>
+  <text x="130" y="130" text-anchor="middle" class="title">CDN script / plugin</text>
+  <text x="130" y="150" text-anchor="middle" class="small">file swapped on the third party</text>
+  <rect class="box" x="20" y="190" width="220" height="60" rx="8"/>
+  <text x="130" y="215" text-anchor="middle" class="title">update / CI artifact</text>
+  <text x="130" y="235" text-anchor="middle" class="small">built from unreviewed code</text>
+  <path class="line" d="M240 50 L298 115" marker-end="url(#arr-sdi-1)"/>
+  <path class="line" d="M240 135 H298" marker-end="url(#arr-sdi-1)"/>
+  <path class="line" d="M240 220 L298 155" marker-end="url(#arr-sdi-1)"/>
+  <rect class="box accent" x="300" y="95" width="180" height="80" rx="8"/>
+  <text x="390" y="122" text-anchor="middle" class="title">trust boundary</text>
+  <text x="390" y="144" text-anchor="middle" class="small">is it what we produced</text>
+  <text x="390" y="160" text-anchor="middle" class="small">or approved?</text>
+  <path class="line bad" d="M480 115 L528 75" marker-end="url(#arr-sdi-1)"/>
+  <text x="476" y="86" text-anchor="end" class="small">no check</text>
+  <path class="line ok" d="M480 155 L528 195" marker-end="url(#arr-sdi-1)"/>
+  <text x="476" y="194" text-anchor="end" class="small">verify</text>
+  <rect class="box bad" x="530" y="30" width="230" height="80" rx="8"/>
+  <text x="645" y="55" text-anchor="middle" class="title">trusted as-is</text>
+  <text x="645" y="76" text-anchor="middle" class="small">admin access, code execution,</text>
+  <text x="645" y="93" text-anchor="middle" class="small">malware in every install</text>
+  <rect class="box ok" x="530" y="160" width="230" height="80" rx="8"/>
+  <text x="645" y="185" text-anchor="middle" class="title">HMAC / signature / hash</text>
+  <text x="645" y="206" text-anchor="middle" class="small">matches: accept</text>
+  <text x="645" y="223" text-anchor="middle" class="small">tampered: reject (403, refuse)</text>
+</svg>
+<figcaption>Different inputs, one rule: anything that crossed a boundary you don't control must prove it is unchanged before you act on it.</figcaption>
+</figure>
+
+<table>
+<thead><tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr></thead>
+<tbody>
+<tr><td>Cookie trusted without integrity check (CWE-565)</td><td><code>role=admin</code> typed into DevTools</td><td>Keep state server side (session ID), or MAC/sign the cookie and verify it</td></tr>
+<tr><td>Deserialization of untrusted data (CWE-502)</td><td>Serialized user state passed between services, leading to remote code execution</td><td>Accept only plain data formats (JSON) into fixed types; sign anything you must round-trip</td></tr>
+<tr><td>Mass assignment (CWE-915)</td><td><code>json.Unmarshal</code> into a <code>User</code> struct that has an <code>IsAdmin</code> field</td><td>Decode into a request DTO with only the allowed fields; copy them over explicitly</td></tr>
+<tr><td>Untrusted functionality included (CWE-829)</td><td><code>&lt;script src=&quot;https://cdn…/lib.js&quot;&gt;</code> with no hash</td><td>Self-host, or add an <code>integrity=&quot;sha384-…&quot;</code> SRI attribute</td></tr>
+<tr><td>Code downloaded without integrity check (CWE-494)</td><td>Device installs any firmware served from the update URL</td><td>Verify a signature against a pinned public key before installing</td></tr>
+<tr><td>Pipeline accepts unreviewed changes</td><td>Anyone with push rights can edit the deploy job</td><td>Required reviews, protected branches, least-privilege CI tokens; see <a href="#ci-cd">CI/CD</a></td></tr>
+</tbody>
+</table>
+
+<h2>Example</h2>
+<p>Hypothetical scenario: an internal tool stores the user's role in a plain cookie, and a curious employee edits it in DevTools and opens the admin panel. The fix signs the value with HMAC-SHA256 and compares MACs with <code>hmac.Equal</code>, which takes the same time whether the first or last byte differs.</p>
+<pre><code>// Vulnerable: the server believes whatever role the browser sends back.
+func AdminLeaky(w http.ResponseWriter, r *http.Request) {
+	c, err := r.Cookie("role")
+	if err != nil || c.Value != "admin" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	fmt.Fprintln(w, "admin panel")
+}
+
+// Sign returns "value.MAC" so the server can later prove it wrote value.
+func Sign(key []byte, value string) string {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(value))
+	return value + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+func Verify(key []byte, signed string) (string, bool) {
+	value, sig, ok := strings.Cut(signed, ".")
+	got, err := base64.RawURLEncoding.DecodeString(sig)
+	if !ok || err != nil {
+		return "", false
+	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(value))
+	return value, hmac.Equal(got, m.Sum(nil)) // constant-time compare
+}
+
+// Fixed: the role only counts if its MAC checks out.
+func Admin(key []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie("role")
+		if err != nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		role, ok := Verify(key, c.Value)
+		if !ok || role != "admin" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fmt.Fprintln(w, "admin panel")
+	}
+}</code></pre>
+<p>Output of the <code>Example</code> test (real run, <code>go test</code>, using <code>httptest</code>; the key is 32 random bytes made at runtime). The attacker can read the MAC of <code>user</code>, but can't make one for <code>admin</code> without the key:</p>
+<pre><code>leaky, role=user:    403 forbidden
+leaky, role=admin:   200 admin panel
+fixed, issued user:  403 forbidden
+fixed, forged admin: 403 forbidden
+fixed, no MAC:       403 forbidden
+fixed, real admin:   200 admin panel</code></pre>
+<p>A MAC proves the server wrote the value; it doesn't hide it or stop replay. Real session cookies also sign an expiry and the user ID, and usually it's simpler to keep the role on the server and give the browser only a random session ID. Signed tokens such as JWTs follow the same rule; see <a href="#jwt-rotation">JWT Rotation</a> for key handling.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+<li><strong>Verify, don't assume.</strong> Use signatures, MACs or hashes for anything that crosses a trust boundary: cookies, tokens, webhooks, updates, artifacts. Coming from the "right" URL is not proof.</li>
+<li><strong>Prefer server-side state.</strong> A random session ID that points to server data can't be edited into something else. Hidden fields and cookies are user input.</li>
+<li><strong>Compare MACs in constant time.</strong> Use <code>hmac.Equal</code>, never <code>==</code> or <code>bytes.Equal</code>, which can stop at the first differing byte.</li>
+<li><strong>Don't deserialize untrusted data into rich objects.</strong> In Go, <code>encoding/json</code> into a narrow request type is fine; decoding straight into a domain model invites mass assignment.</li>
+<li><strong>Pin third-party scripts.</strong> SRI hashes on CDN scripts, or self-host them.</li>
+<li><strong>Sign releases and verify before running.</strong> Sigstore/cosign signs container images and blobs; SLSA provenance records how an artifact was built. More in <a href="#software-supply-chain-failures">Software Supply Chain Failures</a>.</li>
+<li><strong>Protect the pipeline.</strong> Code and config changes need review; CI secrets are scoped to the job; only trusted repositories feed dependency managers.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong><ul>
+<li>Anything the client holds, the client can change. Trust it only after a cryptographic check, or keep it on the server.</li>
+<li>One pattern covers cookies, scripts, updates and builds: verify a signature, MAC or hash at the boundary, and reject on mismatch.</li>
+<li>A08 is the "check" step; A03 is the wider chain. Most fixes need both.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#ci-cd">CI/CD</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#csrf">CSRF</a> · <a href="#dependency-hell">Dependency Hell</a> · <a href="#software-supply-chain-failures">Software Supply Chain Failures</a> · <a href="#secrets-management">Secrets Management</a></p>
+`;
+
