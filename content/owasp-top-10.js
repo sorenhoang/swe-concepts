@@ -782,3 +782,139 @@ safe: 1 of 2 redemptions accepted, credited 50</code></pre>
 
 <p><strong>Related:</strong> <a href="#race-conditions">Race Conditions</a> · <a href="#idempotency">Idempotency</a> · <a href="#rate-limiting">Rate Limiting</a> · <a href="#optimistic-locking">Optimistic Locking</a> · <a href="#distributed-locks">Distributed Locks</a> · <a href="#broken-access-control">Broken Access Control</a></p>
 `;
+CONTENT["authentication-failures"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A07:2025, #7.</strong> The app can't reliably tell a real user from someone holding a stolen or guessed password, or it keeps trusting a session after it should have ended. Think of a front desk that says "no guest by that name" to strangers, never notices one person trying 10,000 keys, and never collects keys at checkout.</p>
+
+<h2>What it is</h2>
+<p>Authentication Failures covers everything between "who are you?" and "you are logged out": passwords, MFA, recovery and sessions. It keeps the same #7 rank as in 2021. The 2021 name was <em>Identification and Authentication Failures</em>; OWASP shortened it in 2025 to better reflect the 36 CWEs mapped to it. OWASP notes that standard frameworks have helped, but the category stays in the list. Typical cases from the OWASP page:</p>
+<ul>
+<li><strong>Automated attacks are allowed</strong>: credential stuffing (pairs leaked from other sites), password spraying (one common password across many accounts) and brute force aren't blocked quickly.</li>
+<li><strong>Weak passwords are accepted</strong>: default, well-known or already-breached passwords, and default admin accounts shipped with the product.</li>
+<li><strong>MFA is missing or ineffective</strong>, or there is a weak fallback when it isn't available.</li>
+<li><strong>Weak recovery</strong>: "forgot password" flows built on knowledge-based answers that can't be made safe.</li>
+<li><strong>Session mistakes</strong>: session IDs in URLs, the same ID reused after login (session fixation), or sessions and SSO tokens not invalidated on logout or after inactivity.</li>
+</ul>
+
+<h2>How it happens</h2>
+<figure class="diagram">
+<svg viewBox="0 0 780 310" role="img" aria-label="An attacker with a breached password list and many IPs hits a login endpoint. The vulnerable login answers differently for unknown users and allows unlimited tries, so usernames leak and stuffing succeeds. The fixed login limits per IP and per account, uses one message, and adds MFA, so the attacker gets uniform 401s, then 429s, and an alert fires.">
+  <defs><marker id="arr-authf-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box" x="20" y="115" width="150" height="80" rx="8"/>
+  <text x="95" y="142" text-anchor="middle" class="title">attacker</text>
+  <text x="95" y="162" text-anchor="middle" class="small">breached password list</text>
+  <text x="95" y="180" text-anchor="middle" class="small">+ many botnet IPs</text>
+  <path class="line bad" d="M170 140 L228 82" marker-end="url(#arr-authf-1)"/>
+  <path class="line ok" d="M170 170 L228 228" marker-end="url(#arr-authf-1)"/>
+  <rect class="box bad" x="230" y="25" width="230" height="100" rx="8"/>
+  <text x="345" y="50" text-anchor="middle" class="title">vulnerable login</text>
+  <text x="345" y="72" text-anchor="middle" class="small">"no such user" vs "wrong password"</text>
+  <text x="345" y="90" text-anchor="middle" class="small">unlimited tries, password only</text>
+  <text x="345" y="108" text-anchor="middle" class="small">session ID kept after login</text>
+  <path class="line bad" d="M460 75 H518" marker-end="url(#arr-authf-1)"/>
+  <rect class="box bad" x="520" y="25" width="240" height="100" rx="8"/>
+  <text x="640" y="50" text-anchor="middle" class="title">account takeover</text>
+  <text x="640" y="72" text-anchor="middle" class="small">valid usernames leaked</text>
+  <text x="640" y="90" text-anchor="middle" class="small">reused passwords found</text>
+  <text x="640" y="108" text-anchor="middle" class="small">nobody notices</text>
+  <rect class="box ok" x="230" y="170" width="230" height="120" rx="8"/>
+  <text x="345" y="195" text-anchor="middle" class="title">fixed login</text>
+  <text x="345" y="217" text-anchor="middle" class="small">limit per IP and per account</text>
+  <text x="345" y="235" text-anchor="middle" class="small">one message for every failure</text>
+  <text x="345" y="253" text-anchor="middle" class="small">MFA + breached-password check</text>
+  <text x="345" y="271" text-anchor="middle" class="small">new session ID after login</text>
+  <path class="line ok" d="M460 230 H518" marker-end="url(#arr-authf-1)"/>
+  <rect class="box ok" x="520" y="170" width="240" height="120" rx="8"/>
+  <text x="640" y="195" text-anchor="middle" class="title">attack stalls</text>
+  <text x="640" y="217" text-anchor="middle" class="small">401 invalid username or password</text>
+  <text x="640" y="235" text-anchor="middle" class="small">429 after a few tries</text>
+  <text x="640" y="253" text-anchor="middle" class="small">a stolen password alone isn't enough</text>
+  <text x="640" y="271" text-anchor="middle" class="small">failures logged, alert fires</text>
+</svg>
+<figcaption>Same attacker, same password list. The vulnerable login is a "password oracle"; the fixed one gives nothing away and slows every guess.</figcaption>
+</figure>
+
+<table>
+<thead><tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr></thead>
+<tbody>
+<tr><td>Automated guessing (CWE-287, improper authentication)</td><td>Credential stuffing from 5,000 IPs against <code>/login</code></td><td>Throttle per account <em>and</em> per IP, progressive delays, MFA; see <a href="#rate-limiting">Rate Limiting</a></td></tr>
+<tr><td>Account enumeration</td><td>"No such user" vs "wrong password", or a signup form that says "email taken"</td><td>Same message and status for every failure; similar timing (run the hash check even for unknown users)</td></tr>
+<tr><td>Default or hard-coded credentials (CWE-798, CWE-259)</td><td><code>admin/admin</code> on an admin panel; a password in the source</td><td>Never ship defaults; force a change on first use; secrets in a manager</td></tr>
+<tr><td>Weak or breached passwords</td><td><code>Summer2025!</code> accepted because it meets complexity rules</td><td>Check new passwords against breached and worst-password lists; follow NIST SP 800-63B; no forced periodic rotation</td></tr>
+<tr><td>Session fixation (CWE-384)</td><td>Session ID set before login stays valid after login</td><td>Issue a new random session ID at login; keep IDs out of URLs; <code>Secure</code>, <code>HttpOnly</code> cookies</td></tr>
+<tr><td>Sessions that never die</td><td>Logout only clears the cookie; SSO session stays open on a shared PC</td><td>Invalidate server side on logout, idle and absolute timeouts</td></tr>
+<tr><td>Token intent not checked</td><td>A JWT for service A accepted by service B</td><td>Verify <code>iss</code>, <code>aud</code>, scopes and expiry; see <a href="#jwt-rotation">JWT Rotation</a></td></tr>
+</tbody>
+</table>
+
+<h2>Example</h2>
+<p>Hypothetical scenario: a shop's login says "no such user" for unknown emails, so an attacker first filters a leaked list down to real customers, then replays their reused passwords from a botnet. The leaky handler, then the fixed one. <code>Limits</code> is a small map of <code>golang.org/x/time/rate</code> token buckets keyed by IP or username (here a bucket of 20 per IP and 5 per account, each refilling one token per minute).</p>
+<pre><code>// Vulnerable: two different messages tell the attacker which usernames exist.
+func LoginLeaky(users Users) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		hash, ok := users[r.FormValue("user")]
+		if !ok {
+			http.Error(w, "no such user", http.StatusUnauthorized)
+			return
+		}
+		if bcrypt.CompareHashAndPassword(hash, []byte(r.FormValue("pass"))) != nil {
+			http.Error(w, "wrong password", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintln(w, "welcome")
+	}
+}
+
+// Fixed: one message for every failure, and throttling per IP and per account.
+func Login(users Users, dummy []byte, perIP, perUser *Limits) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user := r.FormValue("user")
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if !perIP.Allow(ip) || !perUser.Allow(user) {
+			http.Error(w, "too many attempts, try again later", http.StatusTooManyRequests)
+			return
+		}
+		hash, ok := users[user]
+		if !ok {
+			hash = dummy // still run bcrypt so a missing user is not faster
+		}
+		if bcrypt.CompareHashAndPassword(hash, []byte(r.FormValue("pass"))) != nil || !ok {
+			http.Error(w, "invalid username or password", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintln(w, "welcome")
+	}
+}</code></pre>
+<p>Output of the <code>Example</code> test (real run, <code>go test</code>, using <code>httptest</code>). Five stuffing attempts come from five different IPs, so a per-IP limit alone would never trigger; the per-account bucket does:</p>
+<pre><code>leaky  bob/x:   401 no such user
+leaky  alice/x: 401 wrong password
+fixed  bob/x:   401 invalid username or password
+fixed  alice/x: 401 invalid username or password
+stuff  198.51.100.1: 401 invalid username or password
+stuff  198.51.100.2: 401 invalid username or password
+stuff  198.51.100.3: 401 invalid username or password
+stuff  198.51.100.4: 401 invalid username or password
+stuff  198.51.100.5: 429 too many attempts, try again later
+alice  real pw: 429 too many attempts, try again later</code></pre>
+<p>Look at the last line: the real user, with the right password, is blocked too. A hard per-account limit lets anyone lock out any user. That is why OWASP says to limit or <em>progressively delay</em> failed logins "without enabling denial of service": count only failures, add delay rather than a long block, offer a step-up (MFA or CAPTCHA) instead of a lockout, and alert on the spike.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+<li><strong>Use MFA where possible.</strong> It is what defeats credential stuffing once a password has leaked. Phishing-resistant factors (passkeys, security keys) beat SMS codes.</li>
+<li><strong>Don't build auth yourself.</strong> Prefer a well-tested identity provider or library (<a href="#oauth">OAuth</a> / OIDC) over custom login and session code.</li>
+<li><strong>One answer for all failures.</strong> "Invalid username or password" on login, and the same neutral reply on signup and password reset. People forget the reset and signup forms.</li>
+<li><strong>Throttle per account and per IP.</strong> Per IP alone misses botnets; per account alone can lock out real users. Count failures, add delays, log them and alert.</li>
+<li><strong>Screen passwords, don't torture users.</strong> Reject breached and common ones, allow long passphrases and password managers, skip forced rotation unless a breach is suspected.</li>
+<li><strong>Rotate session IDs at login and kill them at logout.</strong> Server-side invalidation on logout, idle timeout and absolute timeout, including SSO sessions.</li>
+<li><strong>Store passwords with a slow hash</strong> (bcrypt, scrypt, Argon2), never plain, encrypted or fast-hashed; see <a href="#cryptographic-failures">Cryptographic Failures</a>.</li>
+<li><strong>Check what a token is for.</strong> Verify issuer, audience, scope and expiry, not just the signature.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong><ul>
+<li>Attackers don't guess one password; they replay millions of leaked ones. MFA and throttling are the real defenses.</li>
+<li>Every different error message, status code or timing is a free oracle. Make failures look identical.</li>
+<li>Authentication isn't over at login: rotate the session ID then, and really end the session at logout.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#oauth">OAuth</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#rate-limiting">Rate Limiting</a> · <a href="#iam">IAM</a> · <a href="#broken-access-control">Broken Access Control</a> · <a href="#security-logging-and-alerting-failures">Security Logging and Alerting Failures</a></p>
+`;
+
