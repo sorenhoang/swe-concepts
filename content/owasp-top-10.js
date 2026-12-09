@@ -551,3 +551,103 @@ wrong password: crypto/bcrypt: hashedPassword is not the hash of the given passw
 
 <p><strong>Related:</strong> <a href="#tls">TLS</a> · <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#encryption-at-rest">Encryption at Rest</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#authentication-failures">Authentication Failures</a></p>
 `;
+CONTENT["injection"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A05:2025, #5.</strong> Injection happens when untrusted input reaches an interpreter (a SQL engine, a shell, a browser, an LDAP server, a template engine) and part of it runs as code. It is like reading a customer's note aloud to the bank teller, including the line "and also transfer 1,000 to me". The fix is always the same idea: keep data in a separate channel from commands.</p>
+
+<h2>What it is</h2>
+<p>OWASP describes an injection vulnerability as "an application flaw that allows untrusted user input to be sent to an interpreter", which then executes parts of that input as commands. In 2021 Injection was <strong>A03</strong>; in 2025 it drops two places to <strong>#5</strong>, with the same name. It still includes <strong>Cross-site Scripting</strong> (CWE-79), which was merged into Injection in 2021. OWASP's page says Injection "is one of the most tested categories with 100% of applications tested for some form of injection", and that it had the greatest number of CVEs of any category, with 37 CWEs mapped. XSS alone has more than 30k CVEs (frequent, lower impact) and SQL injection more than 14k (rarer, higher impact).</p>
+<ul>
+  <li><strong>SQL injection</strong> (CWE-89): a query built with string concatenation; <code>' OR '1'='1</code> returns every row. Deep dive: <a href="#sql-injection">SQL injection</a>.</li>
+  <li><strong>Cross-site scripting</strong> (CWE-79): user text rendered as HTML runs as script in another user's browser. Deep dive: <a href="#xss">XSS</a>.</li>
+  <li><strong>OS command injection</strong> (CWE-78, CWE-77): a file name or host name pasted into <code>sh -c</code>. The example below.</li>
+  <li><strong>NoSQL, ORM and LDAP injection</strong> (CWE-90): a JSON operator like <code>{"$ne": null}</code> in a Mongo filter, raw HQL, or <code>*)(uid=*</code> in an LDAP filter.</li>
+  <li><strong>Expression and template injection</strong> (CWE-917): user input evaluated by an expression language, or used as a template rather than passed into one. OWASP points to its separate LLM Top 10 for prompt injection.</li>
+</ul>
+
+<h2>How it happens</h2>
+<p>Every injection has the same shape: code and data are joined into one string, and the interpreter can't tell which part was meant to be data.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 300" role="img" aria-label="Vulnerable path: the name 'photo.png; echo INJECTED' is concatenated into a command string, sh -c splits it on the semicolon, and two commands run. Fixed path: the name is checked against an allowlist, then passed as one argv element with no shell, so a bad name is rejected and a good name reads one file.">
+  <defs><marker id="arr-inj-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <text x="10" y="24" class="title">Vulnerable: one string, parsed by a shell</text>
+  <rect class="box" x="10" y="38" width="170" height="56" rx="8"/><text x="95" y="61" text-anchor="middle">name =</text><text x="95" y="80" text-anchor="middle" class="small">"photo.png; echo INJECTED"</text>
+  <rect class="box bad" x="215" y="38" width="190" height="56" rx="8"/><text x="310" y="61" text-anchor="middle">"head -c 64 " + name</text><text x="310" y="80" text-anchor="middle" class="small">code and data in one string</text>
+  <rect class="box bad" x="440" y="38" width="130" height="56" rx="8"/><text x="505" y="61" text-anchor="middle">sh -c</text><text x="505" y="80" text-anchor="middle" class="small">splits on ;</text>
+  <rect class="box bad" x="605" y="38" width="165" height="56" rx="8"/><text x="687" y="61" text-anchor="middle" class="small">1: head -c 64 photo.png</text><text x="687" y="80" text-anchor="middle" class="small">2: echo INJECTED</text>
+  <path class="line bad" d="M180 66 H213" marker-end="url(#arr-inj-1)"/><path class="line bad" d="M405 66 H438" marker-end="url(#arr-inj-1)"/><path class="line bad" d="M570 66 H603" marker-end="url(#arr-inj-1)"/>
+
+  <text x="10" y="144" class="title">Fixed: validate, then pass data as data</text>
+  <rect class="box" x="10" y="158" width="170" height="56" rx="8"/><text x="95" y="181" text-anchor="middle">name =</text><text x="95" y="200" text-anchor="middle" class="small">any user input</text>
+  <rect class="box accent" x="215" y="158" width="190" height="56" rx="8"/><text x="310" y="181" text-anchor="middle">allowlist [A-Za-z0-9._-]</text><text x="310" y="200" text-anchor="middle" class="small">no leading - or .</text>
+  <rect class="box accent" x="440" y="158" width="130" height="56" rx="8"/><text x="505" y="181" text-anchor="middle">exec argv</text><text x="505" y="200" text-anchor="middle" class="small">no shell, then --</text>
+  <rect class="box ok" x="605" y="158" width="165" height="56" rx="8"/><text x="687" y="181" text-anchor="middle" class="small">bad name: rejected</text><text x="687" y="200" text-anchor="middle" class="small">good name: one file read</text>
+  <path class="line ok" d="M180 186 H213" marker-end="url(#arr-inj-1)"/><path class="line ok" d="M405 186 H438" marker-end="url(#arr-inj-1)"/><path class="line ok" d="M570 186 H603" marker-end="url(#arr-inj-1)"/>
+
+  <rect class="box muted" x="10" y="240" width="760" height="46" rx="8"/>
+  <text x="390" y="260" text-anchor="middle" class="small">Same fix, other interpreters: SQL uses placeholders (db.Query("... WHERE id = ?", id)), HTML uses html/template,</text>
+  <text x="390" y="276" text-anchor="middle" class="small">LDAP escapes filter values, templates are never built from user input.</text>
+</svg>
+<figcaption>The shell can't know that <code>; echo INJECTED</code> was meant to be part of a file name. Passing arguments as a list removes the parser from the path.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr>
+  <tr><td>SQL injection (CWE-89)</td><td><code>"SELECT * FROM users WHERE id = " + id</code></td><td>Placeholders (<code>?</code> / <code>$1</code>) in <code>database/sql</code>; allowlist column names for <code>ORDER BY</code></td></tr>
+  <tr><td>Cross-site scripting (CWE-79)</td><td>A comment rendered with <code>text/template</code> or <code>innerHTML</code></td><td><code>html/template</code> contextual escaping, a Content Security Policy (<a href="#xss">XSS</a>)</td></tr>
+  <tr><td>OS command injection (CWE-78)</td><td><code>exec.Command("sh", "-c", "convert " + name)</code></td><td>No shell: <code>exec.Command(bin, args...)</code>, allowlist input, <code>--</code> before user arguments</td></tr>
+  <tr><td>Argument (option) injection (CWE-88)</td><td>A "file name" of <code>--output=/etc/cron.d/x</code></td><td>Reject a leading <code>-</code>, end options with <code>--</code></td></tr>
+  <tr><td>NoSQL injection (CWE-943)</td><td>A JSON body field <code>{"$ne": null}</code> passed straight into a query filter</td><td>Decode into typed structs; build filters from typed values only</td></tr>
+  <tr><td>LDAP injection (CWE-90)</td><td><code>"(uid=" + user + ")"</code></td><td>Escape filter values (for example <code>ldap.EscapeFilter</code> in go-ldap)</td></tr>
+  <tr><td>Template / expression injection (CWE-917, CWE-1336)</td><td><code>template.New("x").Parse(userInput)</code></td><td>Templates are code: only data from users goes into <code>Execute</code></td></tr>
+</table>
+
+<h2>Example</h2>
+<p>An upload service shows a preview of a file by its name. The vulnerable version builds a shell command line; the fixed one validates the name and runs <code>head</code> directly with an argument list:</p>
+<pre><code>// Vulnerable: the file name is pasted into a shell command line.
+func PreviewUnsafe(dir, name string) (string, error) {
+	cmd := exec.Command("sh", "-c", "head -c 64 "+name)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+var safeName = regexp.MustCompile(&#96;^[A-Za-z0-9._-]+$&#96;)
+
+// Fixed: allowlist the name, no shell, and "--" ends the options.
+func PreviewSafe(dir, name string) (string, error) {
+	if !safeName.MatchString(name) || name[0] == '-' || name[0] == '.' {
+		return "", errors.New("invalid file name")
+	}
+	cmd := exec.Command("head", "-c", "64", "--", name)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}</code></pre>
+<p>An <code>Example</code> test writes <code>photo.png</code> into a temporary directory and calls both versions with a normal name and a harmless payload, then the safe one with an option-looking name. Pinned output from <code>go test</code>:</p>
+<pre><code>unsafe "photo.png" -&gt; "PNG-DATA&#92;n" err=&lt;nil&gt;
+safe   "photo.png" -&gt; "PNG-DATA&#92;n" err=&lt;nil&gt;
+unsafe "photo.png; echo INJECTED" -&gt; "PNG-DATA&#92;nINJECTED&#92;n" err=&lt;nil&gt;
+safe   "photo.png; echo INJECTED" -&gt; "" err=invalid file name
+safe   "--version" -&gt; err=invalid file name</code></pre>
+<p>The unsafe version ran a second command the attacker chose. With <code>; curl … | sh</code> instead of <code>echo</code>, that is remote code execution on the server. The safe version never starts a shell, so <code>;</code>, <code>$( )</code> and backticks are just characters; the allowlist rejects them anyway, and <code>--</code> means a name can never be read as a flag.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+  <li><strong>Separate data from code.</strong> Use the API that takes data as a parameter: SQL placeholders, an argv list, <code>html/template</code>. This is OWASP's preferred option; escaping is the fallback, and OWASP calls it error-prone.</li>
+  <li><strong>Avoid the interpreter altogether.</strong> Need to resize an image? Use an image library instead of a shell-out. No shell means no shell injection.</li>
+  <li><strong>Allowlist, don't blocklist.</strong> Define what a valid value looks like (<code>^[A-Za-z0-9._-]+$</code>, a UUID, an enum) and reject the rest. Blocklisting <code>;</code> misses <code>|</code>, <code>&amp;&amp;</code>, newlines and <code>$( )</code>.</li>
+  <li><strong>Identifiers can't be parameterized.</strong> Table names, column names and sort directions must come from an allowlist map, never from the request.</li>
+  <li><strong>Watch for second-order injection.</strong> Data that was safely stored and later concatenated into a query or command is still untrusted.</li>
+  <li><strong>ORMs are not a full guarantee.</strong> Raw-query helpers and string-built filters bring the bug back. So do stored procedures that concatenate.</li>
+  <li><strong>Test and scan.</strong> <code>gosec</code> flags SQL string building and <code>exec.Command</code> with variable input; fuzz handlers with payloads. A <a href="#waf">WAF</a> is a backstop, not a fix.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Injection = untrusted data reaching an interpreter in the same string as code; XSS is part of this category.</li>
+  <li>The fix is structural: placeholders, argv lists, contextual templates. Validation and escaping are extra layers.</li>
+  <li><code>sh -c "head -c 64 " + name</code> ran <code>echo INJECTED</code>; <code>exec.Command("head", …, "--", name)</code> plus an allowlist did not.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#sql-injection">SQL Injection</a> · <a href="#xss">XSS</a> · <a href="#ssrf">SSRF</a> · <a href="#waf">WAF</a> · <a href="#real-world-web-defense-stack">Real-World Web Defense Stack</a></p>
+`;
