@@ -259,3 +259,184 @@ fixed GET /debug/pprof/goroutine?debug=1 404 "404 page not found"</code></pre>
 <p><strong>Related:</strong> <a href="#secrets-management">Secrets Management</a> · <a href="#kubernetes">Kubernetes</a> · <a href="#terraform">Terraform</a> · <a href="#waf">WAF</a> · <a href="#xss">XSS</a> · <a href="#real-world-security-review">Real-World Security Review</a></p>
 `;
 
+CONTENT["software-supply-chain-failures"] = `
+<p class="tldr"><strong>TL;DR</strong>: Software supply chain failures (A03:2025, #3) happen when something you did not write, but do ship, is vulnerable or malicious: a dependency, a base image, a build tool, a CI runner, a registry. You can lock your own front door and still be robbed through the delivery van. Defend by knowing exactly what you ship (SBOM), pinning and verifying it (checksums, signatures, provenance), and patching on a risk-based schedule.</p>
+
+<h2>What it is</h2>
+<p>A03 grew out of A06:2021 <em>Vulnerable and Outdated Components</em> (which started in 2013 as <em>Using Components with Known Vulnerabilities</em>). OWASP widened it <q>to include a broader scope of compromises</q> across the software ecosystem, build systems and distribution infrastructure. In the community survey, exactly 50% of respondents ranked it #1, even though few CVEs map to its CWEs. OWASP says its limited presence in the collected data is due to how hard it is to test for, and notes it has the highest average exploit and impact scores. Notable CWEs: CWE-1104 (unmaintained third-party components), CWE-1329 (component that cannot be updated), CWE-1395 (dependency on a vulnerable third-party component).</p>
+<ul>
+  <li><strong>Known-vulnerable or unmaintained dependencies</strong>, including transitive ones you never chose directly.</li>
+  <li><strong>Compromised packages</strong>: a maintainer account is taken over and a malicious version is published. OWASP cites the 2025 Shai-Hulud attack, <q>the first successful self-propagating npm worm</q>.</li>
+  <li><strong>Typosquatting and dependency confusion</strong>: a look-alike name, or a public package that shadows an internal one.</li>
+  <li><strong>Build and CI compromise</strong>: a poisoned build server or pipeline injects code into a signed release (OWASP cites SolarWinds).</li>
+  <li><strong>Unsigned, unverifiable artifacts</strong>: nobody can prove the image in production came from the commit that was reviewed.</li>
+</ul>
+
+<h2>How it happens</h2>
+<p>An attacker does not need your repository. Any link between "source someone reviewed" and "binary in production" works. Each link needs its own check:</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 290" role="img" aria-label="Pipeline from upstream package through registry and proxy, your build or CI, artifact, to production. Attack points in red below: hijacked or typosquatted package, tampered download, poisoned CI runner, swapped image. Matching checks in green above: pinning and govulncheck, go.sum and checksum database, isolated CI with reviewed changes and SLSA provenance, signature verification with cosign at deploy.">
+  <defs><marker id="arr-ssc-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box ok" x="10" y="14" width="140" height="56" rx="8"/>
+  <text x="80" y="38" text-anchor="middle" class="small">pin versions,</text>
+  <text x="80" y="54" text-anchor="middle" class="small">govulncheck, SBOM</text>
+  <rect class="box ok" x="210" y="14" width="140" height="56" rx="8"/>
+  <text x="280" y="38" text-anchor="middle" class="small">go.sum +</text>
+  <text x="280" y="54" text-anchor="middle" class="small">checksum database</text>
+  <rect class="box ok" x="410" y="14" width="140" height="56" rx="8"/>
+  <text x="480" y="38" text-anchor="middle" class="small">review, isolated CI,</text>
+  <text x="480" y="54" text-anchor="middle" class="small">SLSA provenance</text>
+  <rect class="box ok" x="610" y="14" width="160" height="56" rx="8"/>
+  <text x="690" y="38" text-anchor="middle" class="small">verify signature</text>
+  <text x="690" y="54" text-anchor="middle" class="small">before deploy (cosign)</text>
+  <rect class="box" x="10" y="116" width="140" height="56" rx="8"/>
+  <text x="80" y="140" text-anchor="middle">upstream</text>
+  <text x="80" y="158" text-anchor="middle" class="small">package author</text>
+  <rect class="box" x="210" y="116" width="140" height="56" rx="8"/>
+  <text x="280" y="140" text-anchor="middle">registry / proxy</text>
+  <text x="280" y="158" text-anchor="middle" class="small">download</text>
+  <rect class="box" x="410" y="116" width="140" height="56" rx="8"/>
+  <text x="480" y="140" text-anchor="middle">your build / CI</text>
+  <text x="480" y="158" text-anchor="middle" class="small">compile, image</text>
+  <rect class="box accent" x="610" y="116" width="160" height="56" rx="8"/>
+  <text x="690" y="140" text-anchor="middle">production</text>
+  <text x="690" y="158" text-anchor="middle" class="small">signed artifact</text>
+  <path class="line" d="M150 144 H208" marker-end="url(#arr-ssc-1)"/>
+  <path class="line" d="M350 144 H408" marker-end="url(#arr-ssc-1)"/>
+  <path class="line" d="M550 144 H608" marker-end="url(#arr-ssc-1)"/>
+  <path class="line ok dashed" d="M80 114 V72" marker-end="url(#arr-ssc-1)"/>
+  <path class="line ok dashed" d="M280 114 V72" marker-end="url(#arr-ssc-1)"/>
+  <path class="line ok dashed" d="M480 114 V72" marker-end="url(#arr-ssc-1)"/>
+  <path class="line ok dashed" d="M690 114 V72" marker-end="url(#arr-ssc-1)"/>
+  <rect class="box bad" x="10" y="218" width="140" height="56" rx="8"/>
+  <text x="80" y="242" text-anchor="middle" class="small">hijacked account,</text>
+  <text x="80" y="258" text-anchor="middle" class="small">typosquat, old CVE</text>
+  <rect class="box bad" x="210" y="218" width="140" height="56" rx="8"/>
+  <text x="280" y="242" text-anchor="middle" class="small">tampered zip,</text>
+  <text x="280" y="258" text-anchor="middle" class="small">dependency confusion</text>
+  <rect class="box bad" x="410" y="218" width="140" height="56" rx="8"/>
+  <text x="480" y="242" text-anchor="middle" class="small">poisoned runner,</text>
+  <text x="480" y="258" text-anchor="middle" class="small">leaked CI token</text>
+  <rect class="box bad" x="610" y="218" width="160" height="56" rx="8"/>
+  <text x="690" y="242" text-anchor="middle" class="small">image swapped</text>
+  <text x="690" y="258" text-anchor="middle" class="small">in the registry</text>
+  <path class="line bad" d="M80 216 V176" marker-end="url(#arr-ssc-1)"/>
+  <path class="line bad" d="M280 216 V176" marker-end="url(#arr-ssc-1)"/>
+  <path class="line bad" d="M480 216 V176" marker-end="url(#arr-ssc-1)"/>
+  <path class="line bad" d="M690 216 V176" marker-end="url(#arr-ssc-1)"/>
+</svg>
+<figcaption>The delivery path. Red: where code gets swapped or a known-bad version slips in. Green: the check that catches it at that step.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr>
+  <tr><td>Known-vulnerable dependency (CWE-1395)</td><td>An old <code>golang.org/x/net</code> whose HTML parser has published advisories</td><td><code>govulncheck</code> in CI; Dependabot/Renovate PRs; patch by risk, not by calendar</td></tr>
+  <tr><td>Unmaintained component (CWE-1104)</td><td>Library with no release in years and an open security issue</td><td>Inventory with an SBOM (CycloneDX or SPDX) tracked in a tool like OWASP Dependency-Track; plan replacements</td></tr>
+  <tr><td>Tampered or swapped download</td><td>Proxy or mirror serves a modified module zip</td><td>Commit lock files (<code>go.sum</code>); Go checks downloads against it and the public checksum database (<code>sum.golang.org</code>)</td></tr>
+  <tr><td>Malicious new version / typosquat</td><td>Auto-upgrade pulls a hijacked release the day it is published</td><td>Pin exact versions; upgrade on purpose through reviewed PRs; prefer few, well-known dependencies</td></tr>
+  <tr><td>Build or CI compromise</td><td>Runner or pipeline step injects code into the release</td><td>Ephemeral runners, least-privilege CI tokens, reviewed pipeline changes, SLSA provenance</td></tr>
+  <tr><td>Unsigned artifacts</td><td>Production pulls <code>:latest</code> from a registry anyone in CI can push to</td><td>Sign images (Sigstore/cosign), verify at deploy, deploy by digest</td></tr>
+</table>
+
+<h2>Example</h2>
+<p>Two real Go checks on a tiny module that depends on <code>golang.org/x/time v0.16.0</code>. All of it runs in a throwaway module cache and a local <code>file://</code> proxy under <code>$T</code>, never the real <code>~/go</code>:</p>
+<pre><code>export GOMODCACHE=$T/modcache GOFLAGS=-modcacherw GOTOOLCHAIN=local
+M=golang.org/x/time@v0.16.0
+go mod download  # fresh copy from proxy.golang.org
+echo '$ go mod verify'; go mod verify
+echo; echo '# attacker edits the module in the local cache'
+chmod u+w $GOMODCACHE/$M/rate/rate.go
+echo 'func init() { println("pwned") }' &gt;&gt; $GOMODCACHE/$M/rate/rate.go
+echo '$ go run .'; go run .
+echo '$ go mod verify'; go mod verify
+echo; echo '# a tampered zip served by a (local, file://) module proxy'
+rm -rf $T/proxy; mkdir -p $T/proxy/golang.org/x/time
+cp -R $GOMODCACHE/cache/download/golang.org/x/time/@v $T/proxy/golang.org/x/time/
+python3 -I tamper.py $T/proxy/golang.org/x/time/@v/v0.16.0.zip
+go clean -modcache
+echo '$ GOPROXY=file://$T/proxy go mod download'
+GOPROXY=file://$T/proxy go mod download
+echo "exit status $?"</code></pre>
+<pre><code>$ go mod verify
+all modules verified
+
+# attacker edits the module in the local cache
+$ go run .
+pwned
+burst allowed: 3
+$ go mod verify
+golang.org/x/time v0.16.0: dir has been modified ($T/modcache/golang.org/x/time@v0.16.0)
+
+# a tampered zip served by a (local, file://) module proxy
+$ GOPROXY=file://$T/proxy go mod download
+verifying golang.org/x/time@v0.16.0: checksum mismatch
+    downloaded: h1:6Ao2fSNk8Ju/wrc8iuYymKJiaYXu7REaFfr9nS3Z6nI=
+    go.sum:     h1:vMb6ptszcQMkcwiRTAuNNU50gom6++Q/6gY2hDM6VDE=
+
+SECURITY ERROR
+This download does NOT match an earlier download recorded in go.sum.
+The bits may have been replaced on the origin server, or an attacker may
+have intercepted the download attempt.
+
+For more information, see 'go help module-auth'.
+exit status 1</code></pre>
+<p>Real output (Go 1.27.1, laptop run, temp path shortened to <code>$T</code>). Two lessons. First, <strong><code>go run</code> did not notice</strong> the edited cache and happily ran the injected <code>init</code>; only <code>go mod verify</code> caught it, so run it in CI on a clean cache. Second, a tampered download is refused outright, because <code>go.sum</code> already pins the module's hash. Then <code>govulncheck</code> on a second module that calls <code>html.Parse</code> from an old <code>golang.org/x/net</code>:</p>
+<pre><code>$ go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...   # x/net v0.30.0
+=== Symbol Results ===
+
+Vulnerability #1: GO-2026-6860
+    Avoid quadratic complexity when coalescing text nodes in html in
+    golang.org/x/net
+  More info: https://pkg.go.dev/vuln/GO-2026-6860
+  Module: golang.org/x/net
+    Found in: golang.org/x/net@v0.30.0
+    Fixed in: golang.org/x/net@v0.62.0
+    Example traces found:
+      #1: main.go:11:24: vulndemo.main calls html.Parse
+
+…  (#2 to #9 trimmed)
+
+Vulnerability #10: GO-2024-3333
+    Non-linear parsing of case-insensitive content in golang.org/x/net/html
+  More info: https://pkg.go.dev/vuln/GO-2024-3333
+  Module: golang.org/x/net
+    Found in: golang.org/x/net@v0.30.0
+    Fixed in: golang.org/x/net@v0.33.0
+    Example traces found:
+      #1: main.go:11:24: vulndemo.main calls html.Parse
+
+Your code is affected by 10 vulnerabilities from 1 module.
+This scan also found 2 vulnerabilities in packages you import and 18
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.
+exit status 3</code></pre>
+<pre><code>$ go get golang.org/x/net@v0.64.0 &amp;&amp; go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+No vulnerabilities found.
+
+Your code is affected by 0 vulnerabilities.
+This scan also found 1 vulnerability in packages you import and 14
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.</code></pre>
+<p>govulncheck reports what your code actually <em>calls</em>, with a trace, which keeps the signal high; it exits with status 3 when it finds something, so it can fail a CI job. Upgrading cleared every called vulnerability. Real output, run against the Go vulnerability database on the day this page was written; the advisory list will differ when you run it. <strong>Hypothetical scenario:</strong> a CI job builds with a stolen-token-published patch release of a logging library, and the only reason it is caught is that the deploy step refuses an image without a valid signature from the release pipeline.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+  <li><strong>Know what you ship.</strong> Generate an SBOM per build (CycloneDX or SPDX) and keep it, so "are we affected?" takes minutes, not days.</li>
+  <li><strong>Pin and commit lock files.</strong> <code>go.mod</code> + <code>go.sum</code>, image digests, action SHAs. Floating tags like <code>:latest</code> or <code>@v4</code> can change under you.</li>
+  <li><strong>Scan continuously.</strong> <code>govulncheck</code> (Go), plus a software composition analysis tool for images and other ecosystems, on every PR and on a schedule for code that isn't changing.</li>
+  <li><strong>Update on purpose, by risk.</strong> Small, frequent, reviewed upgrades beat a big quarterly bump. See <a href="#semantic-versioning">semantic versioning</a> and <a href="#dependency-hell">dependency hell</a>.</li>
+  <li><strong>Harden the pipeline.</strong> Treat <a href="#ci-cd">CI/CD</a> as production: MFA, least-privilege tokens, ephemeral runners, two-person review for pipeline changes. A pipeline weaker than what it deploys is the easy way in.</li>
+  <li><strong>Sign and verify.</strong> Sign artifacts in CI (Sigstore/cosign), record SLSA provenance (which source, which builder), and verify both before deploy.</li>
+  <li><strong>Roll out gradually.</strong> Canaries and staged rollouts limit how far a compromised update spreads before someone notices.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Your attack surface includes every dependency, tool and pipeline step between reviewed source and production.</li>
+  <li>Pin, verify and sign: lock files and checksums stop swaps, signatures and provenance prove where an artifact came from.</li>
+  <li>Scanning is only half; a fast, routine way to ship updates is what actually closes the hole.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#dependency-hell">Dependency Hell</a> · <a href="#semantic-versioning">Semantic Versioning</a> · <a href="#ci-cd">CI/CD</a> · <a href="#build-caching">Build Caching</a> · <a href="#docker">Docker</a> · <a href="#software-or-data-integrity-failures">Software or Data Integrity Failures</a></p>
+`;
+
