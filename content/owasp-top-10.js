@@ -440,3 +440,114 @@ these vulnerabilities.</code></pre>
 <p><strong>Related:</strong> <a href="#dependency-hell">Dependency Hell</a> · <a href="#semantic-versioning">Semantic Versioning</a> · <a href="#ci-cd">CI/CD</a> · <a href="#build-caching">Build Caching</a> · <a href="#docker">Docker</a> · <a href="#software-or-data-integrity-failures">Software or Data Integrity Failures</a></p>
 `;
 
+CONTENT["cryptographic-failures"] = `
+<p class="tldr"><strong>TL;DR</strong>: <strong>A04:2025, #4.</strong> Cryptographic Failures is sensitive data that is not protected, or "protected" with crypto that doesn't hold: plaintext traffic, fast hashes for passwords, predictable random tokens, keys sitting in the source code. It is like a strong safe with the combination taped to the door: the math is fine, the way it is used is not.</p>
+
+<h2>What it is</h2>
+<p>This category covers missing cryptography, weak cryptography, leaked keys and the errors around them. In 2021 it was <strong>A02</strong> (and in 2017 it was called "Sensitive Data Exposure"). In 2025 it moves down two places to <strong>#4</strong>; the name is unchanged. OWASP maps 32 CWEs to it, and notes that among the most common are the ones about weak pseudo-random number generators (CWE-327, CWE-331, CWE-1241, CWE-338).</p>
+<ul>
+  <li><strong>Cleartext in transit</strong>: login over plain HTTP, an internal service called without TLS, or a Go client with <code>InsecureSkipVerify: true</code> that accepts any certificate (CWE-319, CWE-295).</li>
+  <li><strong>Fast or unsalted password hashes</strong>: MD5, SHA-1 or a single SHA-256 per password. A leaked table can be attacked with precomputed tables, or cracked on GPUs (CWE-916, CWE-759).</li>
+  <li><strong>Predictable randomness</strong>: reset tokens, session ids or API keys from <code>math/rand</code> seeded with the clock (CWE-338).</li>
+  <li><strong>Hard-coded or reused keys</strong>: an AES key in a Go constant, the same key in every environment, never rotated (CWE-321).</li>
+  <li><strong>Broken or misused algorithms</strong>: DES, RC4, ECB mode, a reused IV or nonce, encryption without authentication (CWE-327, CWE-329).</li>
+</ul>
+
+<h2>How it happens</h2>
+<p>Crypto fails at three places: on the wire, in the app that makes tokens and holds keys, and in storage. The attacker never "breaks AES"; they read the traffic, guess the seed, or crack the cheap hash.</p>
+<figure class="diagram">
+<svg viewBox="0 0 780 330" role="img" aria-label="Three columns: in transit, tokens and keys, at rest. Vulnerable row: HTTP or InsecureSkipVerify leads to a stolen session; math/rand tokens and hard-coded keys lead to a predicted token; unsalted SHA-256 passwords and plaintext cards lead to a cracked dump. Fixed row: TLS 1.2+ with verified certificates and HSTS; crypto/rand tokens and keys in a KMS; Argon2id or bcrypt and AES-GCM with managed keys.">
+  <defs><marker id="arr-cryf-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10z"/></marker></defs>
+  <rect class="box accent" x="10" y="10" width="240" height="36" rx="8"/><text x="130" y="33" text-anchor="middle" class="title">In transit</text>
+  <rect class="box accent" x="270" y="10" width="240" height="36" rx="8"/><text x="390" y="33" text-anchor="middle" class="title">Tokens and keys</text>
+  <rect class="box accent" x="530" y="10" width="240" height="36" rx="8"/><text x="650" y="33" text-anchor="middle" class="title">At rest (DB, backups)</text>
+
+  <rect class="box bad" x="10" y="62" width="240" height="56" rx="8"/><text x="130" y="85" text-anchor="middle">HTTP, TLS 1.0, or</text><text x="130" y="105" text-anchor="middle">InsecureSkipVerify: true</text>
+  <rect class="box bad" x="270" y="62" width="240" height="56" rx="8"/><text x="390" y="85" text-anchor="middle">reset tokens from math/rand,</text><text x="390" y="105" text-anchor="middle">AES key hard-coded in source</text>
+  <rect class="box bad" x="530" y="62" width="240" height="56" rx="8"/><text x="650" y="85" text-anchor="middle">passwords as SHA-256, no salt,</text><text x="650" y="105" text-anchor="middle">card numbers in plaintext</text>
+  <path class="line bad" d="M130 118 V142" marker-end="url(#arr-cryf-1)"/><path class="line bad" d="M390 118 V142" marker-end="url(#arr-cryf-1)"/><path class="line bad" d="M650 118 V142" marker-end="url(#arr-cryf-1)"/>
+  <text x="130" y="162" text-anchor="middle" class="title">cookie read, session hijacked</text>
+  <text x="390" y="162" text-anchor="middle" class="title">victim's token predicted</text>
+  <text x="650" y="162" text-anchor="middle" class="title">leaked dump cracked offline</text>
+
+  <path class="line dashed" d="M10 184 H770" style="stroke: var(--line)"/>
+
+  <rect class="box ok" x="10" y="202" width="240" height="56" rx="8"/><text x="130" y="225" text-anchor="middle">TLS 1.2+ only, cert verified,</text><text x="130" y="245" text-anchor="middle">HSTS, no fallback to HTTP</text>
+  <rect class="box ok" x="270" y="202" width="240" height="56" rx="8"/><text x="390" y="225" text-anchor="middle">tokens from crypto/rand,</text><text x="390" y="245" text-anchor="middle">keys in a KMS / secret store</text>
+  <rect class="box ok" x="530" y="202" width="240" height="56" rx="8"/><text x="650" y="225" text-anchor="middle">Argon2id / bcrypt, salted, slow,</text><text x="650" y="245" text-anchor="middle">AES-GCM with managed keys</text>
+  <path class="line ok" d="M130 258 V282" marker-end="url(#arr-cryf-1)"/><path class="line ok" d="M390 258 V282" marker-end="url(#arr-cryf-1)"/><path class="line ok" d="M650 258 V282" marker-end="url(#arr-cryf-1)"/>
+  <text x="130" y="302" text-anchor="middle" class="title">unreadable, untampered</text>
+  <text x="390" y="302" text-anchor="middle" class="title">nothing to guess or grep</text>
+  <text x="650" y="302" text-anchor="middle" class="title">each guess is expensive</text>
+  <text x="390" y="322" text-anchor="middle" class="small">top row: vulnerable · bottom row: fixed</text>
+</svg>
+<figcaption>Where crypto fails, and the boring fix for each. The algorithms are rarely the weak point; how they are used is.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Weakness</th><th>Example</th><th>Prevention</th></tr>
+  <tr><td>Cleartext or unverified transport (CWE-319, CWE-295)</td><td>Service-to-service calls over HTTP; <code>InsecureSkipVerify</code> "just for staging" that ships</td><td>TLS 1.2 or newer everywhere, verify certificates, HSTS on public sites (<a href="#tls">TLS</a>)</td></tr>
+  <tr><td>Weak password hashing (CWE-916, CWE-759)</td><td><code>sha256(password)</code> stored in <code>users.password_hash</code></td><td>A slow, salted, adaptive hash: Argon2id, scrypt or PBKDF2; bcrypt in existing systems</td></tr>
+  <tr><td>Predictable randomness (CWE-338)</td><td>Reset tokens from <code>math/rand</code> seeded with <code>time.Now()</code></td><td><code>crypto/rand</code> for every token, key, nonce and salt</td></tr>
+  <tr><td>Hard-coded keys (CWE-321)</td><td><code>const aesKey = "..."</code> in the repo, same in prod and dev</td><td>Keys from a KMS or <a href="#secrets-management">secret store</a>, per environment, rotated</td></tr>
+  <tr><td>Broken algorithm or mode (CWE-327, CWE-329)</td><td>MD5 signatures, AES-ECB, CBC with a fixed IV, no MAC</td><td>Authenticated encryption (AES-GCM, ChaCha20-Poly1305) from a well-reviewed library</td></tr>
+  <tr><td>Sensitive data kept or cached longer than needed</td><td>Full card numbers in logs; account pages cached by a CDN</td><td>Don't store what you don't need; tokenize or truncate; <code>Cache-Control: no-store</code></td></tr>
+</table>
+
+<h2>Example</h2>
+<p>A password-reset service makes tokens with <code>math/rand</code> seeded with its start time, and stores passwords as one SHA-256 each. Below, the vulnerable and fixed versions side by side (<code>golang.org/x/crypto/bcrypt</code> for the fix):</p>
+<pre><code>// Vulnerable: reset tokens from math/rand, seeded with the server start time.
+// Returns the first n tokens the server will hand out.
+func WeakTokens(seed uint64, n int) []string {
+	r := mrand.New(mrand.NewPCG(seed, 0))
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("%016x", r.Uint64())
+	}
+	return out
+}
+
+// Fixed: 128 bits from the OS CSPRNG, base32-encoded (26 chars).
+func StrongToken() string { return rand.Text() }
+
+// Vulnerable: fast and unsalted. Equal passwords give equal hashes.
+func WeakHash(pw string) string {
+	sum := sha256.Sum256([]byte(pw))
+	return hex.EncodeToString(sum[:])
+}
+
+// Fixed: slow, salted, adaptive. The cost is stored inside the hash.
+func StrongHash(pw string) (string, error) {
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), 12)
+	return string(h), err
+}</code></pre>
+<p>An <code>Example</code> test plays the attacker. It asks for a reset of its own account (token 0), tries every second in a one-hour window as the seed until it reproduces that token, and then computes the next token, which went to the victim. It also hashes <code>hunter2</code> twice with each scheme. Pinned output from <code>go test</code>:</p>
+<pre><code>seed found after 1801 guesses; victim token predicted: true
+strong token: 26 chars
+sha256 equal for equal passwords: true
+bcrypt equal for equal passwords: false | cost: 12 | prefix: $2a$12$
+right password: &lt;nil&gt;
+wrong password: crypto/bcrypt: hashedPassword is not the hash of the given password</code></pre>
+<p>The seed space was 3,600 values, so the search is instant. SHA-256 gives the same hash for the same password, so one cracked hash cracks every user who chose it, and precomputed tables work. bcrypt adds a random salt (different hashes for the same password) and stores the cost (<code>$2a$12$</code>) in the hash. A benchmark on a laptop measured about <strong>75 ns</strong> per SHA-256 and about <strong>180 ms</strong> per bcrypt at cost 12: millions of times more work per guess. OWASP's 2025 page lists Argon2, yescrypt, scrypt or PBKDF2-HMAC-SHA-512 for password storage and points existing bcrypt systems to the Password Storage Cheat Sheet; <code>golang.org/x/crypto/argon2</code> provides Argon2id.</p>
+
+<h2>Prevention checklist</h2>
+<ul>
+  <li><strong>Classify data first.</strong> Know which fields are sensitive (passwords, tokens, health, payment, personal data) before arguing about algorithms. What you don't store can't leak.</li>
+  <li><strong>TLS on every hop, including internal ones.</strong> TLS 1.2 or newer, certificates verified. <code>InsecureSkipVerify</code> should not exist outside a test file.</li>
+  <li><strong>Passwords get a password hash.</strong> Argon2id (or scrypt, PBKDF2, bcrypt), never plain SHA-*. Raise the cost over time and rehash at the next login.</li>
+  <li><strong><code>crypto/rand</code> for anything secret.</strong> <code>crypto/rand.Text()</code> gives a 128-bit token. A common mistake is using <code>math/rand</code> "because it's just an id" when the id is a capability.</li>
+  <li><strong>Keys live outside the code.</strong> Use a KMS or a <a href="#secrets-management">secret store</a>, one key per environment and purpose, with a rotation plan (<a href="#jwt-rotation">JWT rotation</a> shows the pattern). Envelope encryption for data at rest (<a href="#encryption-at-rest">encryption at rest</a>).</li>
+  <li><strong>Authenticated encryption, from a library.</strong> AES-GCM or ChaCha20-Poly1305 via the standard library. Never reuse a nonce with the same key. Don't invent a scheme.</li>
+  <li><strong>Scan for it.</strong> <code>gosec</code> (a Go security linter) flags weak hashes, <code>math/rand</code> imports and <code>InsecureSkipVerify</code>; a secret scanner catches committed keys.</li>
+  <li><strong>Plan for post-quantum crypto.</strong> OWASP's 2025 page asks teams to prepare now, so that high-risk systems are safe no later than the end of 2030.</li>
+</ul>
+
+<div class="callout tip"><strong>Key takeaways</strong>
+<ul>
+  <li>Crypto fails through use, not math: cleartext hops, fast password hashes, guessable randomness, keys in the repo.</li>
+  <li>A clock-seeded <code>math/rand</code> token was predicted from 3,600 guesses; <code>crypto/rand</code> has nothing to guess.</li>
+  <li>Use a slow, salted password hash (Argon2id or bcrypt): about 180 ms per guess instead of about 75 ns on a laptop.</li>
+</ul></div>
+
+<p><strong>Related:</strong> <a href="#tls">TLS</a> · <a href="#encryption-in-transit">Encryption in Transit</a> · <a href="#encryption-at-rest">Encryption at Rest</a> · <a href="#secrets-management">Secrets Management</a> · <a href="#jwt-rotation">JWT Rotation</a> · <a href="#authentication-failures">Authentication Failures</a></p>
+`;
